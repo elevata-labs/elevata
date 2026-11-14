@@ -45,7 +45,7 @@ from utils.db import build_metadata_database_url
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(find_dotenv(filename=".env", raise_error_if_not_found=False))
 
-ELEVATA_VERSION = "3.3.1"
+ELEVATA_VERSION = "4.0.0"
 
 ELEVATA_RUNTIME_MODE = env_str("ELEVATA_RUNTIME_MODE", "authoring").strip().lower()
 if ELEVATA_RUNTIME_MODE not in {"authoring", "promotion_target"}:
@@ -277,6 +277,8 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 ELEVATA_CRUD = {
   "metadata": {
+    # Structured Grain replaces biz_grain_note; same layer boundary, no generic child CRUD.
+    "grain_contract": {"editable_layers": ["bizcore", "serving"]},
     "order": [
       "Team", 
       "Person", 
@@ -364,6 +366,24 @@ ELEVATA_CRUD = {
       "TargetDatasetJoinPredicate",
       "TargetDatasetReference",
       "TargetDatasetReferenceComponent",
+      "DatasetGrain",
+      "DatasetGrainComponent",
+      "CalendarDefinition",
+      "SemanticDomain",
+      "SemanticModel",
+      "SemanticDimension",
+      "SemanticDimensionKeyComponent",
+      "SemanticDimensionAttribute",
+      "SemanticHierarchy",
+      "SemanticHierarchyLevel",
+      "SemanticHierarchyLevelKeyComponent",
+      "SemanticRelationship",
+      "SemanticRelationshipComponent",
+      "SemanticMetric",
+      "SemanticMetricRollupBehavior",
+      "SemanticMetricExpressionNode",
+      "SemanticMetricContextOverride",
+      "SemanticMetricTimeContext",
     ],
     "paths": {      
     },
@@ -395,7 +415,6 @@ ELEVATA_CRUD = {
         "upstream_datasets",
         "combination_mode",
         "biz_entity_role",
-        "biz_grain_note",
         "manual_model",
         "distinct_select",
         "query_root",
@@ -967,7 +986,6 @@ ELEVATA_CRUD = {
               "historize",
               "combination_mode",
               "biz_entity_role",
-              "biz_grain_note",
               "incremental_strategy",
               "manual_model",
               "distinct_select",
@@ -987,7 +1005,6 @@ ELEVATA_CRUD = {
               "upstream_datasets",
               "combination_mode",
               "biz_entity_role",
-              "biz_grain_note",
               "incremental_strategy",
               "manual_model",
               "distinct_select",

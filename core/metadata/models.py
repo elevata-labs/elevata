@@ -42,7 +42,13 @@ from metadata.constants import (
   ACCESS_INTENT_CHOICES, ROLE_CHOICES, SENSITIVITY_CHOICES, ENVIRONMENT_CHOICES, LINEAGE_ORIGIN_CHOICES,
   TARGET_COMBINATION_MODE_CHOICES, BIZ_ENTITY_ROLE_CHOICES, INCREMENTAL_STRATEGY_CHOICES, JOIN_TYPE_CHOICES, 
   OPERATOR_CHOICES, AGGREGATE_MODE_CHOICES, ORDER_BY_DIR_CHOICES, NULLS_PLACEMENT_CHOICES, WINDOW_FUNCTION_CHOICES,
-  WINDOW_FRAME_TYPE_CHOICES, WINDOW_FRAME_START_CHOICES, WINDOW_FRAME_END_CHOICES, WINDOW_ARG_TYPE_CHOICES)
+  WINDOW_FRAME_TYPE_CHOICES, WINDOW_FRAME_START_CHOICES, WINDOW_FRAME_END_CHOICES, WINDOW_ARG_TYPE_CHOICES,
+  GRAIN_STATUS_CHOICES, GRAIN_PROVENANCE_CHOICES,
+  SEMANTIC_METRIC_TYPE_CHOICES, SEMANTIC_AGGREGATION_CHOICES,
+  SEMANTIC_ROLLUP_STRATEGY_CHOICES, SEMANTIC_EXPRESSION_NODE_TYPE_CHOICES,
+  SEMANTIC_CONTEXT_STATE_CHOICES, SEMANTIC_TIME_RANGE_CHOICES, SEMANTIC_TIME_SHIFT_CHOICES,
+  CALENDAR_RANGE_MODE_CHOICES, CALENDAR_RETENTION_CHOICES,
+  CALENDAR_HIERARCHY_KIND_CHOICES, CALENDAR_PERIOD_CHOICES)
 from metadata.generation.validators import SHORT_NAME_VALIDATOR
 
 
@@ -795,12 +801,6 @@ class TargetDataset(AuditFields):
     help_text=(
       "Semantic role of this dataset in the BizCore model. "
       "Examples: core_entity, fact, dimension, reference."
-    ),
-  )
-  biz_grain_note = models.CharField(max_length=255, blank=True, null=True,
-    help_text=(
-      "Human-readable description of the business grain. "
-      "Example: 'one row per customer and today', 'one row per contract and day'."
     ),
   )
   incremental_strategy = models.CharField(max_length=20, choices=INCREMENTAL_STRATEGY_CHOICES, default="full",
@@ -1995,6 +1995,13 @@ class TargetDatasetJoin(AuditFields):
       "Note: CROSS JOIN must not have predicates."
     ),
   )
+  relationship_type = models.CharField(max_length=20, choices=RELATIONSHIP_TYPE_CHOICES, blank=True, null=True,
+    help_text=(
+      "Cardinality between the left and right inputs. Used as structural evidence "
+      "for Grain analysis. Leave empty when the cardinality is not known. "
+      "CROSS joins derive their multiplicity from join_type and must leave this field empty."
+    ),
+  )
   join_order = models.PositiveIntegerField(default=1,
     help_text=(
       "Deterministic ordering when multiple joins exist. "
@@ -2020,6 +2027,10 @@ class TargetDatasetJoin(AuditFields):
       models.UniqueConstraint(
         fields=["target_dataset", "left_input", "right_input"],
         name="uniq_targetdataset_join_edge",
+      ),
+      models.CheckConstraint(
+        condition=~Q(join_type="cross") | Q(relationship_type__isnull=True),
+        name="cross_join_has_no_relationship_type",
       ),
     ]
 
@@ -2062,6 +2073,13 @@ class TargetDatasetJoin(AuditFields):
     # Prevent self-joins on the same input.
     if self.left_input_id and self.right_input_id and self.left_input_id == self.right_input_id:
       raise ValidationError({"right_input": "right_input must differ from left_input."})
+
+    # CROSS join multiplicity is already defined by the Cartesian join itself.
+    # Do not duplicate that fact in relationship_type.
+    if (self.join_type or "").lower().strip() == "cross" and self.relationship_type:
+      raise ValidationError({
+        "relationship_type": "CROSS joins must not define a relationship type."
+      })
 
     # CROSS join must not have predicates (enforced in predicate.clean too, but nice to keep here).
     # Note: At clean() time predicates might not be saved yet; builder should enforce as well.
@@ -2427,6 +2445,859 @@ class TargetColumn(AuditFields):
         self.portable_expression = normalize_expression_contract(self.portable_expression)
       except PortableExpressionError as exc:
         raise ValidationError({"portable_expression": str(exc)}) from exc
+
+
+# -------------------------------------------------------------------
+# DatasetGrain
+# -------------------------------------------------------------------
+class DatasetGrain(AuditFields):
+  target_dataset = models.OneToOneField(
+    TargetDataset,
+    on_delete=models.CASCADE,
+    related_name="grain_contract",
+    help_text=(
+      "Structured analytical Grain Contract for this TargetDataset. "
+      "Grain remains optional until a semantic capability requires a confirmed contract."
+    ),
+  )
+  name = models.CharField(max_length=100, blank=True, default="",
+    help_text=(
+      "Business name of the analytical observation level, for example 'Order Line'. "
+      "Migrated descriptive notes do not automatically define a Grain name."
+    ),
+  )
+  description = models.CharField(max_length=255, blank=True, default="",
+    help_text="Optional business description of the dataset Grain.",
+  )
+  status = models.CharField(max_length=20, choices=GRAIN_STATUS_CHOICES, default="undefined",
+    help_text=(
+      "Lifecycle state of the structured Grain Contract: undefined, suggested, confirmed, "
+      "or needs review."
+    ),
+  )
+  provenance = models.CharField(max_length=20, choices=GRAIN_PROVENANCE_CHOICES, default="manual",
+    help_text=(
+      "How this Grain Contract originated: manual, inherited, derived, or migrated from "
+      "the former descriptive Grain note."
+    ),
+  )
+
+  class Meta:
+    db_table = "dataset_grain"
+    ordering = ["target_dataset"]
+    verbose_name = "Dataset Grain"
+    verbose_name_plural = "Dataset Grains"
+
+  def __str__(self):
+    label = (self.name or "").strip()
+    if label:
+      return f"{self.target_dataset} · {label}"
+    return f"{self.target_dataset} · Grain"
+
+
+# -------------------------------------------------------------------
+# DatasetGrainComponent
+# -------------------------------------------------------------------
+class DatasetGrainComponent(AuditFields):
+  grain = models.ForeignKey(
+    DatasetGrain,
+    on_delete=models.CASCADE,
+    related_name="components",
+    help_text="Dataset Grain Contract this component belongs to.",
+  )
+  target_column = models.ForeignKey(
+    TargetColumn,
+    on_delete=models.PROTECT,
+    related_name="grain_components",
+    help_text=(
+      "TargetColumn participating in the analytical Grain. Component display order follows "
+      "the canonical TargetColumn ordinal position."
+    ),
+  )
+
+  class Meta:
+    db_table = "dataset_grain_component"
+    constraints = [
+      models.UniqueConstraint(
+        fields=["grain", "target_column"],
+        name="unique_dataset_grain_component",
+      ),
+    ]
+    ordering = ["target_column__ordinal_position", "target_column__id"]
+    verbose_name = "Dataset Grain Component"
+    verbose_name_plural = "Dataset Grain Components"
+
+  def clean(self):
+    super().clean()
+    if (
+      self.grain_id
+      and self.target_column_id
+      and self.grain.target_dataset_id != self.target_column.target_dataset_id
+    ):
+      raise ValidationError({
+        "target_column": "Grain components must belong to the Grain TargetDataset."
+      })
+
+  def __str__(self):
+    return f"{self.grain} · {self.target_column.target_column_name}"
+
+
+
+
+# -------------------------------------------------------------------
+# CalendarDefinition
+# -------------------------------------------------------------------
+class CalendarDefinition(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable portable identity of the generated Calendar definition.",
+  )
+  name = models.CharField(max_length=100, unique=True)
+  description = models.CharField(max_length=255, blank=True, default="")
+  range_mode = models.CharField(
+    max_length=20, choices=CALENDAR_RANGE_MODE_CHOICES, default="rolling",
+  )
+  past_years = models.PositiveSmallIntegerField(null=True, blank=True, default=10)
+  future_years = models.PositiveSmallIntegerField(null=True, blank=True, default=3)
+  start_year = models.PositiveSmallIntegerField(null=True, blank=True)
+  end_year = models.PositiveSmallIntegerField(null=True, blank=True)
+  retention = models.CharField(
+    max_length=20, choices=CALENDAR_RETENTION_CHOICES, default="keep_history",
+  )
+  fiscal_enabled = models.BooleanField(default=False)
+  fiscal_start_month = models.PositiveSmallIntegerField(null=True, blank=True)
+  generated_dataset = models.OneToOneField(
+    TargetDataset, on_delete=models.PROTECT, null=True, blank=True,
+    related_name="calendar_definition",
+    help_text="Existing Bizcore Dimension dataset owned by this Calendar definition.",
+  )
+  active = models.BooleanField(default=True)
+  retired_at = models.DateTimeField(null=True, blank=True)
+
+  class Meta:
+    db_table = "calendar_definition"
+    ordering = ["name"]
+    constraints = [
+      models.CheckConstraint(
+        condition=(
+          Q(range_mode="rolling", past_years__isnull=False, future_years__isnull=False,
+            start_year__isnull=True, end_year__isnull=True)
+          | Q(range_mode="fixed", start_year__isnull=False, end_year__isnull=False,
+            past_years__isnull=True, future_years__isnull=True)
+        ), name="calendar_definition_range_fields",
+      ),
+      models.CheckConstraint(
+        condition=(
+          Q(fiscal_enabled=False, fiscal_start_month__isnull=True)
+          | Q(fiscal_enabled=True, fiscal_start_month__gte=1, fiscal_start_month__lte=12)
+        ), name="calendar_definition_fiscal_fields",
+      ),
+    ]
+
+  def __str__(self):
+    return self.name
+
+  def clean(self):
+    super().clean()
+    errors = {}
+    if self.range_mode == "rolling":
+      if self.past_years is None or self.future_years is None:
+        errors["range_mode"] = "Rolling Calendar requires past and future years."
+      if self.start_year is not None or self.end_year is not None:
+        errors["start_year"] = "Clear fixed years for Rolling Calendar."
+    elif self.range_mode == "fixed":
+      if self.start_year is None or self.end_year is None:
+        errors["range_mode"] = "Fixed Calendar requires start and end years."
+      elif self.start_year > self.end_year:
+        errors["end_year"] = "End year must not precede start year."
+      if self.past_years is not None or self.future_years is not None:
+        errors["past_years"] = "Clear rolling years for Fixed Calendar."
+    else:
+      errors["range_mode"] = "Choose Rolling or Fixed Calendar."
+    if self.fiscal_enabled and (self.fiscal_start_month is None or not 1 <= self.fiscal_start_month <= 12):
+      errors["fiscal_start_month"] = "Choose a fiscal start month from 1 to 12."
+    if not self.fiscal_enabled and self.fiscal_start_month is not None:
+      errors["fiscal_start_month"] = "Disable fiscal month when fiscal Calendar is off."
+    if self.generated_dataset_id and (
+        self.generated_dataset.target_schema.short_name != "bizcore"
+        or self.generated_dataset.biz_entity_role != "dimension"):
+      errors["generated_dataset"] = "Choose an existing Bizcore Dimension TargetDataset."
+    if errors:
+      raise ValidationError(errors)
+
+  def save(self, *args, **kwargs):
+    if not self.active and self.retired_at is None:
+      self.retired_at = timezone.now()
+    elif self.active:
+      self.retired_at = None
+    super().save(*args, **kwargs)
+
+
+# -------------------------------------------------------------------
+# SemanticDomain
+# -------------------------------------------------------------------
+class SemanticDomain(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable portable identity of this Semantic Domain.",
+  )
+  name = models.CharField(max_length=100, unique=True,
+    help_text="Business name of the analysis area.",
+  )
+  description = models.CharField(max_length=255, blank=True, default="",
+    help_text="Optional explanation of this analysis area.",
+  )
+  active = models.BooleanField(default=True,
+    help_text="Whether this Semantic Domain is active.",
+  )
+  retired_at = models.DateTimeField(blank=True, null=True,
+    help_text="Set when the Semantic Domain is retired; cleared on reactivation.",
+  )
+
+  class Meta:
+    db_table = "semantic_domain"
+    ordering = ["name"]
+    verbose_name = "Semantic Domain"
+    verbose_name_plural = "Semantic Domains"
+
+  def __str__(self):
+    return self.name
+
+  def save(self, *args, **kwargs):
+    if not self.active and self.retired_at is None:
+      self.retired_at = timezone.now()
+    elif self.active:
+      self.retired_at = None
+    super().save(*args, **kwargs)
+
+
+# -------------------------------------------------------------------
+# SemanticModel
+# -------------------------------------------------------------------
+class SemanticModel(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable portable identity of this Semantic Model.",
+  )
+  domain = models.ForeignKey(
+    SemanticDomain,
+    on_delete=models.SET_NULL,
+    null=True,
+    blank=True,
+    related_name="semantic_models",
+    help_text="Optional business analysis area containing this model.",
+  )
+  fact_dataset = models.ForeignKey(
+    TargetDataset,
+    on_delete=models.PROTECT,
+    related_name="fact_semantic_models",
+    help_text="One Serving dataset providing this model's facts and confirmed Grain.",
+  )
+  name = models.CharField(max_length=100,
+    help_text="Business name of this single-fact Semantic Model.",
+  )
+  description = models.CharField(max_length=255, blank=True, default="",
+    help_text="Optional explanation of the analytical context.",
+  )
+  active = models.BooleanField(default=True,
+    help_text="Whether this Semantic Model is active (semantic validity is validated separately).",
+  )
+  retired_at = models.DateTimeField(blank=True, null=True,
+    help_text="Set when the Semantic Model is inactive; cleared on activation.",
+  )
+
+  class Meta:
+    db_table = "semantic_model"
+    ordering = ["name"]
+    verbose_name = "Semantic Model"
+    verbose_name_plural = "Semantic Models"
+    constraints = [
+      models.UniqueConstraint(
+        fields=["domain", "name"],
+        condition=Q(domain__isnull=False),
+        name="unique_semantic_model_domain_name",
+      ),
+      models.UniqueConstraint(
+        fields=["name"],
+        condition=Q(domain__isnull=True),
+        name="unique_semantic_model_unassigned_name",
+      ),
+    ]
+
+  def __str__(self):
+    return self.name
+
+  def save(self, *args, **kwargs):
+    if not self.active and self.retired_at is None:
+      self.retired_at = timezone.now()
+    elif self.active:
+      self.retired_at = None
+    super().save(*args, **kwargs)
+
+
+# -------------------------------------------------------------------
+# SemanticDimension
+# -------------------------------------------------------------------
+class SemanticDimension(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable identity for environment promotion and renaming.",
+  )
+  name = models.CharField(max_length=100, unique=True,
+    help_text="Reusable business dimension name.",
+  )
+  description = models.CharField(max_length=255, blank=True, default="")
+  source_dataset = models.ForeignKey(
+    TargetDataset, on_delete=models.PROTECT, related_name="semantic_dimensions",
+    help_text="Serving dataset publishing the Dimension's physical fields.",
+  )
+  label_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT, null=True, blank=True,
+    related_name="semantic_dimension_labels",
+    help_text="Optional label field published by the Dimension Serving dataset.",
+  )
+  calendar_definition = models.ForeignKey(
+    "CalendarDefinition", on_delete=models.PROTECT, null=True, blank=True,
+    related_name="semantic_dimensions",
+    help_text="Explicit generated Calendar binding. A name or DATE type alone is not sufficient.",
+  )
+  active = models.BooleanField(default=True)
+  retired_at = models.DateTimeField(blank=True, null=True)
+
+  class Meta:
+    db_table = "semantic_dimension"
+    ordering = ["name"]
+
+  def __str__(self):
+    return self.name
+
+  def save(self, *args, **kwargs):
+    if not self.active and self.retired_at is None:
+      self.retired_at = timezone.now()
+    elif self.active:
+      self.retired_at = None
+    super().save(*args, **kwargs)
+
+  def clean(self):
+    super().clean()
+    if self.label_column_id and self.source_dataset_id:
+      if self.label_column.target_dataset_id != self.source_dataset_id:
+        raise ValidationError({"label_column": "Select a field from this Dimension's Serving dataset."})
+
+
+# -------------------------------------------------------------------
+# SemanticDimensionKeyComponent
+# -------------------------------------------------------------------
+class SemanticDimensionKeyComponent(AuditFields):
+  dimension = models.ForeignKey(
+    SemanticDimension, on_delete=models.CASCADE, related_name="key_components",
+  )
+  target_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT, related_name="semantic_dimension_key_components",
+  )
+
+  class Meta:
+    db_table = "semantic_dimension_key_component"
+    ordering = ["target_column__ordinal_position", "target_column__id"]
+    constraints = [
+      models.UniqueConstraint(fields=["dimension", "target_column"], name="unique_sem_dimension_key_component"),
+    ]
+
+  def clean(self):
+    super().clean()
+    if self.dimension_id and self.target_column_id:
+      if self.dimension.source_dataset_id != self.target_column.target_dataset_id:
+        raise ValidationError({"target_column": "Dimension keys must belong to the Dimension Serving dataset."})
+
+
+# -------------------------------------------------------------------
+# SemanticDimensionAttribute
+# -------------------------------------------------------------------
+class SemanticDimensionAttribute(AuditFields):
+  dimension = models.ForeignKey(
+    SemanticDimension, on_delete=models.CASCADE, related_name="attributes",
+  )
+  target_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT, related_name="semantic_dimension_attributes",
+  )
+
+  class Meta:
+    db_table = "semantic_dimension_attribute"
+    ordering = ["target_column__ordinal_position", "target_column__id"]
+    constraints = [
+      models.UniqueConstraint(fields=["dimension", "target_column"], name="unique_sem_dimension_attribute"),
+    ]
+
+  def clean(self):
+    super().clean()
+    if self.dimension_id and self.target_column_id:
+      if self.dimension.source_dataset_id != self.target_column.target_dataset_id:
+        raise ValidationError({"target_column": "Dimension attributes must belong to the Dimension Serving dataset."})
+
+
+# -------------------------------------------------------------------
+# SemanticHierarchy
+# -------------------------------------------------------------------
+class SemanticHierarchy(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+  dimension = models.ForeignKey(
+    SemanticDimension, on_delete=models.CASCADE, related_name="hierarchies",
+  )
+  name = models.CharField(max_length=100)
+  description = models.CharField(max_length=255, blank=True, default="")
+  calendar_kind = models.CharField(
+    max_length=20, choices=CALENDAR_HIERARCHY_KIND_CHOICES, blank=True, default="",
+    help_text="Explicit Calendar hierarchy kind; empty for ordinary business hierarchies.",
+  )
+
+  class Meta:
+    db_table = "semantic_hierarchy"
+    ordering = ["dimension", "name"]
+    constraints = [
+      models.UniqueConstraint(fields=["dimension", "name"], name="unique_sem_hierarchy_dimension_name"),
+    ]
+
+  def __str__(self):
+    return f"{self.dimension.name} · {self.name}"
+
+
+# -------------------------------------------------------------------
+# SemanticHierarchyLevel
+# -------------------------------------------------------------------
+class SemanticHierarchyLevel(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+  hierarchy = models.ForeignKey(
+    SemanticHierarchy, on_delete=models.CASCADE, related_name="levels",
+  )
+  name = models.CharField(max_length=100)
+  label_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT, null=True, blank=True,
+    related_name="semantic_hierarchy_level_labels",
+  )
+  ordinal_position = models.PositiveIntegerField(
+    help_text="Ordered from detail (1) to coarser levels. Managed by the Hierarchy service.",
+  )
+  calendar_period = models.CharField(
+    max_length=24, choices=CALENDAR_PERIOD_CHOICES, blank=True, default="",
+    help_text="Typed Calendar period; empty for ordinary business hierarchy levels.",
+  )
+
+  class Meta:
+    db_table = "semantic_hierarchy_level"
+    ordering = ["hierarchy", "ordinal_position", "id"]
+    constraints = [
+      models.UniqueConstraint(fields=["hierarchy", "ordinal_position"], name="unique_sem_hierarchy_level_position"),
+      models.UniqueConstraint(fields=["hierarchy", "name"], name="unique_sem_hierarchy_level_name"),
+    ]
+
+  def clean(self):
+    super().clean()
+    if self.hierarchy_id and self.label_column_id:
+      if self.label_column.target_dataset_id != self.hierarchy.dimension.source_dataset_id:
+        raise ValidationError({"label_column": "Select a label from this Hierarchy's Dimension Serving dataset."})
+
+
+# -------------------------------------------------------------------
+# SemanticHierarchyLevelKeyComponent
+# -------------------------------------------------------------------
+class SemanticHierarchyLevelKeyComponent(AuditFields):
+  hierarchy_level = models.ForeignKey(
+    SemanticHierarchyLevel, on_delete=models.CASCADE, related_name="key_components",
+  )
+  target_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT, related_name="semantic_hierarchy_level_key_components",
+  )
+
+  class Meta:
+    db_table = "semantic_hierarchy_level_key_component"
+    ordering = ["target_column__ordinal_position", "target_column__id"]
+    constraints = [
+      models.UniqueConstraint(fields=["hierarchy_level", "target_column"], name="unique_sem_hierarchy_level_key"),
+    ]
+
+  def clean(self):
+    super().clean()
+    if self.hierarchy_level_id and self.target_column_id:
+      if self.target_column.target_dataset_id != self.hierarchy_level.hierarchy.dimension.source_dataset_id:
+        raise ValidationError({"target_column": "Hierarchy level keys must belong to the Dimension Serving dataset."})
+
+
+# -------------------------------------------------------------------
+# SemanticRelationship
+# -------------------------------------------------------------------
+class SemanticRelationship(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable portable identity of this Model-to-Dimension Relationship Role.",
+  )
+  semantic_model = models.ForeignKey(
+    SemanticModel, on_delete=models.CASCADE, related_name="relationships",
+    help_text="Semantic Model whose Fact Dataset supplies the source keys.",
+  )
+  dimension = models.ForeignKey(
+    SemanticDimension, on_delete=models.PROTECT, related_name="relationships",
+    help_text="Reusable Dimension being joined to the Fact Dataset.",
+  )
+  role = models.CharField(max_length=100,
+    help_text="Business role of this Dimension within the Model (for example, Order Date).",
+  )
+  cardinality = models.CharField(max_length=20, choices=RELATIONSHIP_TYPE_CHOICES,
+    help_text="Multiplicity from Fact Dataset (source) to Dimension (target).",
+  )
+
+  class Meta:
+    db_table = "semantic_relationship"
+    ordering = ["semantic_model", "role", "id"]
+    constraints = [
+      models.UniqueConstraint(fields=["semantic_model", "role"],
+        name="unique_sem_relationship_model_role"),
+    ]
+
+  def __str__(self):
+    return f"{self.semantic_model.name} · {self.role}"
+
+  def clean(self):
+    super().clean()
+    if self.semantic_model_id and self.semantic_model.fact_dataset.target_schema.short_name != "serving":
+      raise ValidationError({"semantic_model": "The Semantic Model must publish a Serving Fact Dataset."})
+    if self.dimension_id and self.dimension.source_dataset.target_schema.short_name != "serving":
+      raise ValidationError({"dimension": "A Semantic Relationship must target a Serving Dimension."})
+
+
+# -------------------------------------------------------------------
+# SemanticRelationshipComponent
+# -------------------------------------------------------------------
+class SemanticRelationshipComponent(AuditFields):
+  relationship = models.ForeignKey(
+    SemanticRelationship, on_delete=models.CASCADE, related_name="components",
+  )
+  source_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT,
+    related_name="semantic_relationship_source_components",
+    help_text="Column of the Semantic Model's Serving Fact Dataset.",
+  )
+  target_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT,
+    related_name="semantic_relationship_target_components",
+    help_text="Corresponding column of the Dimension's Serving Dataset.",
+  )
+
+  class Meta:
+    db_table = "semantic_relationship_component"
+    ordering = ["target_column__ordinal_position", "target_column__id"]
+    constraints = [
+      models.UniqueConstraint(fields=["relationship", "source_column"],
+        name="unique_sem_rel_source_component"),
+      models.UniqueConstraint(fields=["relationship", "target_column"],
+        name="unique_sem_rel_target_component"),
+    ]
+
+  def clean(self):
+    super().clean()
+    if not self.relationship_id:
+      return
+    if self.source_column_id and self.source_column.target_dataset_id != self.relationship.semantic_model.fact_dataset_id:
+      raise ValidationError({"source_column": "Select a column from this Model's Serving Fact Dataset."})
+    if self.target_column_id and self.target_column.target_dataset_id != self.relationship.dimension.source_dataset_id:
+      raise ValidationError({"target_column": "Select a column from this Relationship's Serving Dimension."})
+
+
+# -------------------------------------------------------------------
+# SemanticMetric
+# -------------------------------------------------------------------
+class SemanticMetric(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable portable identity of this Semantic Metric.",
+  )
+  semantic_model = models.ForeignKey(
+    SemanticModel, on_delete=models.CASCADE, related_name="metrics",
+    help_text="Semantic Model that owns the Metric.",
+  )
+  name = models.CharField(max_length=100,
+    help_text="Business name of the Metric within its Semantic Model.",
+  )
+  description = models.CharField(max_length=255, blank=True, default="",
+    help_text="Business definition of the Metric.",
+  )
+  metric_type = models.CharField(max_length=20, choices=SEMANTIC_METRIC_TYPE_CHOICES, default="base",
+    help_text="Base Metrics aggregate a Serving column; Derived Metrics reference Metrics.",
+  )
+  source_column = models.ForeignKey(
+    TargetColumn, on_delete=models.PROTECT, null=True, blank=True,
+    related_name="semantic_metrics",
+    help_text="Source Serving column for a Base Metric; blank for Derived Metrics.",
+  )
+  base_aggregation = models.CharField(
+    max_length=30, choices=SEMANTIC_AGGREGATION_CHOICES, blank=True, default="",
+    help_text="Structured aggregation for a Base Metric; blank for Derived Metrics.",
+  )
+  format = models.CharField(max_length=50, blank=True, default="",
+    help_text="Consumer display format (for example, currency, percentage, or number).",
+  )
+  unit = models.CharField(max_length=50, blank=True, default="",
+    help_text="Unit of measure, where applicable.",
+  )
+  active = models.BooleanField(default=True,
+    help_text="Whether this Metric remains active. Semantic validity is evaluated separately.",
+  )
+  retired_at = models.DateTimeField(null=True, blank=True,
+    help_text="Set on retirement and cleared on reactivation.",
+  )
+
+  class Meta:
+    db_table = "semantic_metric"
+    ordering = ["semantic_model", "name", "id"]
+    constraints = [
+      models.UniqueConstraint(fields=["semantic_model", "name"], name="unique_semantic_metric_model_name"),
+      models.CheckConstraint(
+        condition=(
+          Q(metric_type="base", source_column__isnull=False) & ~Q(base_aggregation="")
+          | Q(metric_type="derived", source_column__isnull=True, base_aggregation="")
+        ),
+        name="semantic_metric_type_fields_consistent",
+      ),
+    ]
+
+  def __str__(self):
+    return f"{self.semantic_model.name} · {self.name}"
+
+  def clean(self):
+    super().clean()
+    if self.metric_type == "base":
+      if not self.source_column_id:
+        raise ValidationError({"source_column": "Choose a Serving source column for a Base Metric."})
+      if not self.base_aggregation:
+        raise ValidationError({"base_aggregation": "Choose the Base Metric aggregation."})
+      if self.semantic_model_id and self.source_column.target_dataset_id != self.semantic_model.fact_dataset_id:
+        raise ValidationError({"source_column": "Choose a column from this Model's Fact Dataset."})
+    elif self.metric_type == "derived":
+      if self.source_column_id or self.base_aggregation:
+        raise ValidationError("Derived Metrics reference other Metrics and cannot use a physical source or aggregation.")
+
+  def save(self, *args, **kwargs):
+    if not self.active and self.retired_at is None:
+      self.retired_at = timezone.now()
+    elif self.active:
+      self.retired_at = None
+    super().save(*args, **kwargs)
+
+
+# -------------------------------------------------------------------
+# SemanticMetricRollupBehavior
+# -------------------------------------------------------------------
+class SemanticMetricRollupBehavior(AuditFields):
+  metric = models.ForeignKey(
+    SemanticMetric, on_delete=models.CASCADE, related_name="rollup_behaviors",
+  )
+  relationship = models.ForeignKey(
+    SemanticRelationship, on_delete=models.CASCADE, related_name="metric_rollup_behaviors",
+  )
+  strategy = models.CharField(max_length=30, choices=SEMANTIC_ROLLUP_STRATEGY_CHOICES,
+    help_text="Rollup behavior for this Metric along this Relationship Role.",
+  )
+
+  class Meta:
+    db_table = "semantic_metric_rollup_behavior"
+    ordering = ["metric", "relationship", "id"]
+    constraints = [
+      models.UniqueConstraint(fields=["metric", "relationship"], name="unique_sem_metric_role_rollup"),
+    ]
+
+  def __str__(self):
+    return f"{self.metric} · {self.relationship.role}: {self.strategy}"
+
+  def clean(self):
+    super().clean()
+    if self.metric_id and self.relationship_id:
+      if self.metric.semantic_model_id != self.relationship.semantic_model_id:
+        raise ValidationError({"relationship": "Choose a Relationship Role from the Metric's Model."})
+      if self.metric.metric_type != "base":
+        raise ValidationError({"metric": "Relationship Rollup Behavior belongs to a Base Metric."})
+
+
+# -------------------------------------------------------------------
+# SemanticMetricExpressionNode
+# -------------------------------------------------------------------
+class SemanticMetricExpressionNode(AuditFields):
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable identity of this expression node across promotions and edits.",
+  )
+  metric = models.ForeignKey(
+    SemanticMetric, on_delete=models.CASCADE, related_name="expression_nodes",
+    help_text="Derived Metric whose expression contains this node.",
+  )
+  parent = models.ForeignKey(
+    "self", on_delete=models.CASCADE, null=True, blank=True, related_name="children",
+    help_text="Parent operator; blank only for the expression root.",
+  )
+  ordinal_position = models.PositiveIntegerField(default=1,
+    help_text="Operand order within one operator; managed by the expression service.",
+  )
+  node_type = models.CharField(max_length=30, choices=SEMANTIC_EXPRESSION_NODE_TYPE_CHOICES)
+  referenced_metric = models.ForeignKey(
+    SemanticMetric, on_delete=models.PROTECT, null=True, blank=True,
+    related_name="referenced_by_expression_nodes",
+  )
+  literal_value = models.DecimalField(
+    max_digits=38, decimal_places=12, null=True, blank=True,
+  )
+
+  class Meta:
+    db_table = "semantic_metric_expression_node"
+    ordering = ["metric", "parent_id", "ordinal_position", "id"]
+    constraints = [
+      models.UniqueConstraint(
+        fields=["metric"], condition=Q(parent__isnull=True),
+        name="unique_sem_metric_expr_root",
+      ),
+      models.UniqueConstraint(
+        fields=["parent", "ordinal_position"],
+        condition=Q(parent__isnull=False),
+        name="unique_sem_metric_expr_operand",
+      ),
+      models.CheckConstraint(
+        condition=(
+          Q(node_type="metric_reference", referenced_metric__isnull=False, literal_value__isnull=True)
+          | Q(node_type="literal", referenced_metric__isnull=True, literal_value__isnull=False)
+          | Q(node_type__in=["add", "subtract", "multiply", "divide", "negate"],
+              referenced_metric__isnull=True, literal_value__isnull=True)
+        ),
+        name="sem_metric_expr_payload",
+      ),
+    ]
+
+  def clean(self):
+    super().clean()
+    if self.metric_id and self.metric.metric_type != "derived":
+      raise ValidationError({"metric": "Expression nodes belong to a Derived Metric."})
+    if self.parent_id:
+      if self.parent_id == self.pk:
+        raise ValidationError({"parent": "An expression node cannot parent itself."})
+      if self.metric_id and self.parent.metric_id != self.metric_id:
+        raise ValidationError({"parent": "Choose an expression parent from the same Metric."})
+    if self.node_type == "metric_reference":
+      if not self.referenced_metric_id or self.literal_value is not None:
+        raise ValidationError("Metric References require a Metric and cannot contain a literal.")
+    elif self.node_type == "literal":
+      if self.literal_value is None or self.referenced_metric_id:
+        raise ValidationError("Numeric Literals require a value and cannot reference a Metric.")
+    elif self.node_type in {"add", "subtract", "multiply", "divide", "negate"}:
+      if self.referenced_metric_id or self.literal_value is not None:
+        raise ValidationError("Operators cannot contain a Metric reference or literal payload.")
+
+
+# -------------------------------------------------------------------
+# SemanticMetricContextOverride
+# -------------------------------------------------------------------
+class SemanticMetricContextOverride(AuditFields):
+  metric_reference = models.ForeignKey(
+    SemanticMetricExpressionNode, on_delete=models.CASCADE, related_name="context_overrides",
+    help_text="Metric Reference whose evaluation context is overridden.",
+  )
+  relationship = models.ForeignKey(
+    SemanticRelationship, on_delete=models.PROTECT, related_name="+",
+    help_text="Relationship Role being preserved, coarsened, or removed.",
+  )
+  state = models.CharField(max_length=20, choices=SEMANTIC_CONTEXT_STATE_CHOICES)
+  hierarchy = models.ForeignKey(
+    SemanticHierarchy, on_delete=models.PROTECT, null=True, blank=True, related_name="+",
+  )
+  target_level = models.ForeignKey(
+    SemanticHierarchyLevel, on_delete=models.PROTECT, null=True, blank=True, related_name="+",
+  )
+
+  class Meta:
+    db_table = "semantic_metric_context_override"
+    ordering = ["metric_reference", "relationship", "id"]
+    constraints = [
+      models.UniqueConstraint(fields=["metric_reference", "relationship"],
+        name="unique_sem_metric_ref_role_ctx"),
+      models.CheckConstraint(
+        condition=(
+          Q(state="roll_up", hierarchy__isnull=False, target_level__isnull=False)
+          | Q(state__in=["current", "remove"], hierarchy__isnull=True, target_level__isnull=True)
+        ),
+        name="sem_metric_ctx_target_fields",
+      ),
+    ]
+
+  def clean(self):
+    super().clean()
+    if self.metric_reference_id and self.metric_reference.node_type != "metric_reference":
+      raise ValidationError({"metric_reference": "Context Overrides apply only to Metric Reference nodes."})
+    if self.metric_reference_id and self.relationship_id:
+      if self.metric_reference.metric.semantic_model_id != self.relationship.semantic_model_id:
+        raise ValidationError({"relationship": "Choose a Relationship Role from the Derived Metric's Model."})
+    if self.state == "roll_up":
+      if not self.hierarchy_id or not self.target_level_id:
+        raise ValidationError("ROLL_UP requires a Hierarchy and a target Level.")
+      if self.hierarchy_id and self.relationship_id and self.hierarchy.dimension_id != self.relationship.dimension_id:
+        raise ValidationError({"hierarchy": "Choose a Hierarchy belonging to the Relationship's Dimension."})
+      if self.target_level_id and self.hierarchy_id and self.target_level.hierarchy_id != self.hierarchy_id:
+        raise ValidationError({"target_level": "Choose a Level from the selected Hierarchy."})
+    elif self.state in {"current", "remove"} and (self.hierarchy_id or self.target_level_id):
+      raise ValidationError("CURRENT and REMOVE must not declare a Hierarchy or target Level.")
+
+
+
+# -------------------------------------------------------------------
+# SemanticMetricTimeContext
+# -------------------------------------------------------------------
+class SemanticMetricTimeContext(AuditFields):
+  metric_reference = models.OneToOneField(
+    SemanticMetricExpressionNode, on_delete=models.CASCADE, related_name="time_context",
+    help_text="Metric Reference to be evaluated in a specific Calendar time context.",
+  )
+  relationship = models.ForeignKey(
+    SemanticRelationship, on_delete=models.PROTECT, related_name="+",
+    help_text="Calendar Relationship Role for this Metric Reference.",
+  )
+  hierarchy = models.ForeignKey(
+    SemanticHierarchy, on_delete=models.PROTECT, related_name="+",
+    help_text="Selected Calendar hierarchy (for example, Gregorian or Fiscal).",
+  )
+  range_strategy = models.CharField(
+    max_length=30, choices=SEMANTIC_TIME_RANGE_CHOICES, default="current",
+  )
+  shift_strategy = models.CharField(
+    max_length=30, choices=SEMANTIC_TIME_SHIFT_CHOICES, default="none",
+  )
+  rolling_count = models.PositiveIntegerField(null=True, blank=True,
+    help_text="Number of Calendar periods for ROLLING.",
+  )
+  rolling_level = models.ForeignKey(
+    SemanticHierarchyLevel, on_delete=models.PROTECT, null=True, blank=True,
+    related_name="+", help_text="Calendar period level used by ROLLING.",
+  )
+
+  class Meta:
+    db_table = "semantic_metric_time_context"
+    ordering = ["metric_reference", "id"]
+    constraints = [
+      models.CheckConstraint(
+        condition=(
+          Q(range_strategy="rolling", rolling_count__gt=0, rolling_level__isnull=False)
+          | (~Q(range_strategy="rolling") & Q(rolling_count__isnull=True, rolling_level__isnull=True))
+        ),
+        name="sem_metric_time_rolling_fields",
+      ),
+    ]
+
+  def clean(self):
+    super().clean()
+    errors = {}
+    if self.metric_reference_id and self.metric_reference.node_type != "metric_reference":
+      errors["metric_reference"] = "Time Context applies only to Metric Reference nodes."
+    if self.metric_reference_id and self.relationship_id:
+      if self.metric_reference.metric.semantic_model_id != self.relationship.semantic_model_id:
+        errors["relationship"] = "Choose a Relationship Role from the Derived Metric's Model."
+    if self.relationship_id and self.hierarchy_id:
+      if self.hierarchy.dimension_id != self.relationship.dimension_id:
+        errors["hierarchy"] = "Choose a Hierarchy belonging to the Relationship's Dimension."
+    if self.range_strategy == "rolling":
+      if not self.rolling_count or not self.rolling_level_id:
+        errors["rolling_count"] = "ROLLING requires a positive period count and a Calendar Level."
+      elif self.hierarchy_id and self.rolling_level.hierarchy_id != self.hierarchy_id:
+        errors["rolling_level"] = "Choose a rolling Level from the selected Calendar Hierarchy."
+    elif self.rolling_count is not None or self.rolling_level_id:
+      errors["rolling_count"] = "Only ROLLING uses a period count or Level."
+    if errors:
+      raise ValidationError(errors)
 
 
 # -------------------------------------------------------------------

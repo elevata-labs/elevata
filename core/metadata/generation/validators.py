@@ -424,7 +424,7 @@ def validate_bizcore_target_dataset(td: "TargetDataset") -> List[str]:
   - Only validate if target_schema.short_name == 'bizcore'
   - Check that:
       * biz_entity_role is set
-      * biz_grain_note is set
+      * an optional structured Grain description is provided (advisory only)
   """
   issues: List[str] = []
 
@@ -441,10 +441,18 @@ def validate_bizcore_target_dataset(td: "TargetDataset") -> List[str]:
       "(expected e.g. 'core_entity', 'fact', 'dimension', 'reference')."
     )
 
-  if not td.biz_grain_note:
+  # Normal Bizcore datasets may execute without a confirmed structured Grain.
+  # Preserve the previous descriptive advisory; do not require CONFIRMED here.
+  grain_description = (
+    apps.get_model("metadata", "DatasetGrain")
+    .objects.filter(target_dataset_id=td.pk)
+    .values_list("description", flat=True)
+    .first()
+  )
+  if not (grain_description or "").strip():
     issues.append(
-      "BizCore dataset has no biz_grain_note set "
-      "(expected a human-readable description of the business grain)."
+      "BizCore dataset has no Grain description "
+      "(an optional human-readable description of the analytical observation level)."
     )
 
   return issues

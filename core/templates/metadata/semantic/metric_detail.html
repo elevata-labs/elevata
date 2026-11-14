@@ -1,0 +1,33 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+{% extends "base.html" %}
+{% block title %}{{ metric.name }} · elevata{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-start mb-3"><div><a href="{% url 'semantic_model_detail' metric.semantic_model.pk %}" class="small">{{ metric.semantic_model.name }}</a><h1 class="h4 mt-2">{{ metric.name }}</h1><p class="text-muted small">{{ metric.description }}</p></div>{% if can_edit %}{% if metric.metric_type == 'base' %}<a class="btn btn-sm btn-primary" href="{% url 'semantic_base_metric_edit' metric.semantic_model.pk metric.pk %}">Edit Base Metric</a>{% else %}<a class="btn btn-sm btn-primary" href="{% url 'semantic_derived_metric_edit' metric.semantic_model.pk metric.pk %}">Edit Metric</a>{% endif %}{% endif %}</div>
+<div class="row g-3 mb-3"><div class="col-lg-6"><div class="card h-100"><div class="card-header fw-semibold">Metric Contract</div><div class="card-body small"><p><strong>Type:</strong> {{ metric.get_metric_type_display }}</p>{% if metric.metric_type == 'base' %}<p><strong>Serving source:</strong> {{ metric.source_column.target_column_name }}</p><p><strong>Aggregation:</strong> {{ metric.get_base_aggregation_display }}</p>{% else %}<p>Structured expression over Metric References</p>{% endif %}<p><strong>Format:</strong> {{ metric.format|default:'—' }} <strong>Unit:</strong> {{ metric.unit|default:'—' }}</p><p><strong>Additivity:</strong> {{ additivity }}</p><p><strong>Lifecycle:</strong> {% if metric.active %}Active{% else %}Retired{% endif %}</p></div></div></div>
+<div class="col-lg-6"><div class="card h-100"><div class="card-header fw-semibold">Validation</div><div class="card-body">{% if validation.valid %}<span class="text-success">Valid</span>{% else %}<p class="text-warning small">Not ready for publication; changes remain possible.</p><ul class="small">{% for issue in validation.issues %}<li>{% if issue.message %}{{ issue.message }}{% else %}{{ issue }}{% endif %}</li>{% endfor %}</ul>{% endif %}</div></div></div></div>
+{% if metric.metric_type == 'base' %}<div class="card"><div class="card-header d-flex justify-content-between align-items-center"><span class="fw-semibold">Relationship Rollup Behavior</span>{% if can_edit %}<a href="{% url 'semantic_metric_rollup' metric.semantic_model.pk metric.pk %}" class="btn btn-sm btn-outline-primary">Set Rollup</a>{% endif %}</div><ul class="list-group list-group-flush">{% for rollup in rollups %}<li class="list-group-item">{{ rollup.relationship.role }} · {{ rollup.get_strategy_display }}</li>{% empty %}<li class="list-group-item text-muted small">Default aggregation applies to every Relationship.</li>{% endfor %}</ul></div>{% else %}
+<div class="card"><div class="card-header fw-semibold">Expression Nodes</div><div class="card-body"><p class="text-muted small">Each Metric Reference may define its own Evaluation Context and Time Intelligence. The current editor supports creating simple binary expressions and changing references without replacing node identity.</p><table class="table table-sm align-middle"><thead><tr><th>Node</th><th>Operation / Metric</th><th>Reference Context</th></tr></thead><tbody>{% for node in nodes %}<tr><td>{{ node.ordinal_position }}</td><td>{% if node.node_type == 'metric_reference' %}{{ node.referenced_metric.name }}{% elif node.node_type == 'literal' %}{{ node.literal_value }}{% else %}{{ node.node_type }}{% endif %}</td><td>{% if node.node_type == 'metric_reference' %}
+{% for override in node.context_overrides.all %}<div class="small">{{ override.relationship.role }}: {{ override.get_state_display }}{% if override.target_level %} → {{ override.target_level.name }}{% endif %}</div>{% endfor %}
+{% if node.time_context %}<div class="small">{{ node.time_context.relationship.role }}: {{ node.time_context.get_range_strategy_display }} / {{ node.time_context.get_shift_strategy_display }}</div>{% endif %}
+{% if can_edit %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'semantic_metric_reference_edit' metric.semantic_model.pk metric.pk node.pk %}">Reference</a> <a class="btn btn-sm btn-outline-secondary" href="{% url 'semantic_metric_context_edit' metric.semantic_model.pk metric.pk node.pk %}">Context</a> <a class="btn btn-sm btn-outline-secondary" href="{% url 'semantic_metric_time_edit' metric.semantic_model.pk metric.pk node.pk %}">Time</a>{% endif %}{% endif %}</td></tr>{% empty %}<tr><td colspan="3" class="text-muted">No expression defined.</td></tr>{% endfor %}</tbody></table></div></div>{% endif %}
+{% endblock %}

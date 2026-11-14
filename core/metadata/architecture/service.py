@@ -56,7 +56,11 @@ class ArchitectureStateService:
       self.build_dataset_state(dataset)
       for dataset in datasets
     )
-    return ArchitectureState(datasets=dataset_states)
+    from metadata.architecture.semantic_contract_state import build_semantic_contract_state
+    return ArchitectureState(
+      datasets=dataset_states,
+      semantic_contract=build_semantic_contract_state(),
+    )
 
   def build_dataset_state(self, dataset: TargetDataset) -> DatasetState:
     """

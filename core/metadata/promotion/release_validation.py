@@ -27,6 +27,8 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
+from django.apps import apps
+
 from metadata.generation.hashing import RUNTIME_PEPPER_TOKEN
 from metadata.promotion.model_contracts import (
   REQUIRED_SYSTEM_MANAGED_TARGET_SCHEMA_KEYS,
@@ -158,6 +160,7 @@ def validate_architecture_release_bundle(
   errors.extend(_validate_target_schema_registry(bundle))
   errors.extend(_validate_source_ingestion_configs(bundle))
   errors.extend(_validate_surrogate_expression_runtime_bindings(bundle))
+  errors.extend(_validate_semantic_transport_graph(bundle))
   ordered_errors = tuple(sorted(
     errors,
     key=lambda item: (
@@ -455,3 +458,105 @@ def _is_absolute_local_path(value: str) -> bool:
     or text.startswith("\\\\")
     or bool(_WINDOWS_ABSOLUTE_PATH_RE.match(text))
   )
+
+
+def _validate_semantic_transport_graph(
+  bundle: ArchitectureReleaseBundle,
+) -> list[ArchitectureReleaseValidationIssue]:
+  """Validate portable semantic bindings without querying the live database.
+
+  A release is an immutable, independently deployable graph. Model-level
+  authoring checks alone cannot prove that its exported foreign keys resolve
+  to objects in the same release. The promotion planner and target runner both
+  reuse release validation, so missing references fail before deployment.
+
+  Incomplete draft semantics are permitted: activation is a lifecycle flag,
+  not proof that a complete Semantic Model is ready for publication.
+  """
+  objects = bundle.snapshot.metadata.objects
+  by_key = {obj.object_key: obj for obj in objects}
+  issues: list[ArchitectureReleaseValidationIssue] = []
+
+  def issue(code, obj, field, message):
+    issues.append(ArchitectureReleaseValidationIssue(
+      code=code,
+      message=message,
+      object_key=obj.object_key,
+      field_path=f"{obj.model_name}.{field}",
+    ))
+
+  def resolve(obj, field_name, expected_model=None):
+    value = obj.fields.get(field_name)
+    if value is None or value == "":
+      return None
+    referenced = by_key.get(value)
+    if referenced is None:
+      issue(
+        "semantic_reference_missing", obj, field_name,
+        f"{obj.model_name}.{field_name} references an object missing "
+        "from this Architecture Release. Repair the reference in DEV "
+        "and create a new release.",
+      )
+    elif expected_model and referenced.model_name != expected_model:
+      issue(
+        "semantic_reference_wrong_type", obj, field_name,
+        f"{obj.model_name}.{field_name} must reference {expected_model}, "
+        f"not {referenced.model_name}. Repair the binding in DEV.",
+      )
+      return None
+    return referenced
+
+  tracked_names = {
+    obj.model_name for obj in objects
+    if obj.model_name.startswith("Semantic")
+    or obj.model_name in {"DatasetGrain", "DatasetGrainComponent", "CalendarDefinition"}
+  }
+  for obj in objects:
+    if obj.model_name not in tracked_names:
+      continue
+    # Obtain foreign-key contracts from the same Django model definition
+    # used by the portable snapshot registry; do not maintain a second
+    # handwritten list of semantic reference fields.
+    model = apps.get_model("metadata", obj.model_name)
+    for field in model._meta.concrete_fields:
+      if not field.is_relation or not (field.many_to_one or field.one_to_one):
+        continue
+      if field.name not in obj.fields:
+        continue
+      resolve(obj, field.name, field.related_model.__name__)
+
+  def require_serving(obj, field_name):
+    dataset = resolve(obj, field_name, "TargetDataset")
+    if dataset is None:
+      return
+    schema = resolve(dataset, "target_schema", "TargetSchema")
+    if schema is not None and schema.fields.get("short_name") != "serving":
+      issue(
+        "semantic_requires_serving", obj, field_name,
+        f"{obj.model_name}.{field_name} must bind to Serving. "
+        "Choose a Serving dataset in DEV and create a new release.",
+      )
+
+  for obj in objects:
+    if obj.model_name == "SemanticModel":
+      require_serving(obj, "fact_dataset")
+    elif obj.model_name == "SemanticDimension":
+      require_serving(obj, "source_dataset")
+    elif obj.model_name == "CalendarDefinition":
+      dataset = resolve(obj, "generated_dataset", "TargetDataset")
+      if dataset is not None:
+        schema = resolve(dataset, "target_schema", "TargetSchema")
+        if schema is not None and schema.fields.get("short_name") != "bizcore":
+          issue(
+            "calendar_requires_bizcore", obj, "generated_dataset",
+            "A generated Calendar must bind to a Bizcore dataset. "
+            "Correct its generated dataset in DEV.",
+          )
+
+  # The caller sorts findings together with all existing release checks.
+  # Deduplicate missing references encountered in both the generic FK
+  # pass and the Serving/Calendar boundary checks.
+  return list({
+    (item.code, item.object_key, item.field_path): item
+    for item in issues
+  }.values())

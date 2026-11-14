@@ -1,0 +1,28 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+{% extends "base.html" %}
+{% block title %}{{ dimension.name }} · Semantic Dimension · elevata{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between mb-3"><div><a class="small" href="{% url 'semantic_dimension_catalog' %}">Semantic Dimensions</a><h1 class="h4 mt-2">{{ dimension.name }}</h1><p class="small text-muted">{{ dimension.description }}</p></div>{% if can_edit %}<a class="btn btn-primary btn-sm" href="{% url 'semantic_dimension_edit' dimension.pk %}">Edit Dimension</a>{% endif %}</div>
+<div class="row g-3 mb-3"><div class="col-lg-4"><div class="card h-100"><div class="card-body"><h2 class="h6">Source</h2><p class="small">{{ dimension.source_dataset }}</p><p class="small">Label: {{ dimension.label_column|default:'Not selected' }}</p><p class="small">{% if dimension.active %}Active{% else %}Retired{% endif %}</p></div></div></div><div class="col-lg-4"><div class="card h-100"><div class="card-body"><h2 class="h6">Dimension Key</h2><ul class="small mb-0">{% for component in key_components %}<li>{{ component.target_column.target_column_name }}</li>{% empty %}<li>No key defined</li>{% endfor %}</ul></div></div></div><div class="col-lg-4"><div class="card h-100"><div class="card-body"><h2 class="h6">Attributes</h2><ul class="small mb-0">{% for attribute in attributes %}<li>{{ attribute.target_column.target_column_name }}</li>{% empty %}<li>No attributes selected</li>{% endfor %}</ul></div></div></div></div>
+<div class="card"><div class="card-header d-flex justify-content-between align-items-center"><strong>Hierarchies</strong>{% if can_add_hierarchy %}<a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_hierarchy_create' dimension.pk %}">New Hierarchy</a>{% endif %}</div><div class="list-group list-group-flush">{% for hierarchy in hierarchies %}<a class="list-group-item list-group-item-action" href="{% url 'semantic_hierarchy_detail' hierarchy.pk %}"><strong>{{ hierarchy.name }}</strong><div class="small text-muted">{% for level in hierarchy.levels.all %}{{ level.name }}{% if not forloop.last %} → {% endif %}{% empty %}No levels yet{% endfor %}</div></a>{% empty %}<div class="list-group-item text-muted small">No hierarchies defined.</div>{% endfor %}</div></div>
+{% endblock %}

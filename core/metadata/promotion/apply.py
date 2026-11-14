@@ -178,6 +178,7 @@ class EnvironmentPromotionExecutor:
 
     for action in verify_actions:
       self._consume_verify(action)
+    self._stage_semantic_hierarchy_level_positions()
     for action in positive_object_actions:
       self._consume_positive_object(action)
     self._consume_deferred_fields()
@@ -204,6 +205,72 @@ class EnvironmentPromotionExecutor:
         + (": " + "; ".join(details) if details else ".")
       )
     return tuple(self._results)
+
+  def _stage_semantic_hierarchy_level_positions(self) -> None:
+    """
+    Temporarily free occupied hierarchy positions before ordered apply.
+
+    A valid approved reorder (for example 1 <-> 2) cannot be applied as
+    individual UPDATE statements against the immediate uniqueness constraint.
+    Levels being deleted must also vacate their positions before new levels
+    are created. This staging runs inside the existing promotion transaction;
+    convergence is still checked against the exact approved snapshot.
+    """
+    affected: dict[int, dict[int, Model]] = {}
+    for action in self.plan.actions:
+      if action.subject_name != "SemanticHierarchyLevel":
+        continue
+      if action.subject_type != EnvironmentPromotionSubjectType.OBJECT:
+        continue
+      if action.current is None:
+        continue
+      if action.action_type == EnvironmentPromotionActionType.DELETE:
+        pass
+      elif (
+        action.action_type == EnvironmentPromotionActionType.UPDATE
+        and (
+          "ordinal_position" in action.changed_fields
+          or "hierarchy" in action.changed_fields
+        )
+      ):
+        pass
+      else:
+        continue
+      current = _require_action_object(action.current, "current")
+      instance = self._require_instance(
+        current.object_key,
+        expected_model="SemanticHierarchyLevel",
+        action=action,
+      )
+      affected.setdefault(instance.hierarchy_id, {})[instance.pk] = instance
+
+    if not affected:
+      return
+
+    level_model = apps.get_model("metadata", "SemanticHierarchyLevel")
+    for hierarchy_id, instances in sorted(affected.items()):
+      # Keep every temporary position above both the live and approved ranges.
+      # Unchanged levels remain in place, preserving their exact identities.
+      existing = level_model._default_manager.filter(hierarchy_id=hierarchy_id)
+      highest = max((level.ordinal_position for level in existing), default=0)
+      for action in self.plan.actions:
+        if (
+          action.subject_name != "SemanticHierarchyLevel"
+          or action.desired is None
+        ):
+          continue
+        desired = _require_action_object(action.desired, "desired")
+        hierarchy_key = desired.fields.get("hierarchy")
+        hierarchy = self.instances.get(str(hierarchy_key))
+        if hierarchy is not None and hierarchy.pk == hierarchy_id:
+          highest = max(highest, int(desired.fields["ordinal_position"]))
+      for offset, instance in enumerate(
+        sorted(instances.values(), key=lambda level: level.pk), start=1,
+      ):
+        instance.ordinal_position = highest + offset
+        # No planned mutation has been consumed yet. These intermediate
+        # writes must never be represented as separate promotion actions.
+        Model.save(instance, update_fields=["ordinal_position"])
 
   def _consume_verify(self, action: EnvironmentPromotionAction) -> None:
     if action.blocked:

@@ -261,6 +261,20 @@ RELATIONSHIP_TYPE_CHOICES=[
   ("n_to_m", "n to m (future)"),
 ]
 
+GRAIN_STATUS_CHOICES = [
+  ("undefined", "Undefined"),
+  ("suggested", "Suggested"),
+  ("confirmed", "Confirmed"),
+  ("needs_review", "Needs Review"),
+]
+
+GRAIN_PROVENANCE_CHOICES = [
+  ("manual", "Manual"),
+  ("inherited", "Inherited"),
+  ("derived", "Derived"),
+  ("migrated_note", "Migrated Note"),
+]
+
 ENVIRONMENT_CHOICES=[
   ("dev", "Development"),
   ("test", "Test"),
@@ -396,3 +410,73 @@ def classify_type(code: str) -> str:
     return "auto"  
 
   return "manual"
+
+# Business Semantics: Base Metric aggregation and relationship-specific rollup.
+SEMANTIC_METRIC_TYPE_CHOICES = [
+  ("base", "Base Metric"),
+  ("derived", "Derived Metric"),
+]
+
+SEMANTIC_AGGREGATION_CHOICES = [
+  ("sum", "SUM"),
+  ("count", "COUNT"),
+  ("count_distinct", "COUNT DISTINCT"),
+  ("average", "AVERAGE"),
+  ("min", "MIN"),
+  ("max", "MAX"),
+]
+
+SEMANTIC_ROLLUP_STRATEGY_CHOICES = [
+  ("default", "Default"),
+  ("last_available", "Last Available"),
+  ("first_available", "First Available"),
+  ("average", "Average"),
+]
+
+
+
+# Business Semantics: Derived Metric expression and evaluation context.
+SEMANTIC_EXPRESSION_NODE_TYPE_CHOICES = [
+  ("metric_reference", "Metric Reference"),
+  ("literal", "Numeric Literal"),
+  ("add", "Add"),
+  ("subtract", "Subtract"),
+  ("multiply", "Multiply"),
+  ("divide", "Divide"),
+  ("negate", "Negate"),
+]
+
+SEMANTIC_CONTEXT_STATE_CHOICES = [
+  ("current", "Current"),
+  ("roll_up", "Roll Up"),
+  ("remove", "Remove"),
+]
+
+
+# Business Semantics: Time Intelligence is bound to a Calendar Relationship Role.
+SEMANTIC_TIME_RANGE_CHOICES = [
+  ("current", "Current Period"),
+  ("year_to_date", "Year to Date"),
+  ("quarter_to_date", "Quarter to Date"),
+  ("month_to_date", "Month to Date"),
+  ("rolling", "Rolling"),
+]
+
+SEMANTIC_TIME_SHIFT_CHOICES = [
+  ("none", "No Shift"),
+  ("previous_period", "Previous Period"),
+  ("previous_year", "Previous Year"),
+]
+
+
+# Generated Calendar: configuration and typed hierarchy semantics.
+CALENDAR_RANGE_MODE_CHOICES = [("rolling", "Rolling years"), ("fixed", "Fixed years")]
+CALENDAR_RETENTION_CHOICES = [("keep_history", "Keep history"), ("prune_to_range", "Prune to range")]
+CALENDAR_HIERARCHY_KIND_CHOICES = [("", "Not a Calendar hierarchy"), ("gregorian", "Gregorian"), ("iso_week", "ISO Week"), ("fiscal", "Fiscal")]
+CALENDAR_PERIOD_CHOICES = [
+  ("", "Not a Calendar period"), ("date", "Date"),
+  ("year", "Year"), ("quarter", "Quarter"), ("month", "Month"),
+  ("iso_week_year", "ISO Week Year"), ("iso_week", "ISO Week"),
+  ("fiscal_year", "Fiscal Year"), ("fiscal_quarter", "Fiscal Quarter"),
+  ("fiscal_month", "Fiscal Month"),
+]

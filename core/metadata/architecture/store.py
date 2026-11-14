@@ -142,7 +142,7 @@ class ArchitectureStateStore:
     """
     Return the JSON-serializable representation of an architecture state.
     """
-    return {
+    payload = {
       "datasets": [
         {
           "dataset_key": ds.dataset_key,
@@ -171,6 +171,9 @@ class ArchitectureStateStore:
         for ds in state.datasets
       ]
     }
+    if state.semantic_contract:
+      payload["semantic_contract"] = list(state.semantic_contract)
+    return payload
 
   @staticmethod
   def deserialize(data: dict[str, Any]) -> ArchitectureState:
@@ -211,4 +214,9 @@ class ArchitectureStateStore:
         )
       )
 
-    return ArchitectureState(datasets=tuple(datasets))
+    semantic_contract = data.get("semantic_contract", [])
+    if not isinstance(semantic_contract, list) or not all(isinstance(row, dict) for row in semantic_contract):
+      raise ValueError("Invalid semantic architecture contract payload.")
+    return ArchitectureState(
+      datasets=tuple(datasets), semantic_contract=tuple(semantic_contract),
+    )

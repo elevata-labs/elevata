@@ -29,10 +29,12 @@ from generic import GenericCRUDView
 # HTMX views for the import
 from . import views
 from . import views_catalog
+from . import views_semantic
+from . import views_grain
 from . import views_inline_api
 from . import views_promotion
 from . import views_promotion_runner
-from metadata.models import SourceDataset, System
+from metadata.models import SourceDataset, System, TargetDataset
 
 from .views_scoped import (
   # Target side
@@ -79,6 +81,7 @@ PATHS = CFG.get("paths", {})
 
 DETAIL_CONTEXT_PROVIDERS = {
   SourceDataset: views.source_dataset_detail_context,
+  TargetDataset: views_grain.target_dataset_grain_detail_context,
 }
 
 # ------------------------------------------------------------
@@ -165,6 +168,36 @@ urlpatterns += [
   path("source-type-hint/", views.source_type_hint, name="source_type_hint"),
   path("generate-targets/", views.generate_targets, name="generate_targets"),
   path("api/targetcolumns/upstream-meta/", views.targetcolumn_upstream_meta, name="targetcolumn_upstream_meta"),
+  path("semantic-catalog/", views_semantic.semantic_catalog, name="semantic_catalog"),
+  path("target-datasets/<int:pk>/grain/", views_grain.dataset_grain_editor, name="dataset_grain_editor"),
+  path("semantic-catalog/dimensions/", views_semantic.semantic_dimension_catalog, name="semantic_dimension_catalog"),
+  path("semantic-catalog/dimensions/new/", views_semantic.semantic_dimension_editor, name="semantic_dimension_create"),
+  path("semantic-catalog/dimensions/<int:pk>/", views_semantic.semantic_dimension_detail, name="semantic_dimension_detail"),
+  path("semantic-catalog/dimensions/<int:pk>/edit/", views_semantic.semantic_dimension_editor, name="semantic_dimension_edit"),
+  path("semantic-catalog/dimensions/<int:dimension_pk>/hierarchies/new/", views_semantic.semantic_hierarchy_editor, name="semantic_hierarchy_create"),
+  path("semantic-catalog/dimensions/<int:dimension_pk>/hierarchies/<int:pk>/edit/", views_semantic.semantic_hierarchy_editor, name="semantic_hierarchy_edit"),
+  path("semantic-catalog/hierarchies/<int:pk>/", views_semantic.semantic_hierarchy_detail, name="semantic_hierarchy_detail"),
+  path("semantic-catalog/hierarchies/<int:pk>/levels/<int:level_pk>/edit/", views_semantic.semantic_hierarchy_edit_level, name="semantic_hierarchy_edit_level"),
+  path("semantic-catalog/hierarchies/<int:pk>/levels/add/", views_semantic.semantic_hierarchy_add_level, name="semantic_hierarchy_add_level"),
+  path("semantic-catalog/hierarchies/<int:pk>/levels/<int:level_pk>/action/", views_semantic.semantic_hierarchy_level_action, name="semantic_hierarchy_level_action"),
+  path("semantic-catalog/domains/new/", views_semantic.semantic_domain_editor, name="semantic_domain_create"),
+  path("semantic-catalog/domains/<int:pk>/edit/", views_semantic.semantic_domain_editor, name="semantic_domain_edit"),
+  path("semantic-catalog/models/new/", views_semantic.semantic_model_editor, name="semantic_model_create"),
+  path("semantic-catalog/models/<int:pk>/edit/", views_semantic.semantic_model_editor, name="semantic_model_edit"),
+  path("semantic-catalog/models/<int:pk>/", views_semantic.semantic_model_detail, name="semantic_model_detail"),
+  path("semantic-catalog/models/<int:model_pk>/relationships/new/", views_semantic.semantic_relationship_editor, name="semantic_relationship_create"),
+  path("semantic-catalog/models/<int:model_pk>/relationships/<int:pk>/", views_semantic.semantic_relationship_detail, name="semantic_relationship_detail"),
+  path("semantic-catalog/models/<int:model_pk>/relationships/<int:pk>/edit/", views_semantic.semantic_relationship_editor, name="semantic_relationship_edit"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/base/new/", views_semantic.semantic_base_metric_editor, name="semantic_base_metric_create"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/derived/new/", views_semantic.semantic_derived_metric_editor, name="semantic_derived_metric_create"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/", views_semantic.semantic_metric_detail, name="semantic_metric_detail"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/edit/", views_semantic.semantic_base_metric_editor, name="semantic_base_metric_edit"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/edit-derived/", views_semantic.semantic_derived_metric_metadata_editor, name="semantic_derived_metric_edit"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/rollup/", views_semantic.semantic_metric_rollup_editor, name="semantic_metric_rollup"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/references/<int:node_pk>/edit/", views_semantic.semantic_metric_reference_editor, name="semantic_metric_reference_edit"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/references/<int:node_pk>/context/", views_semantic.semantic_metric_context_editor, name="semantic_metric_context_edit"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/references/<int:node_pk>/time/", views_semantic.semantic_metric_time_editor, name="semantic_metric_time_edit"),
+  path("semantic-catalog/models/<int:model_pk>/metrics/<int:pk>/references/<int:node_pk>/time/clear/", views_semantic.semantic_metric_time_clear, name="semantic_metric_time_clear"),
   path("architecture-catalog/", views_catalog.architecture_catalog, name="architecture_catalog"),
   path(
     "architecture-catalog/portfolio/",

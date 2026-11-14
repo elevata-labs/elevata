@@ -1,0 +1,111 @@
+"""
+elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""
+
+from types import SimpleNamespace
+
+from metadata.promotion.release_validation import _validate_semantic_transport_graph
+
+
+def _item(model, key, **fields):
+  return SimpleNamespace(model_name=model, object_key=key, fields=fields)
+
+
+def _bundle(*items):
+  return SimpleNamespace(snapshot=SimpleNamespace(
+    metadata=SimpleNamespace(objects=items),
+  ))
+
+
+def test_semantic_release_rejects_missing_fact_dataset_reference():
+  bundle = _bundle(_item(
+    'SemanticModel', 'model-sales', fact_dataset='missing-dataset',
+  ))
+  errors = _validate_semantic_transport_graph(bundle)
+  assert len(errors) == 1
+  assert errors[0].code == 'semantic_reference_missing'
+  assert errors[0].field_path == 'SemanticModel.fact_dataset'
+
+
+def test_semantic_release_requires_serving_fact_dataset():
+  bundle = _bundle(
+    _item('TargetSchema', 'schema-bizcore', short_name='bizcore'),
+    _item('TargetDataset', 'dataset-fact', target_schema='schema-bizcore'),
+    _item('SemanticModel', 'model-sales', fact_dataset='dataset-fact'),
+  )
+  errors = _validate_semantic_transport_graph(bundle)
+  assert [(item.code, item.field_path) for item in errors] == [
+    ('semantic_requires_serving', 'SemanticModel.fact_dataset'),
+  ]
+
+
+def test_semantic_release_rejects_missing_dimension_column():
+  bundle = _bundle(
+    _item('SemanticDimensionAttribute', 'attribute-key',
+      dimension='dimension-key', target_column='missing-column'),
+    _item('SemanticDimension', 'dimension-key', source_dataset=None,
+      calendar_definition=None, label_column=None),
+  )
+  errors = _validate_semantic_transport_graph(bundle)
+  assert any(item.code == 'semantic_reference_missing'
+    and item.field_path == 'SemanticDimensionAttribute.target_column'
+    for item in errors)
+
+
+def test_semantic_release_accepts_consistent_serving_links():
+  bundle = _bundle(
+    _item('TargetSchema', 'schema-serving', short_name='serving'),
+    _item('TargetDataset', 'dataset-fact', target_schema='schema-serving'),
+    _item('TargetDataset', 'dataset-customer', target_schema='schema-serving'),
+    _item('SemanticDomain', 'domain-sales'),
+    _item('SemanticModel', 'model-sales',
+      domain='domain-sales', fact_dataset='dataset-fact'),
+    _item('SemanticDimension', 'dimension-customer',
+      source_dataset='dataset-customer', label_column=None,
+      calendar_definition=None),
+  )
+  assert _validate_semantic_transport_graph(bundle) == []
+
+
+def test_semantic_release_rejects_calendar_outside_bizcore():
+  bundle = _bundle(
+    _item('TargetSchema', 'schema-serving', short_name='serving'),
+    _item('TargetDataset', 'dataset-calendar', target_schema='schema-serving'),
+    _item('CalendarDefinition', 'calendar-key',
+      generated_dataset='dataset-calendar'),
+  )
+  assert any(item.code == 'calendar_requires_bizcore'
+    for item in _validate_semantic_transport_graph(bundle))
+
+
+def test_release_validator_invokes_portable_semantic_guard(monkeypatch):
+  from metadata.promotion import release_validation as validation
+
+  monkeypatch.setattr(validation, '_validate_target_schema_registry', lambda _: [])
+  monkeypatch.setattr(validation, '_validate_source_ingestion_configs', lambda _: [])
+  monkeypatch.setattr(validation,
+    '_validate_surrogate_expression_runtime_bindings', lambda _: [])
+
+  bundle = _bundle(_item('SemanticModel', 'model-sales',
+    fact_dataset='missing-dataset'))
+  result = validation.validate_architecture_release_bundle(bundle)
+  assert not result.is_valid
+  assert [issue.code for issue in result.errors] == ['semantic_reference_missing']

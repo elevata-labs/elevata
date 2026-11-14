@@ -43,7 +43,7 @@ from metadata.architecture.scope import (
 from metadata.architecture.diff import diff_architecture_states
 from metadata.architecture.execution_impact import ExecutionImpactSelection
 from metadata.architecture.execution_run_plan import (
-  ExecutionRunPlan,
+  ExecutionRunPlan, build_execution_plan_fingerprint,
   ExecutionRunPlanStore,
 )
 from metadata.architecture.execution_run_outcome import (
@@ -109,6 +109,9 @@ from metadata.materialization.schema import ensure_target_schema
 from metadata.materialization.migration_executor import build_materialization_from_migration_plan
 
 from metadata.ingestion.connectors import engine_for_target
+from metadata.services.calendar_runtime import (
+  calendar_for_dataset, execute_calendar_dataset, prepare_calendar_runtime,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,21 +133,8 @@ def _resolve_td_timestamp_best_effort(td: TargetDataset) -> str:
 
 
 def _compute_execution_plan_fingerprint(target_datasets: Iterable[TargetDataset]) -> str:
-  """
-  Compute a stable fingerprint for the planned execution set.
-  Used to detect metadata/contract changes between plan creation and execution.
-  """
-  parts: list[str] = []
-  for td in target_datasets:
-    schema = getattr(getattr(td, "target_schema", None), "short_name", "<?>")
-    name = getattr(td, "target_dataset_name", "<?>")
-    mode = str(getattr(td, "incremental_strategy", "") or "")
-    mat = str(getattr(td, "materialization_type", "") or "")
-    ts = _resolve_td_timestamp_best_effort(td)
-    parts.append(f"{schema}.{name}|{mode}|{mat}|{ts}")
-
-  payload = "\n".join(sorted(parts)).encode("utf-8")
-  return hashlib.sha256(payload).hexdigest()
+  """Use the exact immutable execution fingerprint shared with the run planner."""
+  return build_execution_plan_fingerprint(tuple(target_datasets))
 
 
 def _fingerprint_for_execution_ids(execution_ids: list[int]) -> str:
@@ -1798,6 +1788,11 @@ def should_truncate_before_load(td, load_plan) -> bool:
     or "table"
   )
 
+  # Calendar owns its explicit Initialize/Rebuild. The generic full refresh
+  # must never drop its table or any dependent Serving views.
+  if getattr(td, 'calendar_definition', None) is not None:
+    return False
+
   # Views are never truncated
   if mat == "view":
     return False
@@ -1928,6 +1923,7 @@ def run_single_target_dataset(
   no_type_changes: bool = False,
   fail_on_type_drift: bool = False,
   allow_type_alter: bool = False,
+  initialize_calendar: bool = False,
   migration_plan=None,
   execution_dataset_keys: set[str] | None = None,
   meta_log_ensure_state: set[tuple[str, str]] | None = None,
@@ -1953,6 +1949,9 @@ def run_single_target_dataset(
 
   dataset_key = f"{td.target_schema.short_name}.{td.target_dataset_name}"
   mat = getattr(td, "materialization_type", None) or getattr(td.target_schema, "default_materialization_type", None) or "table"
+  calendar_definition = calendar_for_dataset(td)
+  if initialize_calendar and calendar_definition is None:
+    raise CommandError('--initialize-calendar requires a generated Bizcore Calendar dataset.')
 
   # Treat rawcore *_hist datasets as table-like for provisioning, regardless of mat.
   # They must exist physically because SCD2 SQL starts with UPDATE/INSERT against the hist table.
@@ -2023,13 +2022,18 @@ def run_single_target_dataset(
     }
 
   # --- Non-RAW: build load plan & render SQL -----------------------
-  load_plan = load_plan_override or build_load_plan(td)
+  # Generated Calendar has append-style load semantics even when its metadata
+  # default is full. Explicit Initialize and Architecture FULL_REBUILD remain
+  # deliberate rebuild requests, executed inside the same dataset load step.
+  load_plan = (LoadPlan(mode="append") if calendar_definition is not None
+    else (load_plan_override or build_load_plan(td)))
   load_plan = _apply_execution_impact_to_load_plan(
     td=td,
     load_plan=load_plan,
     impact_decision=impact_decision,
   )
-  is_full_refresh = should_truncate_before_load(td, load_plan)
+  calendar_rebuild = bool(initialize_calendar or impact_decision == 'FULL_REBUILD')
+  is_full_refresh = False if calendar_definition is not None else should_truncate_before_load(td, load_plan)
   did_materialization_provision = False
   mat_policy = None
 
@@ -2453,7 +2457,19 @@ def run_single_target_dataset(
   # ------------------------------------------------------------------
   render_started_at = now()
   render_start_ts = time.perf_counter()
-  if _execution_impact_forces_full_rebuild(
+  if calendar_definition is not None:
+    # The Calendar is generated from Python's deterministic date contract.
+    # SQL rendering and physical execution remain owned by the target dialect.
+    span, _ = prepare_calendar_runtime(
+      definition=calendar_definition, reference_year=now().date().year,
+    )
+    sql = (
+      f"-- Generated Calendar load: {dataset_key}\n"
+      f"-- Required range: {span.start} to {span.end}\n"
+      f"-- Operation: {'Initialize/Rebuild' if calendar_rebuild else 'Extend/Retain'}\n"
+      "-- DML is rendered by the target dialect at execution time."
+    )
+  elif _execution_impact_forces_full_rebuild(
     td=td,
     impact_decision=impact_decision,
   ):
@@ -2570,7 +2586,7 @@ def run_single_target_dataset(
       "Either enable RAW landing or use a federated/external execution approach."
     )
 
-  if should_truncate_before_load(td, load_plan) and mat in ("table", "incremental"):
+  if calendar_definition is None and should_truncate_before_load(td, load_plan) and mat in ("table", "incremental"):
     # Full refresh: prefer DROP+CREATE (recreate) so schema drift can be healed.
     # Before dropping a table, remove only managed dependent views that are part
     # of the current execution scope. Never use CASCADE for this.
@@ -2656,33 +2672,44 @@ def run_single_target_dataset(
         return False
       return True
 
-    if _is_comment_only_sql(sql):
+    if calendar_definition is None and _is_comment_only_sql(sql):
       raise CommandError(
         f"Non-executable SQL was rendered for {dataset_key}. "
         f"Please check incremental_strategy and materialization_type.\n"
         f"{sql}"
       )      
 
-    sql_exec = apply_runtime_placeholders(
-      sql,
-      dialect=dialect,
-      load_run_id=load_run_id,
-      load_timestamp=exec_ts,
-      delta_cutoff=delta_cutoff,
-    )
-
-    rows_affected = target_system_engine.execute(sql_exec)
-
-    controlled_member_sqls = render_controlled_reference_member_sql_for_target(td, dialect)
-    for controlled_sql in controlled_member_sqls:
-      controlled_sql_exec = apply_runtime_placeholders(
-        controlled_sql,
+    if calendar_definition is not None:
+      result = execute_calendar_dataset(
+        definition=calendar_definition,
+        engine=target_system_engine, dialect=dialect,
+        initialize=calendar_rebuild,
+        reference_year=exec_ts.date().year,
+      )
+      rows_affected = result.rows_inserted
+      # Report physical DML length rather than the descriptive dry-run preview.
+      sql_length = result.sql_length
+    else:
+      sql_exec = apply_runtime_placeholders(
+        sql,
         dialect=dialect,
         load_run_id=load_run_id,
         load_timestamp=exec_ts,
         delta_cutoff=delta_cutoff,
       )
-      target_system_engine.execute(controlled_sql_exec)
+
+      rows_affected = target_system_engine.execute(sql_exec)
+
+      controlled_member_sqls = render_controlled_reference_member_sql_for_target(td, dialect)
+      for controlled_sql in controlled_member_sqls:
+        controlled_sql_exec = apply_runtime_placeholders(
+          controlled_sql,
+          dialect=dialect,
+          load_run_id=load_run_id,
+          load_timestamp=exec_ts,
+          delta_cutoff=delta_cutoff,
+        )
+        target_system_engine.execute(controlled_sql_exec)
 
   except Exception as exc:
     load_status = "error"
@@ -3077,6 +3104,16 @@ class Command(BaseCommand):
     )
 
     parser.add_argument(
+      "--initialize-calendar",
+      dest="initialize_calendar",
+      action="store_true",
+      help=(
+        "Explicitly rebuild a generated Calendar within its normal dataset load. "
+        "Only valid for one named Bizcore Calendar target with --execute."
+      ),
+    )
+
+    parser.add_argument(
       "--no-print",
       dest="no_print",
       action="store_true",
@@ -3389,6 +3426,11 @@ class Command(BaseCommand):
     dialect_name: str | None = options["dialect_name"]
     target_system_name: str | None = options["target_system_name"]
     execute: bool = options["execute"]
+    initialize_calendar = bool(options.get("initialize_calendar", False))
+    if initialize_calendar and (not execute or not target_name or all_datasets or partial_load_name):
+      raise CommandError(
+        '--initialize-calendar requires --execute and exactly one named Calendar target.'
+      )
     no_print: bool = options["no_print"]
     debug_plan: bool = bool(options.get("debug_plan", False))
     no_deps: bool = bool(options.get("no_deps", False))
@@ -3412,6 +3454,11 @@ class Command(BaseCommand):
     execution_impact_selection = options.get(
       "execution_impact_selection"
     )
+    if initialize_calendar and (run_plan_path or execution_impact_selection is not None):
+      raise CommandError(
+        '--initialize-calendar cannot override an immutable Execution Run Plan '
+        'or Architecture Impact Selection. Request FULL_REBUILD in that plan.'
+      )
     execution_outcome_collector = options.get(
       "execution_outcome_collector"
     )
@@ -3513,6 +3560,11 @@ class Command(BaseCommand):
       root_td = self._resolve_target_dataset(str(target_name), schema_short)
       roots = [root_td]
 
+    if initialize_calendar and calendar_for_dataset(root_td) is None:
+      raise CommandError(
+        '--initialize-calendar requires a generated Bizcore Calendar root dataset.'
+      )
+
     # 2) Resolve profile
     profile = load_profile(None)
 
@@ -3578,6 +3630,23 @@ class Command(BaseCommand):
         if run_plan_impact_decisions is not None
         else internal_impact_decisions
       )
+
+      # A rolling Calendar has a clock-derived required range. Architecture
+      # identity alone cannot prove that its physical rows can be reused.
+      # Respect immutable impact decisions; require re-planning, never silently
+      # rewrite an approved REUSE decision.
+      if execute and impact_decisions:
+        for candidate in execution_order:
+          candidate_key = _dataset_key_for_target_dataset(candidate)
+          if impact_decisions.get(candidate_key) != 'REUSE':
+            continue
+          definition = calendar_for_dataset(candidate)
+          if definition is not None and definition.range_mode == 'rolling':
+            raise CommandError(
+              f'Execution Impact marks rolling Calendar {candidate_key} as REUSE. '
+              'A rolling Calendar must be checked by its normal load; '
+              're-plan with INCREMENTAL_EXECUTE instead.'
+            )
 
       # 5.1) Predictability guard baseline: compute a fingerprint for the planned set.
       # We store ids to re-check deterministically against the same planned set.
@@ -3741,6 +3810,7 @@ class Command(BaseCommand):
           no_type_changes=no_type_changes,
           fail_on_type_drift=fail_on_type_drift,
           allow_type_alter=allow_type_alter,
+          initialize_calendar=(initialize_calendar and target_dataset.pk == root_td.pk),
           migration_plan=migration_plan,
           execution_dataset_keys=execution_dataset_keys,
           meta_log_ensure_state=runtime_state.meta_log_ensure_state,

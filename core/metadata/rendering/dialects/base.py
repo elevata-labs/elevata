@@ -717,6 +717,45 @@ class SqlDialect(ABC):
     return select_sql
   
 
+  def render_calendar_bounds(self, *, schema: str, table: str) -> str:
+    """Inspect generated Calendar completeness using canonical date identity."""
+    tbl = self.render_table_identifier(schema, table)
+    day = self.render_identifier('date')
+    return (
+      f'SELECT COUNT(*), COUNT(DISTINCT {day}), MIN({day}), MAX({day}) '
+      f'FROM {tbl}'
+    )
+
+  def render_calendar_existing_rows(self, *, schema: str, table: str,
+      columns: list[str]) -> str:
+    """Return every stored Calendar attribute for deterministic integrity review."""
+    tbl = self.render_table_identifier(schema, table)
+    cols = ', '.join(self.render_identifier(col) for col in columns)
+    day = self.render_identifier('date')
+    return f'SELECT {cols} FROM {tbl} ORDER BY {day}'
+
+  def render_calendar_insert_rows(self, *, schema: str, table: str,
+      columns: list[str], rows) -> str:
+    """Dialect-owned literals and quoted identifiers for generated Calendar rows."""
+    tbl = self.render_table_identifier(schema, table)
+    cols = ', '.join(self.render_identifier(col) for col in columns)
+    values = ',\n'.join(
+      '(' + ', '.join(self.render_literal(row[col]) for col in columns) + ')'
+      for row in rows
+    )
+    if not values:
+      raise ValueError('Cannot render empty Calendar insert batch.')
+    return f'INSERT INTO {tbl} ({cols}) VALUES\n{values}'
+
+  def render_calendar_prune(self, *, schema: str, table: str,
+      start: datetime.date, end: datetime.date) -> str:
+    tbl = self.render_table_identifier(schema, table)
+    day = self.render_identifier('date')
+    return (
+      f'DELETE FROM {tbl} WHERE {day} < {self.render_literal(start)} '
+      f'OR {day} > {self.render_literal(end)}'
+    )
+
   def render_insert_values_statement(
     self,
     schema_name: str,

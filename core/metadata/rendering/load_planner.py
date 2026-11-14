@@ -69,6 +69,13 @@ def build_load_plan(target_dataset: TargetDataset) -> LoadPlan:
   historize_enabled = bool(getattr(target_dataset, "historize", False))
   is_hist = bool(getattr(target_dataset, "is_hist", False))
 
+  # Generated Bizcore Calendar is a first-class dataset load. Its rows are
+  # maintained by the Calendar runtime adapter, not the generic full-refresh
+  # SQL model.  The resulting append mode is also visible to Architecture
+  # Control / dependency planning; an explicit rebuild remains separate.
+  if getattr(target_dataset, 'calendar_definition', None) is not None:
+    return LoadPlan(mode='append', handle_deletes=False, historize=False)
+
   # 1) Views / logical models: no separate load step, just SELECT/VIEW
   if mat_type == "view":
     return LoadPlan(

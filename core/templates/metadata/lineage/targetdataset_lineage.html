@@ -81,10 +81,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
       </span>
     {% endif %}
 
-    {% if object.biz_grain_note %}
-      <span class="badge badge-lineage-ref">
-        grain: {{ object.biz_grain_note }}
-      </span>
+    {% if object.grain_contract %}
+      {% if object.grain_contract.name or object.grain_contract.description %}
+        <span class="badge badge-lineage-ref">
+          grain: {% if object.grain_contract.name %}{{ object.grain_contract.name }}{% else %}{{ object.grain_contract.description }}{% endif %}
+          ({{ object.grain_contract.get_status_display }})
+        </span>
+      {% endif %}
     {% endif %}
   </div>
 

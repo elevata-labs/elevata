@@ -1,0 +1,32 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+{% extends "base.html" %}
+{% block title %}{{ heading }} · elevata{% endblock %}
+{% block content %}
+<a class="small" href="{{ back_url }}">Back</a><h1 class="h4 mt-2 mb-3">{{ heading }}</h1>
+{% if not dimension %}<div class="card mb-3"><div class="card-body"><form method="get" class="d-flex align-items-end gap-2"><div><label class="form-label" for="id_choose_dataset">Choose Serving Dataset</label><select name="source_dataset" id="id_choose_dataset" class="form-select" required><option value="">— select —</option>{% for dataset in available_datasets %}<option value="{{ dataset.pk }}" {% if form.initial.source_dataset == dataset.pk %}selected{% endif %}>{{ dataset }}</option>{% endfor %}</select></div><button class="btn btn-outline-primary" type="submit">Suggest Fields</button></form></div></div>{% endif %}
+<div class="card"><div class="card-body"><form method="post">{% csrf_token %}
+{% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+{% for field in form %}<div class="mb-3">{% if field.name == 'key_columns' or field.name == 'attribute_columns' %}<fieldset><legend class="h6">{{ field.label }}</legend><p class="small text-muted">{{ field.help_text }}</p><div class="row row-cols-1 row-cols-md-3 g-1">{% for choice in field %}<div class="col"><div class="form-check">{{ choice.tag }} <label class="form-check-label" for="{{ choice.id_for_label }}">{{ choice.choice_label }}</label></div></div>{% endfor %}</div></fieldset>{% elif field.field.widget.input_type == 'checkbox' %}<div class="form-check">{{ field }} <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label></div>{% else %}<label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% endif %}{% if field.help_text and field.name != 'key_columns' and field.name != 'attribute_columns' %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}</div>{% endfor %}
+<button class="btn btn-primary" type="submit">Save Dimension</button> <a class="btn btn-outline-secondary" href="{{ back_url }}">Cancel</a>
+</form></div></div>
+{% endblock %}

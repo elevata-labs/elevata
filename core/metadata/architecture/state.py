@@ -202,6 +202,12 @@ class ArchitectureState:
   Snapshot of the semantic runtime architecture for all relevant datasets.
   """
   datasets: tuple[DatasetState, ...] = field(default_factory=tuple)
+  semantic_contract: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+
+  @property
+  def semantic_fingerprint(self) -> str:
+    """Stable business-semantics fingerprint, independent of physical DDL."""
+    return _stable_json_hash(list(self.semantic_contract))
 
   @property
   def datasets_by_key(self) -> dict[str, DatasetState]:

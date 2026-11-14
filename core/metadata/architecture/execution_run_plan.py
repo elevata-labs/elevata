@@ -500,6 +500,44 @@ def build_execution_run_plan(
   )
 
 
+def _calendar_execution_contract(target_dataset: Any) -> str:
+  """Bind generated Calendar semantics into the established run-plan guard.
+
+  Not a separate fingerprint system: this is one component of the existing
+  execution-set fingerprint, shared by scheduler planning and load execution.
+  """
+  from metadata.models import CalendarDefinition, TargetDataset
+  if not isinstance(target_dataset, TargetDataset) or target_dataset.pk is None:
+    return ''
+  definition = CalendarDefinition.objects.filter(
+    generated_dataset_id=target_dataset.pk,
+  ).first()
+  if definition is None:
+    return ''
+  from metadata.services.calendar_contracts import CALENDAR_COLUMNS, FISCAL_COLUMNS
+  payload = {
+    'generator_contract_version': 1,
+    'calendar_logical_key': str(definition.logical_key),
+    'active': definition.active,
+    'range_mode': definition.range_mode,
+    'past_years': definition.past_years,
+    'future_years': definition.future_years,
+    'start_year': definition.start_year,
+    'end_year': definition.end_year,
+    'retention': definition.retention,
+    'fiscal_enabled': definition.fiscal_enabled,
+    'fiscal_start_month': definition.fiscal_start_month,
+    'columns': CALENDAR_COLUMNS + (FISCAL_COLUMNS if definition.fiscal_enabled else ()),
+  }
+  return _stable_calendar_json_hash(payload)
+
+
+def _stable_calendar_json_hash(payload: Mapping[str, Any]) -> str:
+  return hashlib.sha256(json.dumps(
+    payload, sort_keys=True, separators=(',', ':'), default=str,
+  ).encode('utf-8')).hexdigest()
+
+
 def build_execution_plan_fingerprint(
   target_datasets: Sequence[Any],
 ) -> str:
@@ -560,6 +598,7 @@ def build_execution_plan_fingerprint(
       f"|{incremental_strategy}"
       f"|{materialization_type}"
       f"|{changed_at}"
+      f"|calendar:{_calendar_execution_contract(target_dataset)}"
     )
 
   payload = "\n".join(sorted(parts)).encode("utf-8")

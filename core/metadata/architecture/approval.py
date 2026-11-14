@@ -365,7 +365,7 @@ def build_architecture_report_reference(report_payload: dict[str, Any]) -> dict[
 
   report_fingerprint = _require_str(report_payload, "report_fingerprint")
 
-  return {
+  result = {
     "type": ARCHITECTURE_APPROVAL_REPORT_TYPE,
     "report_fingerprint": report_fingerprint,
     "state": _canonical_dict(_require_dict(report_payload, "state"), "state"),
@@ -373,6 +373,11 @@ def build_architecture_report_reference(report_payload: dict[str, Any]) -> dict[
     "summary": _canonical_dict(_require_dict(report_payload, "summary"), "summary"),
     "is_blocked": _require_bool(report_payload, "is_blocked"),
   }
+  if "semantic_contract" in report_payload:
+    result["semantic_contract"] = _canonical_dict(
+      _require_dict(report_payload, "semantic_contract"), "semantic_contract"
+    )
+  return result
 
 
 def check_architecture_approval(

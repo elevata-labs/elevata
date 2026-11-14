@@ -95,6 +95,9 @@ class ArchitectureChangeReport:
   migration_actions: tuple[MigrationAction, ...]
   policy_decisions: tuple[PolicyDecision, ...]
   summary: ArchitectureReportSummary
+  previous_semantic_fingerprint: str | None = None
+  current_semantic_fingerprint: str | None = None
+  semantic_has_changes: bool = False
 
 
   @property
@@ -141,6 +144,13 @@ class ArchitectureChangeReport:
       ],
       "is_blocked": self.is_blocked,
     }
+
+    if self.current_semantic_fingerprint is not None:
+      data["semantic_contract"] = {
+        "previous_fingerprint": self.previous_semantic_fingerprint,
+        "current_fingerprint": self.current_semantic_fingerprint,
+        "has_changes": self.semantic_has_changes,
+      }
 
     if include_fingerprint:
       data["report_fingerprint"] = self.report_fingerprint

@@ -1,0 +1,68 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+-->
+{% extends "base.html" %}
+{% block title %}Dataset Grain · elevata{% endblock %}
+{% block content %}
+<div class="mb-3">
+  <a class="small" href="{{ back_url }}">Back to Target Dataset</a>
+  <h1 class="h4 mt-2">Dataset Grain – {{ dataset.target_dataset_name }}</h1>
+  <p class="text-muted">An analytical observation level is distinct from a technical primary key. Grain is optional for ordinary architecture work; semantic publication requires a confirmed Grain.</p>
+</div>
+<div class="row g-3">
+  <div class="col-lg-7">
+    <form method="post" class="card card-body">
+      {% csrf_token %}
+      {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+      {% for field in form %}
+        <div class="mb-3">
+          <label for="{{ field.id_for_label }}" class="form-label fw-semibold">{{ field.label }}</label>
+          {{ field }}
+          {% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
+          {% if field.errors %}<div class="text-danger small">{{ field.errors }}</div>{% endif %}
+        </div>
+      {% endfor %}
+      <div class="d-flex flex-wrap gap-2">
+        <button type="submit" name="action" value="save_draft" class="btn btn-outline-primary">Save for review</button>
+        <button type="submit" name="action" value="confirm" class="btn btn-primary">Confirm Grain</button>
+      </div>
+    </form>
+  </div>
+  <div class="col-lg-5">
+    <section class="card card-body mb-3">
+      <h2 class="h6">Contract status</h2>
+      <p class="mb-1">{% if grain %}{{ grain.get_status_display }}{% else %}Not defined{% endif %}</p>
+      {% if grain %}<p class="small text-muted">Provenance: {{ grain.get_provenance_display }}</p>{% endif %}
+      <p class="small text-muted mb-0">Saving a draft requires review again. Confirmation is always an explicit action.</p>
+    </section>
+    <section class="card card-body">
+      <h2 class="h6">Grain Analyzer</h2>
+      <p class="mb-2">Result: <strong>{{ analysis.outcome }}</strong></p>
+      {% if analysis.suggested_component_names %}<p class="small">Suggested components: {{ analysis.suggested_component_names|join:", " }}</p>{% endif %}
+      {% for reason in analysis.reasons %}<p class="small mb-2">{{ reason.message }}</p>{% empty %}<p class="small text-muted">No structural evidence available.</p>{% endfor %}
+      {% if can_apply_suggestion %}
+        <form method="post">{% csrf_token %}
+          <button class="btn btn-sm btn-outline-secondary" type="submit" name="action" value="apply_suggestion">Apply suggestion for review</button>
+        </form>
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

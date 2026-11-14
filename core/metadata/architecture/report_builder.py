@@ -31,7 +31,7 @@ from metadata.architecture.report import (
   ArchitectureReportScopeMode,
   ArchitectureReportSummary,
 )
-from metadata.architecture.state import ArchitectureState
+from metadata.architecture.state import ArchitectureState, _stable_json_hash
 from metadata.materialization.policy import MaterializationPolicy
 
 
@@ -98,11 +98,23 @@ def build_architecture_change_report(
     ),
   )
 
+  previous_semantic = _scoped_semantic_contract(previous_state, scope_dataset_keys, relevant_dataset_keys)
+  current_semantic = _scoped_semantic_contract(current_state, scope_dataset_keys, relevant_dataset_keys)
+  semantic_changed = previous_semantic != current_semantic
+  semantic_present = bool(previous_semantic or current_semantic)
+
   return ArchitectureChangeReport(
     scope=scope,
     previous_fingerprint=previous_state.fingerprint if previous_state is not None else None,
     current_fingerprint=current_state.fingerprint,
-    has_changes=scoped_diff.has_changes(),
+    has_changes=(scoped_diff.has_changes() or semantic_changed),
+    previous_semantic_fingerprint=(
+      _stable_json_hash(list(previous_semantic)) if previous_state is not None and semantic_present else None
+    ),
+    current_semantic_fingerprint=(
+      _stable_json_hash(list(current_semantic)) if semantic_present else None
+    ),
+    semantic_has_changes=semantic_changed,
     dataset_changes=tuple(scoped_diff.dataset_changes),
     column_changes=tuple(scoped_diff.column_changes),
     migration_actions=tuple(migration_plan.actions),
@@ -166,3 +178,36 @@ def _resolve_scope_mode(
     return scope_mode
 
   return "all" if relevant_dataset_keys is None else "scoped"
+
+
+def _scoped_semantic_contract(
+  state: ArchitectureState | None,
+  scope_keys: tuple[str, ...],
+  explicit_scope: set[str] | None,
+) -> tuple[dict, ...]:
+  """Include semantic dependents of the selected Fact/Serving datasets.
+
+  A whole-architecture report includes every semantic object. Scoped reports
+  include model/domain/dimension dependencies of selected datasets but do not
+  acquire unrelated semantic changes.
+  """
+  if state is None:
+    return ()
+  rows = state.semantic_contract
+  if explicit_scope is None:
+    return rows
+  scope = set(scope_keys)
+  models = [row for row in rows if row["kind"] == "model" and row["fact_dataset"] in scope]
+  model_domains = {row["domain"] for row in models if row.get("domain")}
+  dimension_keys = {rel["dimension"] for row in models for rel in row["relationships"]}
+  dimensions = [row for row in rows if row["kind"] == "dimension" and (
+    row["key"] in dimension_keys or row["dataset"] in scope
+  )]
+  calendars = {row["calendar"] for row in dimensions if row.get("calendar")}
+  return tuple(row for row in rows if (
+    row["kind"] == "grain" and row["dataset"] in scope
+    or row["kind"] == "calendar" and (row["key"] in calendars or row["dataset"] in scope)
+    or row["kind"] == "domain" and row["key"] in model_domains
+    or row["kind"] == "model" and row["fact_dataset"] in scope
+    or row["kind"] == "dimension" and (row["key"] in dimension_keys or row["dataset"] in scope)
+  ))

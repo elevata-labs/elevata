@@ -78,6 +78,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
             <a href="{% url 'targetdatasetownership_list' object.pk %}" class="btn btn-sm btn-outline-primary">
               <i class="bi bi-person-badge"></i> Ownership
             </a>
+            {% if can_manage_dataset_grain %}
+              <a href="{% url 'dataset_grain_editor' object.pk %}" class="btn btn-sm btn-outline-primary">
+                <i class="bi bi-layers"></i> Dataset Grain
+              </a>
+            {% endif %}
             <a href="{% url 'targetdataset_lineage' object.pk %}" class="btn btn-sm btn-outline-primary">
               <i class="bi bi-diagram-3"></i> Lineage
             </a>
