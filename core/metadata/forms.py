@@ -428,7 +428,9 @@ class TargetDatasetForm(forms.ModelForm):
     # UX bonus: empty list until schema selected
     if not ts_id:
       f.queryset = f.queryset.none()
-      f.help_text = "Select a TargetSchema first to see eligible upstream datasets."
+      f.help_text = (
+        f"{f.help_text or ''} Select a TargetSchema first to see eligible upstream datasets.".strip()
+      )
       return
 
     schema_short = (
@@ -459,9 +461,10 @@ class TargetDatasetForm(forms.ModelForm):
       qs = qs.exclude(pk__in=forbidden_ids)
       if forbidden_ids:
         f.help_text = (
+          f"{f.help_text or ''} "
           "Datasets that already depend on this dataset are excluded because "
           "selecting them as upstream would create a dependency cycle."
-        )
+        ).strip()
     f.queryset = qs
 
   class Meta:
@@ -516,6 +519,25 @@ class TargetColumnForm(PortableExpressionFormMixin, forms.ModelForm):
 
     self.fields["target_dataset"].widget.attrs["data-elevata-refresh"] = "1"
 
+    # Key declarations are offered only for existing, user-managed output columns.
+    # The generated-column lifecycle is never controlled by this selector.
+    role_field = self.fields.get("system_role")
+    if role_field is not None:
+      ds = getattr(self.instance, "target_dataset", None)
+      layer = getattr(getattr(ds, "target_schema", None), "short_name", None)
+      if (
+        self.instance.pk
+        and not self.instance.is_system_managed
+        and layer in {"bizcore", "serving"}
+      ):
+        role_field.choices = [
+          ("", "— No key role —"),
+          ("business_key", "Business key (BK)"),
+          ("surrogate_key", "Adopted surrogate key (SK)"),
+        ]
+      else:
+        self.fields.pop("system_role")
+
     editor_names = []
     try:
       editor_names = list(
@@ -551,7 +573,9 @@ class TargetColumnForm(PortableExpressionFormMixin, forms.ModelForm):
     # UX bonus: empty list until dataset selected
     if not td_id:
       f.queryset = f.queryset.none()
-      f.help_text = "Select a TargetDataset first to see eligible upstream columns."
+      f.help_text = (
+        f"{f.help_text or ''} Select a TargetDataset first to see eligible upstream columns.".strip()
+      )
       return
 
     td = (
@@ -567,12 +591,14 @@ class TargetColumnForm(PortableExpressionFormMixin, forms.ModelForm):
     upstreams = list(td.upstream_datasets.all())
     if not upstreams:
       f.queryset = f.queryset.none()
-      f.help_text = "No upstream datasets configured on this TargetDataset yet."
+      f.help_text = (
+        f"{f.help_text or ''} No upstream datasets configured on this TargetDataset yet.".strip()
+      )
       return
 
     f.queryset = (
       f.queryset
-      .filter(target_dataset__in=upstreams)
+      .filter(target_dataset__in=upstreams, active=True)
       .order_by("target_dataset__target_dataset_name", "ordinal_position")
     )
 

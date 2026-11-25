@@ -412,6 +412,17 @@ td .btn-group{ flex: none; }
   content: none;
 }
 
+/* Semantic Domain buttons share one neutral inner seam, matching list actions.
+   Remove both neighboring Bootstrap borders so the existing ::before
+   divider above is the sole visible internal line. */
+.actions-cell .semantic-domain-actions.btn-group > .btn:first-child {
+  border-right: 0;
+}
+.actions-cell .semantic-domain-actions.btn-group > .btn:not(:first-child) {
+  margin-left: 0;
+  border-left: 0;
+}
+
 /* Limit width for long text columns (e.g., Description, Remark) */
 .table td.truncate {
   max-width: 250px;         /* Adjust width as needed */
@@ -1065,4 +1076,55 @@ details:not([open]) .details-open-label {
   border-width: 2px;
   background: var(--bs-body-bg);
   font-weight: 600;
+}
+
+/* Semantic dimension editor */
+.dimension-editor .dimension-field-option {
+  display: flex;
+  align-items: flex-start;
+  gap: .6rem;
+  padding: .45rem .65rem;
+  border: 1px solid var(--bs-border-color, #dee2e6);
+  border-radius: .375rem;
+  cursor: pointer;
+  min-width: 0;
+}
+.dimension-editor .dimension-field-option:hover {
+  background-color: var(--bs-tertiary-bg, #f8f9fa);
+}
+.dimension-editor input[type="checkbox"] {
+  width: 1rem;
+  min-width: 1rem;
+  max-width: none;
+  height: 1rem;
+  padding: 0;
+  margin: .15rem 0 0;
+  flex: 0 0 1rem;
+}
+.dimension-editor .form-check {
+  display: flex;
+  align-items: flex-start;
+  gap: .6rem;
+  padding-left: calc(.65rem + 1px);
+}
+.dimension-editor .form-check input[type="checkbox"] {
+  float: none;
+  margin-left: 0;
+}
+.dimension-editor .dimension-field-option span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Calendar editor: show only the fields relevant to the selected contract. */
+.calendar-editor .calendar-fixed-field,
+.calendar-editor .calendar-fiscal-month-field {
+  display: none;
+}
+.calendar-editor:has(#id_range_mode option[value="fixed"]:checked) .calendar-fixed-field,
+.calendar-editor:has(#id_fiscal_enabled:checked) .calendar-fiscal-month-field {
+  display: block;
+}
+.calendar-editor:has(#id_range_mode option[value="fixed"]:checked) .calendar-rolling-field {
+  display: none;
 }

@@ -490,6 +490,14 @@ ELEVATA_CRUD = {
           },
         },
       },
+      # Calendar-owned datasets/columns use the usual system-managed locks.
+      # These narrowly scoped unlocks never affect other Bizcore/Serving objects.
+      "calendar_overrides": {
+        "serving": {
+          "TargetDataset": {"unlock": ["target_dataset_name", "description"]},
+          "TargetColumn": {"unlock": ["target_column_name"]},
+        },
+      },
       # schema-level readonly fields (independent of is_system_managed)
       "create_hidden": {
         "TargetDataset": ["handle_deletes", "historize", "manual_model"],
@@ -1065,6 +1073,7 @@ ELEVATA_CRUD = {
               "decimal_precision",
               "decimal_scale",
               "nullable",
+              "system_role",
               "portable_expression",
               "description",
               "pii_level",

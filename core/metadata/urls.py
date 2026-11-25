@@ -31,6 +31,8 @@ from . import views
 from . import views_catalog
 from . import views_semantic
 from . import views_grain
+from . import views_surrogate_keys
+from . import views_key_adoption
 from . import views_inline_api
 from . import views_promotion
 from . import views_promotion_runner
@@ -170,10 +172,18 @@ urlpatterns += [
   path("api/targetcolumns/upstream-meta/", views.targetcolumn_upstream_meta, name="targetcolumn_upstream_meta"),
   path("semantic-catalog/", views_semantic.semantic_catalog, name="semantic_catalog"),
   path("target-datasets/<int:pk>/grain/", views_grain.dataset_grain_editor, name="dataset_grain_editor"),
+  path("target-datasets/<int:pk>/adopt-keys/", views_key_adoption.dataset_key_adoption, name="dataset_key_adoption"),
+  path("target-datasets/<int:pk>/generate-surrogate-key/", views_surrogate_keys.generate_bizcore_sk, name="generate_bizcore_sk"),
+  path("semantic-catalog/calendars/", views_semantic.semantic_calendar_catalog, name="semantic_calendar_catalog"),
+  path("semantic-catalog/calendars/new/", views_semantic.semantic_calendar_editor, name="semantic_calendar_create"),
+  path("semantic-catalog/calendars/<int:pk>/", views_semantic.semantic_calendar_detail, name="semantic_calendar_detail"),
+  path("semantic-catalog/calendars/<int:pk>/edit/", views_semantic.semantic_calendar_editor, name="semantic_calendar_edit"),
+  path("semantic-catalog/calendars/<int:pk>/delete/", views_semantic.semantic_calendar_delete, name="semantic_calendar_delete"),
   path("semantic-catalog/dimensions/", views_semantic.semantic_dimension_catalog, name="semantic_dimension_catalog"),
   path("semantic-catalog/dimensions/new/", views_semantic.semantic_dimension_editor, name="semantic_dimension_create"),
   path("semantic-catalog/dimensions/<int:pk>/", views_semantic.semantic_dimension_detail, name="semantic_dimension_detail"),
   path("semantic-catalog/dimensions/<int:pk>/edit/", views_semantic.semantic_dimension_editor, name="semantic_dimension_edit"),
+  path("semantic-catalog/dimensions/<int:pk>/delete/", views_semantic.semantic_dimension_delete, name="semantic_dimension_delete"),
   path("semantic-catalog/dimensions/<int:dimension_pk>/hierarchies/new/", views_semantic.semantic_hierarchy_editor, name="semantic_hierarchy_create"),
   path("semantic-catalog/dimensions/<int:dimension_pk>/hierarchies/<int:pk>/edit/", views_semantic.semantic_hierarchy_editor, name="semantic_hierarchy_edit"),
   path("semantic-catalog/hierarchies/<int:pk>/", views_semantic.semantic_hierarchy_detail, name="semantic_hierarchy_detail"),
@@ -182,6 +192,7 @@ urlpatterns += [
   path("semantic-catalog/hierarchies/<int:pk>/levels/<int:level_pk>/action/", views_semantic.semantic_hierarchy_level_action, name="semantic_hierarchy_level_action"),
   path("semantic-catalog/domains/new/", views_semantic.semantic_domain_editor, name="semantic_domain_create"),
   path("semantic-catalog/domains/<int:pk>/edit/", views_semantic.semantic_domain_editor, name="semantic_domain_edit"),
+  path("semantic-catalog/domains/<int:pk>/delete/", views_semantic.semantic_domain_delete, name="semantic_domain_delete"),
   path("semantic-catalog/models/new/", views_semantic.semantic_model_editor, name="semantic_model_create"),
   path("semantic-catalog/models/<int:pk>/edit/", views_semantic.semantic_model_editor, name="semantic_model_edit"),
   path("semantic-catalog/models/<int:pk>/", views_semantic.semantic_model_detail, name="semantic_model_detail"),

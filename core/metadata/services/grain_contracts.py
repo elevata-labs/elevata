@@ -94,8 +94,15 @@ def apply_grain_suggestion(
   target_dataset: TargetDataset,
   *,
   analysis: GrainAnalysisResult | None = None,
+  name: str | None = None,
+  description: str | None = None,
 ) -> DatasetGrain:
-  """Persist one deterministic analyzer proposal as SUGGESTED, never CONFIRMED."""
+  """Persist suggested components without discarding authored business text.
+
+  Explicit form values take priority over analyzer guesses. Omitted values
+  preserve an existing contract; a new contract may use the suggested name.
+  Suggestions always require explicit confirmation for semantic usage.
+  """
   result = analysis or analyze_dataset_grain(target_dataset)
   if result.outcome not in {"suggested", "extended", "reduced"}:
     raise ValidationError(
@@ -114,8 +121,15 @@ def apply_grain_suggestion(
 
   return set_dataset_grain(
     target_dataset,
-    name=result.suggested_name,
-    description=existing.description if existing is not None else "",
+    name=(
+      name if name is not None
+      else existing.name if existing is not None and existing.name
+      else result.suggested_name
+    ),
+    description=(
+      description if description is not None
+      else existing.description if existing is not None else ""
+    ),
     component_ids=result.suggested_component_ids,
     provenance=result.provenance,
     status="suggested",

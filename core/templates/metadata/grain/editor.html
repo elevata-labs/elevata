@@ -21,48 +21,186 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% extends "base.html" %}
 {% block title %}Dataset Grain · elevata{% endblock %}
 {% block content %}
+<style>
+  /* The theme's generic `form input { width: 100%; }` must not stretch
+     checkbox inputs. Keep this override strictly inside the Grain editor. */
+  .grain-editor .grain-component-option {
+    display: flex;
+    align-items: flex-start;
+    gap: .6rem;
+    padding: .45rem .65rem;
+    border: 1px solid var(--bs-border-color, #dee2e6);
+    border-radius: .375rem;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .grain-editor .grain-component-option:hover {
+    background-color: var(--bs-tertiary-bg, #f8f9fa);
+  }
+  .grain-editor .grain-component-option input[type="checkbox"] {
+    width: 1rem;
+    min-width: 1rem;
+    max-width: none;
+    height: 1rem;
+    padding: 0;
+    margin: .15rem 0 0;
+    flex: 0 0 1rem;
+    float: none;
+  }
+  .grain-editor .grain-component-option span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+</style>
 <div class="mb-3">
   <a class="small" href="{{ back_url }}">Back to Target Dataset</a>
-  <h1 class="h4 mt-2">Dataset Grain – {{ dataset.target_dataset_name }}</h1>
-  <p class="text-muted">An analytical observation level is distinct from a technical primary key. Grain is optional for ordinary architecture work; semantic publication requires a confirmed Grain.</p>
+  <h1 class="h4 mt-2 mb-1">Dataset Grain – {{ dataset.target_dataset_name }}</h1>
+  <p class="text-muted mb-0">
+    Define the analytical observation level of this dataset. A Grain is distinct from its technical primary key.
+    Ordinary architecture work does not require a confirmed Grain; semantic publication does.
+  </p>
 </div>
-<div class="row g-3">
-  <div class="col-lg-7">
-    <form method="post" class="card card-body">
+
+<div class="row g-3 align-items-start grain-editor">
+  <div class="col-xl-8 col-lg-7">
+    <form method="post" class="card" id="grain-contract-form">
       {% csrf_token %}
-      {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
-      {% for field in form %}
-        <div class="mb-3">
-          <label for="{{ field.id_for_label }}" class="form-label fw-semibold">{{ field.label }}</label>
-          {{ field }}
-          {% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
-          {% if field.errors %}<div class="text-danger small">{{ field.errors }}</div>{% endif %}
+      <div class="card-body">
+        <h2 class="h6 mb-3">Grain definition</h2>
+        {% if form.non_field_errors %}
+          <div class="alert alert-danger" role="alert">{{ form.non_field_errors }}</div>
+        {% endif %}
+
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label for="{{ form.name.id_for_label }}" class="form-label fw-semibold">{{ form.name.label }}</label>
+            {{ form.name }}
+            {% if form.name.help_text %}<div class="form-text">{{ form.name.help_text }}</div>{% endif %}
+            {% for error in form.name.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+          </div>
+          <div class="col-md-6">
+            <label for="{{ form.description.id_for_label }}" class="form-label fw-semibold">{{ form.description.label }}</label>
+            {{ form.description }}
+            {% if form.description.help_text %}<div class="form-text">{{ form.description.help_text }}</div>{% endif %}
+            {% for error in form.description.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+          </div>
         </div>
-      {% endfor %}
-      <div class="d-flex flex-wrap gap-2">
-        <button type="submit" name="action" value="save_draft" class="btn btn-outline-primary">Save for review</button>
-        <button type="submit" name="action" value="confirm" class="btn btn-primary">Confirm Grain</button>
+
+        <fieldset class="mt-4 mb-0">
+          <legend class="h6 mb-1">{{ form.components.label }}</legend>
+          {% if form.components.help_text %}
+            <p class="form-text mt-0 mb-3">{{ form.components.help_text }}</p>
+          {% endif %}
+          <div class="row row-cols-1 row-cols-lg-2 g-2">
+            {% for choice in form.components %}
+              <div class="col">
+                <label class="grain-component-option" for="{{ choice.id_for_label }}">
+                  {{ choice.tag }}
+                  <span>{{ choice.choice_label }}</span>
+                </label>
+              </div>
+            {% empty %}
+              <div class="col"><p class="text-muted small mb-0">No active output columns available.</p></div>
+            {% endfor %}
+          </div>
+          {% for error in form.components.errors %}<div class="text-danger small mt-2">{{ error }}</div>{% endfor %}
+        </fieldset>
+      </div>
+      <div class="card-footer bg-transparent d-flex flex-wrap gap-2 py-3">
+        <button type="submit" name="action" value="confirm" class="btn btn-primary" id="grain-confirm-button"{% if grain and grain.status == "confirmed" and not form.is_bound %} disabled{% endif %}>Confirm Grain</button>
+        <button type="submit" name="action" value="save_draft" class="btn btn-outline-primary">Save as draft</button>
+        <a href="{{ back_url }}" class="btn btn-outline-secondary">Cancel</a>
       </div>
     </form>
   </div>
-  <div class="col-lg-5">
-    <section class="card card-body mb-3">
-      <h2 class="h6">Contract status</h2>
-      <p class="mb-1">{% if grain %}{{ grain.get_status_display }}{% else %}Not defined{% endif %}</p>
-      {% if grain %}<p class="small text-muted">Provenance: {{ grain.get_provenance_display }}</p>{% endif %}
-      <p class="small text-muted mb-0">Saving a draft requires review again. Confirmation is always an explicit action.</p>
+
+  <div class="col-xl-4 col-lg-5">
+    <section class="card mb-3">
+      <div class="card-body">
+        <h2 class="h6 mb-3">Contract status</h2>
+        <p class="mb-2">
+          {% if not grain %}
+            <span class="badge text-bg-secondary">Not defined</span>
+          {% elif grain.status == "confirmed" %}
+            <span class="badge text-bg-success">{{ grain.get_status_display }}</span>
+          {% elif grain.status == "needs_review" or grain.status == "suggested" %}
+            <span class="badge text-bg-warning">Draft</span>
+          {% else %}
+            <span class="badge text-bg-secondary">{{ grain.get_status_display }}</span>
+          {% endif %}
+        </p>
+        {% if grain %}<p class="small text-muted mb-2">Provenance: {{ grain.get_provenance_display }}</p>{% endif %}
+        {% if grain and grain.status == "confirmed" %}
+          <p class="small mb-0" id="grain-confirmed-unchanged">This Grain Contract is confirmed and available for semantic usage. Change the definition to enable <strong>Confirm Grain</strong> again.</p>
+          <p class="small mb-0 d-none" id="grain-confirmed-edited" role="status">You have unsaved changes. <strong>Confirm Grain</strong> saves and confirms the changed definition for semantic usage. <strong>Save as draft</strong> saves it without confirmation and removes its semantic eligibility until it is confirmed again.</p>
+        {% elif grain and grain.status == "needs_review" or grain and grain.status == "suggested" %}
+          <p class="small mb-0">This draft is not yet eligible for semantic usage. Review the observation level and components, then choose <strong>Confirm Grain</strong> to approve them. You can also continue later with <strong>Save as draft</strong>.</p>
+        {% else %}
+          <p class="small mb-0"><strong>Confirm Grain</strong> saves your explicit decision that the selected components define one analytical observation, enabling their semantic usage. <strong>Save as draft</strong> stores the definition without making it eligible for semantic usage.</p>
+        {% endif %}
+      </div>
     </section>
-    <section class="card card-body">
-      <h2 class="h6">Grain Analyzer</h2>
-      <p class="mb-2">Result: <strong>{{ analysis.outcome }}</strong></p>
-      {% if analysis.suggested_component_names %}<p class="small">Suggested components: {{ analysis.suggested_component_names|join:", " }}</p>{% endif %}
-      {% for reason in analysis.reasons %}<p class="small mb-2">{{ reason.message }}</p>{% empty %}<p class="small text-muted">No structural evidence available.</p>{% endfor %}
-      {% if can_apply_suggestion %}
-        <form method="post">{% csrf_token %}
-          <button class="btn btn-sm btn-outline-secondary" type="submit" name="action" value="apply_suggestion">Apply suggestion for review</button>
-        </form>
-      {% endif %}
+
+    <section class="card">
+      <div class="card-body">
+        <h2 class="h6 mb-2">Grain Analyzer</h2>
+        <p class="small text-muted mb-3">Checks configured transformations and relationship cardinalities for their effect on the observation level. It does not verify uniqueness in the actual data.</p>
+        <p class="mb-2">
+          Analysis result:
+          {% if analysis.outcome == "ambiguous" or analysis.outcome == "invalidated" %}
+            <strong class="text-warning-emphasis">{{ analysis.outcome|capfirst }}</strong>
+          {% else %}
+            <strong>{{ analysis.outcome|capfirst }}</strong>
+          {% endif %}
+        </p>
+        {% if analysis.suggested_component_names %}
+          <p class="small mb-2"><strong>Suggested components:</strong> {{ analysis.suggested_component_names|join:", " }}</p>
+        {% endif %}
+        {% for reason in analysis.reasons %}
+          <p class="small {% if not forloop.last %}mb-2{% else %}mb-0{% endif %}">{{ reason.message }}</p>
+        {% empty %}
+          <p class="small text-muted mb-0">No structural evidence available.</p>
+        {% endfor %}
+        {% if can_apply_suggestion %}
+          <div class="mt-3">
+            <button class="btn btn-sm btn-outline-primary" type="submit" form="grain-contract-form" name="action" value="apply_suggestion">Apply suggested components</button>
+            <p class="small text-muted mt-2 mb-0">Uses the suggested components and saves the definition as a draft. Existing observation level and description entries are kept. Confirmation is required for semantic usage.</p>
+          </div>
+        {% endif %}
+      </div>
     </section>
   </div>
 </div>
+{% if grain and grain.status == "confirmed" and not form.is_bound %}
+<script>
+  (function () {
+    const form = document.getElementById("grain-contract-form");
+    const confirmButton = document.getElementById("grain-confirm-button");
+    const unchangedMessage = document.getElementById("grain-confirmed-unchanged");
+    const editedMessage = document.getElementById("grain-confirmed-edited");
+    if (!form || !confirmButton) return;
+
+    // Compare the current definition with the confirmed values rendered on GET.
+    // This is a UI convenience; the backend continues to validate every POST.
+    function definition() {
+      return JSON.stringify({
+        name: form.elements.namedItem("name").value,
+        description: form.elements.namedItem("description").value,
+        components: Array.from(form.querySelectorAll('input[name="components"]:checked'))
+          .map((input) => input.value).sort(),
+      });
+    }
+    const confirmedDefinition = definition();
+    function updateConfirmation() {
+      const changed = definition() !== confirmedDefinition;
+      confirmButton.disabled = !changed;
+      unchangedMessage.classList.toggle("d-none", changed);
+      editedMessage.classList.toggle("d-none", !changed);
+    }
+    form.addEventListener("input", updateConfirmation);
+    form.addEventListener("change", updateConfirmation);
+    updateConfirmation();
+  })();
+</script>
+{% endif %}
 {% endblock %}

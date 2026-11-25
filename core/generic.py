@@ -33,7 +33,8 @@ from django.conf import settings
 from django.db import models
 from django import forms as djforms
 from django.apps import apps
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, ValidationError
+from django.utils.html import escape
 from django.db.models import ManyToManyField
 from django.db.models.deletion import ProtectedError
 
@@ -71,6 +72,37 @@ def htmx_oob_warning(message: str) -> HttpResponse:
   # Prevent swapping the target element (row <tr>) with this warning payload.
   resp["HX-Reswap"] = "none"
   return resp
+
+
+def is_active_bizcore_bk(column):
+  """Identify a declared BK without treating other CRUD models as columns."""
+  if column is None or column.__class__.__name__ != "TargetColumn":
+    return False
+  if not getattr(column, "active", False) or getattr(column, "system_role", "") != "business_key":
+    return False
+  schema = getattr(getattr(column, "target_dataset", None), "target_schema", None)
+  return getattr(schema, "short_name", None) == "bizcore"
+
+
+def generated_sk_row_ids(column):
+  """Capture generated SK rows before a mutation that may remove them."""
+  from metadata.services.bizcore_surrogate_keys import _generated_sk_columns
+
+  return tuple(_generated_sk_columns(column.target_dataset).values_list("pk", flat=True))
+
+
+def append_deleted_key_rows(response, key_ids):
+  """Remove only rows whose metadata was actually deleted by a successful save."""
+  if not key_ids:
+    return response
+  TargetColumn = apps.get_model("metadata", "TargetColumn")
+  remaining = set(TargetColumn.objects.filter(pk__in=key_ids).values_list("pk", flat=True))
+  for pk in key_ids:
+    if pk not in remaining:
+      response.content += (
+        f'<template><tr id="row-{pk}" hx-swap-oob="delete"></tr></template>'
+      ).encode(response.charset)
+  return response
 
 
 def _get_owning_targetdataset(obj):
@@ -278,13 +310,30 @@ class GenericCRUDView(LoginRequiredMixin, View):
     if instance is None:
       return base_locked
 
+    # Calendar-owned objects use the same declarative lock policy, but their
+    # identity is derived from the Calendar binding (also covers older rows).
+    from metadata.services.calendar_authoring import calendar_managed_layer
+    calendar_layer = calendar_managed_layer(instance) if model_name in ("TargetDataset", "TargetColumn") else None
+    if calendar_layer:
+      calendar_overrides = sysman_cfg_all.get("calendar_overrides", {})
+      model_override = calendar_overrides.get(calendar_layer, {}).get(model_name, {})
+      allowed = set(model_override.get("unlock", []))
+      # Locks are computed from the actual model fields: adding new editable
+      # attributes must not accidentally unlock a generated Calendar contract.
+      field_names = {field.name for field in self.model._meta.concrete_fields}
+      return (base_locked | field_names) - allowed
+
     # Determine schema short name for this instance (if any)
     schema_short_name = self._get_schema_short_name_for_instance(instance)
 
     # ------------------------------------------------------------------
     # Special case: surrogate key / foreign-key columns are always fully locked
     # ------------------------------------------------------------------
-    if model_name == "TargetColumn" and getattr(instance, "system_role", "") != "":
+    if (
+      model_name == "TargetColumn"
+      and getattr(instance, "system_role", "") != ""
+      and getattr(instance, "is_system_managed", False)
+    ):
       return base_locked
 
     # ------------------------------------------------------------------
@@ -592,6 +641,12 @@ class GenericCRUDView(LoginRequiredMixin, View):
         pass
 
 
+  def _calendar_mutation_blocked(self, instance):
+    """Guard destructive generic operations on Calendar-owned metadata."""
+    from metadata.services.calendar_authoring import calendar_managed_parent
+    return calendar_managed_parent(instance) is not None
+
+
   def is_instance_system_managed(self, instance):
     """
     Returns True if this instance is marked as system-managed,
@@ -600,7 +655,12 @@ class GenericCRUDView(LoginRequiredMixin, View):
     """
     if not instance:
       return False
-    return getattr(instance, "is_system_managed", False) is True
+    if getattr(instance, "is_system_managed", False) is True:
+      return True
+    if instance.__class__.__name__ in ("TargetDataset", "TargetColumn"):
+      from metadata.services.calendar_authoring import calendar_managed_layer
+      return calendar_managed_layer(instance) is not None
+    return False
 
 
   def _disable_form_field(self, form, field_name):
@@ -1135,7 +1195,7 @@ class GenericCRUDView(LoginRequiredMixin, View):
           if upstream_ds_ids:
             uc_field.queryset = (
               uc_field.queryset
-                .filter(target_dataset_id__in=upstream_ds_ids)
+                .filter(target_dataset_id__in=upstream_ds_ids, active=True)
                 .order_by("target_dataset__target_dataset_name", "ordinal_position")
             )
           else:
@@ -1196,17 +1256,18 @@ class GenericCRUDView(LoginRequiredMixin, View):
         user = get_current_user() or request.user
         self._set_audit_fields(instance, user, pk is None)
 
-        # prevent tampering of locked fields
-        self.enforce_system_managed_integrity(instance)
+        if pk is None and self._calendar_mutation_blocked(instance):
+          form.add_error(None, "Calendar-managed structures cannot be created here.")
+        else:
+          # prevent tampering of locked fields
+          self.enforce_system_managed_integrity(instance)
+          instance.save()
+          if hasattr(form, "save_m2m"):
+            form.save_m2m()
+            self._audit_backfill_m2m(instance, user)
+          messages.success(request, _("Saved successfully."))
+          return redirect(self.get_success_url())
 
-        instance.save()
-
-        if hasattr(form, "save_m2m"):
-          form.save_m2m()
-          self._audit_backfill_m2m(instance, user)
-
-        messages.success(request, _("Saved successfully."))
-        return redirect(self.get_success_url())
     else:
       data = request.GET if request.GET else None
       form = FormClass(data=data, instance=obj)
@@ -1227,6 +1288,9 @@ class GenericCRUDView(LoginRequiredMixin, View):
   
   def delete(self, request, pk):
     obj = get_object_or_404(self.model, pk=pk)
+    if self._calendar_mutation_blocked(obj):
+      messages.error(request, "Calendar-managed objects can only be deleted through Calendars.")
+      return redirect(self.get_success_url())
     if request.method == "POST":
       obj.delete()
       messages.success(request, _("Deleted successfully."))
@@ -1259,6 +1323,7 @@ class GenericCRUDView(LoginRequiredMixin, View):
     FormClass = self.get_form_class()
 
     if request.method == "POST":
+      was_bk = is_active_bizcore_bk(obj)
       form = FormClass(request.POST, instance=obj)
       self.apply_system_managed_locking(form, obj)
       form = self.enhance_form(form)
@@ -1270,22 +1335,28 @@ class GenericCRUDView(LoginRequiredMixin, View):
         # prevent tampering of locked fields
         self.enforce_system_managed_integrity(instance)
 
-        instance.save()
+        key_ids = generated_sk_row_ids(instance) if was_bk and not is_active_bizcore_bk(instance) else ()
+        try:
+          instance.save()
+        except ValidationError as exc:
+          form.add_error(None, exc)
+        else:
+          if hasattr(form, "save_m2m"):
+            form.save_m2m()
+            self._audit_backfill_m2m(instance, user)
 
-        if hasattr(form, "save_m2m"):
-          form.save_m2m()
-          self._audit_backfill_m2m(instance, user)
-
-        context = {
-          "model": self.model,
-          "meta": self.model._meta,
-          "object": instance,
-          "fields": self.get_list_fields(),
-          "model_name": self.model._meta.model_name,
-          "model_class_name": self.model.__name__,
-          "highlight": True,
-        }
-        return render(request, "generic/row.html", context, status=200)
+          context = {
+            "model": self.model,
+            "meta": self.model._meta,
+            "object": instance,
+            "fields": self.get_list_fields(),
+            "model_name": self.model._meta.model_name,
+            "model_class_name": self.model.__name__,
+            "highlight": True,
+          }
+          return append_deleted_key_rows(
+            render(request, "generic/row.html", context, status=200), key_ids,
+          )
 
       # if form is NOT valid, we fall through to render the form with errors
     else:
@@ -1398,6 +1469,9 @@ class GenericCRUDView(LoginRequiredMixin, View):
       if hasattr(instance, "is_system_managed"):
         instance.is_system_managed = False
 
+      if self._calendar_mutation_blocked(instance):
+        return htmx_oob_warning("Calendar-managed structures cannot be created here.")
+
       # prevent tampering of locked fields
       self.enforce_system_managed_integrity(instance)
 
@@ -1435,6 +1509,8 @@ class GenericCRUDView(LoginRequiredMixin, View):
 
   def row_delete(self, request, pk):
     obj = get_object_or_404(self.model, pk=pk)
+    if self._calendar_mutation_blocked(obj):
+      return htmx_oob_warning("Calendar-managed objects can only be deleted through Calendars.")
     if request.method not in ("DELETE", "POST"):
       return HttpResponse(status=405)
     obj_id = obj.pk
@@ -1549,11 +1625,23 @@ class GenericCRUDView(LoginRequiredMixin, View):
       except Exception:
         return False
 
+    key_ids = generated_sk_row_ids(obj) if is_active_bizcore_bk(obj) else ()
     try:
       obj.delete()
       html = f'<tr id="row-{obj_id}" hx-swap-oob="delete"></tr>'
-      return HttpResponse(html, status=200)
+      return append_deleted_key_rows(HttpResponse(html, status=200), key_ids)
+    except ValidationError as exc:
+      return htmx_oob_warning(escape(" ".join(exc.messages)))
     except ProtectedError as e:
+      if (obj.__class__.__name__ == "TargetColumn"
+          and getattr(obj, "system_role", "") == "surrogate_key"
+          and getattr(obj, "is_system_managed", False)
+          and getattr(obj, "surrogate_expression", None)
+          and obj.target_dataset.target_schema.short_name == "bizcore"):
+        return htmx_oob_warning(escape(
+          f"Deleting this Surrogate Key '{obj.target_column_name}' is not possible: "
+          "it is still referenced by other objects. Remove or update the dependent references first."
+        ))
       # Special case: allow deleting a user-managed rawcore base column even if
       # it is PROTECTed by system-generated *_hist mirror inputs.
       try:
@@ -1607,6 +1695,8 @@ class GenericCRUDView(LoginRequiredMixin, View):
       return HttpResponse("Missing field", status=400)
 
     obj = get_object_or_404(self.model, pk=pk)
+    if self._calendar_mutation_blocked(obj):
+      return htmx_oob_warning("Calendar-managed fields cannot be toggled here.")
 
     # Check that the field exists and is boolean-like
     if not hasattr(obj, field_name):

@@ -39,7 +39,8 @@ def grain_contract_layer_allowed(dataset: TargetDataset) -> bool:
   """Single ELEVATA_CRUD policy used by navigation and the mutation endpoint."""
   config = getattr(settings, "ELEVATA_CRUD", {}).get("metadata", {})
   allowed_layers = config.get("grain_contract", {}).get("editable_layers", ())
-  return dataset.target_schema.short_name in allowed_layers
+  from metadata.services.calendar_authoring import calendar_managed_layer
+  return dataset.target_schema.short_name in allowed_layers and not calendar_managed_layer(dataset)
 
 
 def grain_editor_allowed(request, dataset: TargetDataset) -> bool:
@@ -52,7 +53,29 @@ def grain_editor_allowed(request, dataset: TargetDataset) -> bool:
 
 def target_dataset_grain_detail_context(*, request, instance):
   """Expose the link only if the same ELEVATA_CRUD policy permits editing."""
-  return {"can_manage_dataset_grain": grain_editor_allowed(request, instance)}
+  from metadata.views_key_adoption import key_adoption_allowed
+  context = {
+    "can_manage_dataset_grain": grain_editor_allowed(request, instance),
+    "can_adopt_dataset_keys": key_adoption_allowed(request, instance),
+  }
+  can_generate = (
+    getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+    and request.user.has_perm("metadata.change_targetdataset")
+    and request.user.has_perm("metadata.add_targetcolumn")
+    and instance.target_schema.short_name == "bizcore"
+    and instance.target_schema.surrogate_keys_enabled
+    and instance.active
+    and instance.target_columns.filter(active=True, system_role="business_key").exists()
+    and not instance.target_columns.filter(active=True, system_role="surrogate_key").exists()
+  )
+  context["can_generate_bizcore_sk"] = can_generate
+  context["can_show_bizcore_sk_action"] = (
+    getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+    and request.user.has_perm("metadata.change_targetdataset")
+    and request.user.has_perm("metadata.add_targetcolumn")
+    and instance.target_schema.short_name == "bizcore"
+  )
+  return context
 
 
 class DatasetGrainEditorForm(forms.Form):

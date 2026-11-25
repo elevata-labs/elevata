@@ -26,6 +26,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
   <div><h1 class="h4 mb-1">Semantic Catalog</h1><p class="text-muted small">Business meaning defined on published Serving datasets.</p></div>
   <div class="d-flex gap-2">
     <a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_dimension_catalog' %}">Dimensions</a>
+    <a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_calendar_catalog' %}">Calendars</a>
     <a class="btn btn-sm btn-outline-secondary" href="{% url 'architecture_catalog' %}">Architecture Catalog</a>
     {% if can_add_domain %}<a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_domain_create' %}">New Domain</a>{% endif %}
     {% if can_add_model %}<a class="btn btn-sm btn-primary" href="{% url 'semantic_model_create' %}">New Semantic Model</a>{% endif %}
@@ -33,14 +34,34 @@ Contact: <https://github.com/elevata-labs/elevata>.
 </div>
 <div class="alert alert-info small">A Semantic Domain groups single-fact Models. Each Model uses exactly one Serving Fact Dataset. Definitions are maintained in DEV and promoted through the existing release process.</div>
 {% for domain in domains %}
-<section class="card mb-3"><div class="card-header d-flex justify-content-between align-items-center">
-  <div><strong>{{ domain.name }}</strong> {% if not domain.active %}<span class="badge text-bg-secondary">Retired</span>{% endif %}<div class="small text-muted">{{ domain.description }}</div></div>
-  {% if perms.metadata.change_semanticdomain %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'semantic_domain_edit' domain.pk %}">Edit Domain</a>{% endif %}
+<section class="card mb-3"><div class="card-header d-flex justify-content-between align-items-center actions-cell">
+  <div><div class="small text-muted">Semantic Domain</div><strong>{{ domain.name }}</strong> {% if not domain.active %}<span class="badge text-bg-secondary">Retired</span>{% endif %}<div class="small text-muted">{{ domain.description }}</div></div>
+  {% if can_delete_domain and not domain.semantic_models.all %}
+    <form id="semantic-domain-delete-{{ domain.pk }}"
+          method="post"
+          action="{% url 'semantic_domain_delete' domain.pk %}"
+          onsubmit="return confirm('Delete Semantic Domain &quot;{{ domain.name|escapejs }}&quot;? This action cannot be undone.');">
+      {% csrf_token %}
+    </form>
+  {% endif %}
+  <div class="btn-group btn-group-sm semantic-domain-actions" role="group" aria-label="Semantic Domain actions">
+    {% if can_edit_domain %}
+      <a class="btn btn-outline-secondary" href="{% url 'semantic_domain_edit' domain.pk %}">Edit Domain</a>
+    {% endif %}
+    {% if can_delete_domain %}
+      {% if domain.semantic_models.all %}
+        <button type="button" class="btn btn-outline-danger" disabled title="Remove assigned Semantic Models before deleting this Domain.">Delete</button>
+      {% else %}
+        <button type="submit" class="btn btn-outline-danger" form="semantic-domain-delete-{{ domain.pk }}">Delete</button>
+      {% endif %}
+    {% endif %}
+  </div>
 </div><div class="list-group list-group-flush">
+  <div class="list-group-item small text-muted">Semantic Models</div>
   {% for model in domain.semantic_models.all %}
-    <a class="list-group-item list-group-item-action d-flex justify-content-between align-items-center" href="{% url 'semantic_model_detail' model.pk %}"><span>{{ model.name }} <span class="small text-muted">· {{ model.fact_dataset }}</span></span>{% if not model.active %}<span class="badge text-bg-secondary">Retired</span>{% endif %}</a>
+    <a class="list-group-item list-group-item-action d-flex justify-content-between align-items-center" href="{% url 'semantic_model_detail' model.pk %}"><span><span class="link-primary text-decoration-underline">{{ model.name }}</span> <span class="small text-muted">· {{ model.fact_dataset }}</span></span>{% if not model.active %}<span class="badge text-bg-secondary">Retired</span>{% endif %}</a>
   {% empty %}<div class="list-group-item text-muted small">No Semantic Models in this Domain.</div>{% endfor %}
 </div></section>
 {% empty %}<p class="text-muted">No Semantic Domains defined.</p>{% endfor %}
-{% if unassigned_models %}<section class="card mb-3"><div class="card-header fw-semibold">Models without Domain</div><div class="list-group list-group-flush">{% for model in unassigned_models %}<a class="list-group-item list-group-item-action" href="{% url 'semantic_model_detail' model.pk %}">{{ model.name }} · {{ model.fact_dataset }}</a>{% endfor %}</div></section>{% endif %}
+{% if unassigned_models %}<section class="card mb-3"><div class="card-header fw-semibold">Models without Domain</div><div class="list-group list-group-flush">{% for model in unassigned_models %}<a class="list-group-item list-group-item-action" href="{% url 'semantic_model_detail' model.pk %}"><span class="link-primary text-decoration-underline">{{ model.name }}</span> <span class="small text-muted">· {{ model.fact_dataset }}</span></a>{% endfor %}</div></section>{% endif %}
 {% endblock %}

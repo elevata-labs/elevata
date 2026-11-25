@@ -106,6 +106,17 @@ def render_architecture_report_text(report: ArchitectureChangeReport) -> str:
     lines.append("- none")
   lines.append("")
 
+  lines.append("Calendar Contract Changes")
+  lines.append("-------------------------")
+  if report.calendar_changes:
+    for change in report.calendar_changes:
+      lines.append(f"- {change['change_type']}: {change['dataset_key']} ({change['calendar_name']})")
+      for field in change["fields"]:
+        lines.append(f"  {field['field']}: {field['previous']!r} -> {field['current']!r}")
+  else:
+    lines.append("- none")
+  lines.append("")
+
   lines.append("Migration Actions")
   lines.append("-----------------")
   if report.migration_actions:

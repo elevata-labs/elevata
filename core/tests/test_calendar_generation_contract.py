@@ -36,11 +36,14 @@ def test_rolling_range_is_independent_of_fact_dates():
 
 def test_iso_week_crosses_gregorian_year_boundary():
   row = calendar_row(date(2021, 1, 1))
+  assert row['calendar_date'] == date(2021, 1, 1)
+  assert row['calendar_code'] == 20210101
   assert (row['iso_week_year'], row['iso_week'], row['iso_year_week']) == (2020, 53, '2020-W53')
 
 
 def test_leap_day_and_weekend_are_deterministic():
   row = calendar_row(date(2024, 2, 29))
+  assert (row['calendar_day'], row['calendar_month'], row['calendar_quarter'], row['calendar_year']) == (29, 2, 1, 2024)
   assert row['day_of_year'] == 60
   assert row['month_end'] == date(2024, 2, 29)
   assert row['weekend_flag'] is False

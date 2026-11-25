@@ -265,6 +265,7 @@ def _bind_target_execution_semantics(
       + ", ".join(missing_keys)
     )
 
+  calendar_dataset_ids = _generated_calendar_dataset_ids(targets_by_key.values())
   datasets = tuple(
     replace(
       item,
@@ -274,10 +275,33 @@ def _bind_target_execution_semantics(
       incremental_strategy=_target_incremental_strategy(
         targets_by_key[item.dataset_key]
       ),
+      is_generated_calendar=(
+        getattr(targets_by_key[item.dataset_key], "pk", None)
+        in calendar_dataset_ids
+      ),
     )
     for item in evidence_resolution.datasets
   )
   return replace(evidence_resolution, datasets=datasets)
+
+
+def _generated_calendar_dataset_ids(target_datasets: Iterable[Any]) -> frozenset[int]:
+  """Identify calendar-owned Bizcore datasets through their explicit binding."""
+  datasets = tuple(target_datasets)
+  if not any(getattr(dataset, "pk", None) is not None for dataset in datasets):
+    return frozenset()
+
+  from metadata.models import CalendarDefinition, TargetDataset
+
+  ids = {
+    dataset.pk for dataset in datasets
+    if isinstance(dataset, TargetDataset) and dataset.pk is not None
+  }
+  if not ids:
+    return frozenset()
+  return frozenset(CalendarDefinition.objects.filter(
+    generated_dataset_id__in=ids,
+  ).values_list("generated_dataset_id", flat=True))
 
 
 def _target_dataset_key(target_dataset: Any) -> str:

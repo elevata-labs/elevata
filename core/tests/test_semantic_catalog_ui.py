@@ -56,3 +56,44 @@ class SemanticCatalogUITests(TestCase):
     self.assertFalse(form.fields["fact_dataset"].queryset.exclude(
       target_schema__short_name="serving",
     ).exists())
+
+  def test_empty_domain_can_be_deleted_using_post(self):
+    domain = SemanticDomain.objects.create(name="Unused Domain")
+    url = reverse("semantic_domain_delete", args=[domain.pk])
+    catalog = self.client.get(reverse("semantic_catalog"))
+    self.assertContains(catalog, url)
+    self.assertEqual(self.client.get(url).status_code, 405)
+    self.assertRedirects(self.client.post(url), reverse("semantic_catalog"))
+    self.assertFalse(SemanticDomain.objects.filter(pk=domain.pk).exists())
+
+  def test_domain_with_semantic_model_cannot_be_deleted(self):
+    from metadata.models import SemanticModel, TargetDataset, TargetSchema
+    schema = TargetSchema.objects.get(short_name="serving")
+    fact = TargetDataset.objects.create(target_schema=schema, target_dataset_name="sv_sales")
+    domain = SemanticDomain.objects.create(name="Sales")
+    model = SemanticModel.objects.create(domain=domain, name="Sales Model", fact_dataset=fact)
+    url = reverse("semantic_domain_delete", args=[domain.pk])
+    catalog = self.client.get(reverse("semantic_catalog"))
+    self.assertContains(catalog, "Remove assigned Semantic Models before deleting this Domain.")
+    self.assertRedirects(self.client.post(url), reverse("semantic_catalog"))
+    self.assertTrue(SemanticDomain.objects.filter(pk=domain.pk).exists())
+    model.refresh_from_db()
+    self.assertEqual(model.domain_id, domain.pk)
+
+  @override_settings(ELEVATA_RUNTIME_MODE="promotion_target")
+  def test_domain_delete_forbidden_outside_authoring(self):
+    domain = SemanticDomain.objects.create(name="Unused Domain")
+    response = self.client.post(reverse("semantic_domain_delete", args=[domain.pk]))
+    self.assertEqual(response.status_code, 403)
+    self.assertTrue(SemanticDomain.objects.filter(pk=domain.pk).exists())
+
+  def test_domain_delete_requires_delete_permission(self):
+    from django.contrib.auth.models import Permission
+    domain = SemanticDomain.objects.create(name="Unused Domain")
+    self.user.is_superuser = False
+    self.user.user_permissions.add(Permission.objects.get(codename="view_semanticdomain"))
+    self.user.user_permissions.add(Permission.objects.get(codename="view_semanticmodel"))
+    self.user.save(update_fields=["is_superuser"])
+    response = self.client.post(reverse("semantic_domain_delete", args=[domain.pk]))
+    self.assertEqual(response.status_code, 403)
+    self.assertTrue(SemanticDomain.objects.filter(pk=domain.pk).exists())

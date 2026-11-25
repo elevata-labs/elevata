@@ -204,11 +204,6 @@ class QueryContractColumnSyncService:
     current = list(TargetColumn.objects.filter(target_dataset=td))
     current_by_norm = {_norm(c.target_column_name): c for c in current}
 
-    def _is_tech_col(col: TargetColumn) -> bool:
-      # elevata tech columns are managed elsewhere and must never be reconciled here.
-      role = (getattr(col, "system_column_role", "") or "").strip()
-      return bool(role)
-
     # Query authoring must never make pre-existing dataset columns destructive state.
     # Only columns created by the query contract sync belong to this service.
     managed_cols = self._managed_query_columns(current)
@@ -306,7 +301,7 @@ class QueryContractColumnSyncService:
         else:
           # Update only if it is query-derived or if you explicitly allow upgrading an existing column.
           # Conservative rule: only mutate columns that are already query_derived.
-          if (getattr(obj, "lineage_origin", "") or "") == self.LINEAGE_ORIGIN_QUERY:
+          if self._is_query_owned_column(obj):
             changed = False
             inferred = inferred_type_by_norm.get(dn)
             if inferred:
@@ -357,6 +352,13 @@ class QueryContractColumnSyncService:
           removed.append(c)
 
       if removed:
+        from metadata.services.bizcore_surrogate_keys import reconcile_generated_bizcore_sk
+        # A removed BK component invalidates its generated SK. Delete that SK
+        # within this transaction, before deleting the orphaned query columns.
+        # If another contract PROTECTs the SK, the entire sync rolls back.
+        lost_bk = any(c.active and c.system_role == "business_key" for c in removed)
+        if lost_bk:
+          reconcile_generated_bizcore_sk(td.pk, lost_bk=True)
         # Remove column inputs first (safety).
         TargetColumnInput.objects.filter(target_column__in=removed).delete()
         # Then delete the columns.
@@ -375,17 +377,26 @@ class QueryContractColumnSyncService:
 
 
 
+  def _is_query_owned_column(self, column: TargetColumn) -> bool:
+    """Keep declared BK/adopted SK columns under Query Builder ownership.
+
+    A curated key role describes the column, not its owner. System-managed
+    columns and generated SK expressions are never reconciled by this service.
+    """
+    if (getattr(column, "lineage_origin", "") or "") != self.LINEAGE_ORIGIN_QUERY:
+      return False
+    if getattr(column, "is_system_managed", False):
+      return False
+    role = (getattr(column, "system_role", "") or "").strip()
+    if role not in {"", "business_key", "surrogate_key"}:
+      return False
+    if role == "surrogate_key" and (getattr(column, "surrogate_expression", "") or "").strip():
+      return False
+    return True
+
   def _managed_query_columns(self, columns) -> list[TargetColumn]:
-    """Return only query-derived, non-technical columns owned by this sync service."""
-    managed = []
-    for column in columns or []:
-      if (getattr(column, "lineage_origin", "") or "") != self.LINEAGE_ORIGIN_QUERY:
-        continue
-      role = (getattr(column, "system_column_role", "") or "").strip()
-      if role:
-        continue
-      managed.append(column)
-    return managed
+    """Return Query Builder owned columns, including declared BK/adopted SK."""
+    return [col for col in columns or [] if self._is_query_owned_column(col)]
 
   def _query_defined_output_names(self, td: TargetDataset) -> set[str]:
     """Return normalized output names still defined by active query nodes."""
@@ -1253,19 +1264,21 @@ class QueryContractColumnSyncService:
     all_cols = list(
       TargetColumn.objects
       .filter(target_dataset=td)
-      .only("id", "target_column_name", "ordinal_position", "lineage_origin")
+      .only("id", "target_column_name", "ordinal_position", "lineage_origin", "system_role", "is_system_managed", "surrogate_expression")
     )
 
-    qcols = [c for c in all_cols if (getattr(c, "lineage_origin", "") or "") == self.LINEAGE_ORIGIN_QUERY]
+    qcols = self._managed_query_columns(all_cols)
     if not qcols:
       return
 
     by_norm = {_norm(c.target_column_name): c for c in qcols}
 
-    # Base = max ordinal among NON query_derived columns
+    # Base = max ordinal among columns outside Query Builder ownership.
+    # Do not move technical columns simply because they happen to be query-derived.
+    managed_ids = {c.pk for c in qcols}
     base = 0
     for c in all_cols:
-      if (getattr(c, "lineage_origin", "") or "") == self.LINEAGE_ORIGIN_QUERY:
+      if c.pk in managed_ids:
         continue
       op = getattr(c, "ordinal_position", None) or 0
       if op > base:

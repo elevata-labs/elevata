@@ -1884,6 +1884,71 @@ def resolve_single_source_dataset_for_raw(target_dataset):
     )
   return src[0]
 
+
+def _ensure_new_target_before_schema_evolution(
+  *, td, dataset_key, migration_plan, is_full_refresh, engine, dialect,
+  schema_ensure_state, stdout, style, debug_materialization,
+) -> bool:
+  """Provision an explicitly approved new table before its column evolution.
+
+  Existing tables use the regular MigrationPlan evolution path. A missing
+  physical table is created only when the plan explicitly contains CREATE_DATASET
+  for this dataset; a missing object alone is never authorization to create it.
+  Returns True only when the new physical table was provisioned here.
+  """
+  if is_full_refresh or migration_plan is None:
+    return False
+  authorized = any(
+    getattr(action, "action_type", None) == "CREATE_DATASET"
+    and getattr(action, "dataset_key", None) == dataset_key
+    and getattr(action, "strategy", None) == "CREATE_TABLE"
+    for action in (getattr(migration_plan, "actions", None) or ())
+  )
+  if not authorized:
+    return False
+
+  physical_exists = _target_table_exists_for_ensure(
+    dialect=dialect, td=td, exec_engine=engine,
+  )
+  if physical_exists is True:
+    return False
+  if physical_exists is None:
+    raise CommandError(
+      f"Cannot determine whether {dataset_key} exists before initial "
+      "schema evolution; refusing speculative CREATE TABLE / ALTER TABLE."
+    )
+  if not AUTO_PROVISION_TABLES:
+    raise CommandError(
+      f"Initial materialization of {dataset_key} requires automatic target "
+      "table provisioning, but AUTO_PROVISION_TABLES is disabled."
+    )
+  
+  _ensure_target_schema_for_batch(
+    engine=engine,
+    dialect=dialect,
+    schema_name=td.target_schema.schema_name,
+    auto_provision=AUTO_PROVISION_SCHEMAS,
+    ensure_state=schema_ensure_state,
+  )
+  ensure_target_table(
+    engine=engine,
+    dialect=dialect,
+    td=td,
+    auto_provision=AUTO_PROVISION_TABLES,
+    debug=debug_materialization,
+    stdout=stdout,
+    style=style,
+  )
+  if _target_table_exists_for_ensure(
+    dialect=dialect, td=td, exec_engine=engine,
+  ) is not True:
+    raise CommandError(
+      f"Initial provisioning did not establish physical table {dataset_key}; "
+      "approved column evolution cannot proceed."
+    )
+  return True
+
+
 def _plan_did_provision(plan) -> bool:
   """
   Return True only if the materialization plan contains steps that actually
@@ -2108,6 +2173,22 @@ def run_single_target_dataset(
         stdout.write(style.NOTICE(
           f"-- Execution engine: {target_system.short_name} type={target_system.type}"
         ))
+
+      # CREATE_DATASET is an explicit, approved MigrationPlan action. For
+      # non-full-refresh loads the target must exist before approved ADD_COLUMN
+      # actions can be applied. A full refresh already has its own DROP+CREATE.
+      _ensure_new_target_before_schema_evolution(
+        td=td,
+        dataset_key=dataset_key,
+        migration_plan=migration_plan,
+        is_full_refresh=is_full_refresh,
+        engine=target_system_engine,
+        dialect=dialect,
+        schema_ensure_state=schema_ensure_state,
+        stdout=None if no_print else stdout,
+        style=style,
+        debug_materialization=debug_materialization,
+      )
 
       plan = build_materialization_plan(
         td=td,

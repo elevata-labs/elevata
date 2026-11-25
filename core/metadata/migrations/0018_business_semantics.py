@@ -373,7 +373,7 @@ class Migration(migrations.Migration):
                 ('created_at', models.DateTimeField(auto_now_add=True, db_index=True)),
                 ('updated_at', models.DateTimeField(auto_now=True, db_index=True)),
                 ('logical_key', models.UUIDField(default=uuid.uuid4, editable=False, help_text='Stable portable identity of this Model-to-Dimension Relationship Role.', unique=True)),
-                ('role', models.CharField(help_text='Business role of this Dimension within the Model (for example, Order Date).', max_length=100)),
+                ('role', models.CharField(blank=True, default='', help_text='Specify a business role when the Dimension is used in different contexts within the same Semantic Model, for example Order Date or Delivery Date.', max_length=100)),
                 ('cardinality', models.CharField(choices=[('n_to_1', 'n to 1'), ('1_to_n', '1 to n'), ('1_to_1', '1 to 1'), ('n_to_m', 'n to m (future)')], help_text='Multiplicity from Fact Dataset (source) to Dimension (target).', max_length=20)),
             ],
             options={
@@ -465,7 +465,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='semanticdimension',
             name='label_column',
-            field=models.ForeignKey(blank=True, help_text='Optional label field published by the Dimension Serving dataset.', null=True, on_delete=django.db.models.deletion.PROTECT, related_name='semantic_dimension_labels', to='metadata.targetcolumn'),
+            field=models.ForeignKey(blank=True, help_text='Optional field used to represent dimension members by a readable name or business identifier.', null=True, on_delete=django.db.models.deletion.PROTECT, related_name='semantic_dimension_labels', to='metadata.targetcolumn'),
         ),
         migrations.AddField(
             model_name='semanticdimension',
@@ -838,7 +838,11 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='semanticrelationship',
-            constraint=models.UniqueConstraint(fields=('semantic_model', 'role'), name='unique_sem_relationship_model_role'),
+            constraint=models.UniqueConstraint(condition=models.Q(('role', ''), _negated=True), fields=('semantic_model', 'role'), name='unique_sem_relationship_model_role'),
+        ),
+        migrations.AddConstraint(
+            model_name='semanticrelationship',
+            constraint=models.UniqueConstraint(condition=models.Q(('role', '')), fields=('semantic_model', 'dimension'), name='unique_sem_relationship_unroled_dimension'),
         ),
         migrations.AddConstraint(
             model_name='semanticmetrictimecontext',
@@ -864,9 +868,42 @@ class Migration(migrations.Migration):
             model_name='semanticrelationshipcomponent',
             constraint=models.UniqueConstraint(fields=('relationship', 'target_column'), name='unique_sem_rel_target_component'),
         ),
+        migrations.AddConstraint(
+            model_name='semanticdimension',
+            constraint=models.UniqueConstraint(fields=('source_dataset',), name='unique_sem_dimension_dataset', violation_error_message='This Serving dataset already has a Semantic Dimension.'),
+        ),
         migrations.RunPython(migrate_grain_notes, restore_grain_notes),
         migrations.RemoveField(
             model_name='targetdataset',
             name='biz_grain_note',
+        ),
+        migrations.SeparateDatabaseAndState(
+            state_operations=[
+                migrations.AlterField(
+                    model_name='queryaggregatemeasure',
+                    name='order_by',
+                    field=models.ForeignKey(blank=True, help_text='Optional reusable ORDER BY definition used inside the aggregate function (e.g., STRING_AGG).', null=True, on_delete=django.db.models.deletion.PROTECT, to='metadata.orderbyexpression'),
+                ),
+                migrations.AlterField(
+                    model_name='querywindowcolumn',
+                    name='order_by',
+                    field=models.ForeignKey(blank=True, help_text='Optional reusable ORDER BY definition for this dataset. Recommended for deterministic results.', null=True, on_delete=django.db.models.deletion.PROTECT, to='metadata.orderbyexpression'),
+                ),
+                migrations.AlterField(
+                    model_name='querywindowcolumn',
+                    name='partition_by',
+                    field=models.ForeignKey(blank=True, help_text='Optional reusable PARTITION BY definition for this dataset.', null=True, on_delete=django.db.models.deletion.PROTECT, to='metadata.partitionbyexpression'),
+                ),
+                migrations.AlterField(
+                    model_name='querywindowcolumn',
+                    name='function',
+                    field=models.CharField(choices=[('ROW_NUMBER', 'ROW_NUMBER'), ('RANK', 'RANK'), ('DENSE_RANK', 'DENSE_RANK'), ('NTILE', 'NTILE'), ('LAG', 'LAG'), ('LEAD', 'LEAD'), ('FIRST_VALUE', 'FIRST_VALUE'), ('LAST_VALUE', 'LAST_VALUE'), ('SUM', 'SUM'), ('AVG', 'AVG'), ('MIN', 'MIN'), ('MAX', 'MAX'), ('COUNT', 'COUNT')], help_text='Window function. After saving, use Arguments for functions that take values such as LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTILE, and window aggregates.', max_length=32),
+                ),
+                migrations.AlterField(
+                    model_name='targetcolumn',
+                    name='system_role',
+                    field=models.CharField(blank=True, choices=[('', '—'), ('business_key', 'Business key'), ('surrogate_key', 'Surrogate key'), ('foreign_key', 'Foreign key'), ('entity_key', 'Entity key'), ('row_hash', 'Row hash'), ('payload', 'Payload'), ('load_run_id', 'Load run id'), ('loaded_at', 'Loaded at timestamp'), ('inferred_member', 'Inferred member'), ('default_member', 'Default member'), ('version_started_at', 'Version started at'), ('version_ended_at', 'Version ended at'), ('version_state', 'Version state')], default='', help_text='Semantic role for system-managed columns or declared business and adopted surrogate keys. Used to render technical columns reliably without relying on naming conventions and to support forensics. Declaring a key role does not generate a key or verify its uniqueness.', max_length=30),
+                ),
+            ],
         ),
     ]

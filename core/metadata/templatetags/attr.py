@@ -1,6 +1,6 @@
 """
 elevata - Metadata-driven Data Platform Framework
-Copyright © 2025 Ilona Tag
+Copyright © 2025-2026 Ilona Tag
 
 This file is part of elevata.
 
@@ -29,3 +29,10 @@ def attr(obj, name):
   """Return attribute value by name; empty string if missing or None."""
   value = getattr(obj, name, "")
   return "" if value is None else value
+
+
+@register.filter
+def is_generated_bizcore_calendar(instance):
+  """Use the same ownership check as Calendar CRUD and rename protection."""
+  from metadata.services.calendar_authoring import calendar_managed_layer
+  return calendar_managed_layer(instance) == "bizcore"

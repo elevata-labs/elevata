@@ -271,6 +271,12 @@ def _resolve_unchanged_dataset_decision(
   if materialization_type not in _PHYSICAL_MATERIALIZATION_TYPES:
     return "BLOCKED", ("MANUAL_REVIEW_REQUIRED",)
 
+  if dataset_evidence.is_generated_calendar:
+    # The calendar runtime owns range checks, insertions and retention. Run
+    # maintenance even when the metadata contract has not changed: the year
+    # may have advanced since the previous successful execution.
+    return "INCREMENTAL_EXECUTE", ("CALENDAR_MAINTENANCE",)
+
   if incremental_strategy == "full":
     return "FULL_REBUILD", ("FULL_REFRESH_STRATEGY",)
 
@@ -288,6 +294,11 @@ def _resolve_changed_dataset_decision(
   """
   action_types = set(dataset_evidence.migration_action_types)
   policy_statuses = set(dataset_evidence.policy_statuses)
+
+  if (dataset_evidence.calendar_change_type and not action_types
+      and not dataset_evidence.dataset_change_types
+      and not dataset_evidence.column_change_types):
+    return _calendar_contract_execution_decision(dataset_evidence)
 
   if not action_types or not policy_statuses:
     return "BLOCKED", ("MANUAL_REVIEW_REQUIRED",)
@@ -471,3 +482,17 @@ def _scope_evidence(
       message="Architecture Change Report used for local impact decisions.",
     ),
   )
+
+
+def _calendar_contract_execution_decision(
+  evidence: ExecutionImpactDatasetEvidence,
+) -> tuple[ExecutionImpactDecision, tuple[ExecutionImpactReasonCode, ...]]:
+  """Re-run unchanged Calendar schema for an approved range-only contract change."""
+  if (evidence.calendar_change_type != "CHANGED"
+      or not evidence.calendar_changed_fields
+      or set(evidence.calendar_changed_fields) - {
+        "past_years", "future_years", "start_year", "end_year", "range_mode",
+      }
+      or evidence.materialization_type not in _PHYSICAL_MATERIALIZATION_TYPES):
+    return "BLOCKED", ("MANUAL_REVIEW_REQUIRED",)
+  return "INCREMENTAL_EXECUTE", ("CALENDAR_RANGE_CHANGED",)

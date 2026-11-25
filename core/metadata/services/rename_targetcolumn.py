@@ -38,7 +38,7 @@ def _ensure_targetcolumn_rename_allowed(col: TargetColumn) -> list[str]:
 
   Rules:
     - Only columns in schemas 'rawcore', 'bizcore' and 'serving' are renameable.
-    - Derived/technical columns (system_role set) are system-managed and cannot be renamed.
+    - System-generated technical columns remain locked; adopted curated keys may be renamed.
     - Columns in *_hist datasets are system-managed and cannot be renamed.
   """
   errors: list[str] = []
@@ -51,7 +51,11 @@ def _ensure_targetcolumn_rename_allowed(col: TargetColumn) -> list[str]:
 
   col_name = getattr(col, "target_column_name", None)
 
-  # Derived / system-managed columns (identified via system_role)
+  from metadata.services.calendar_authoring import calendar_managed_layer
+  if calendar_managed_layer(col) == "bizcore":
+    errors.append("Generated Bizcore Calendar column names are managed by elevata.")
+
+  # Derived / system-managed columns (role alone is not ownership)
   if getattr(col, "is_protected_name", False):
     errors.append(
       f"Column '{col_name}' is derived (system-managed) and cannot be renamed."

@@ -286,11 +286,15 @@ def _surrogate_key_integrity_in_scope(td: "TargetDataset") -> bool:
   if schema_short in {"stage", "rawcore"}:
     return True
 
-  # Curated datasets can still opt into SK semantics by defining an SK or BK column.
-  return bool(
-    _active_columns_by_role(td, "surrogate_key")
-    or _active_columns_by_role(td, "business_key")
-  )
+  # Curated BK-only and adopted-SK datasets do not opt into generation.
+  # Only a *generated* curated SK needs the deterministic expression contract.
+  if schema_short == "bizcore":
+    return any(
+      bool(getattr(col, "is_system_managed", False))
+      and bool(str(getattr(col, "surrogate_expression", "") or "").strip())
+      for col in _active_columns_by_role(td, "surrogate_key")
+    )
+  return False
 
 
 def validate_surrogate_key_integrity(td: "TargetDataset") -> List[str]:

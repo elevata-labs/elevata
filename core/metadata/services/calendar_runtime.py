@@ -65,7 +65,7 @@ def _active_columns(definition):
       raise ValidationError(
         f'Calendar column {name} must be initialized with datatype {datatype} before loading.'
       )
-  if existing['date'].system_role != 'business_key':
+  if existing['calendar_date'].system_role != 'business_key':
     raise ValidationError('Calendar Date must be the existing business_key row identifier.')
   if not dataset.active or dataset.target_schema.short_name != 'bizcore':
     raise ValidationError('Generated Calendar must be an active Bizcore dataset.')
@@ -163,7 +163,7 @@ def verify_calendar_content(*, engine, dialect, schema, table, columns,
       raise ValidationError('Calendar column inspection returned an unexpected shape.')
     actual = dict(zip(columns, values))
     try:
-      current_day = _coerce_date(actual['date'])
+      current_day = _coerce_date(actual['calendar_date'])
       expected = calendar_row(current_day, fiscal_start_month=fiscal_start_month)
     except (ValueError, TypeError, KeyError) as exc:
       raise ValidationError('Calendar contains an invalid Date; inspect or rebuild.') from exc

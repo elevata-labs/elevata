@@ -22,6 +22,21 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 {% if show_hr|default:True %}<hr>{% endif %}
 
+{% if can_show_bizcore_sk_action %}
+  <div class="mb-3">
+    <form method="post" action="{% url 'generate_bizcore_sk' object.pk %}"
+          class="d-inline-block"
+          onsubmit="return confirm('Generate a deterministic Surrogate Key from the declared Business Key?');">
+      {% csrf_token %}
+      <button type="submit" class="btn btn-primary btn-sm"
+              {% if not can_generate_bizcore_sk %}disabled{% endif %}>
+        <i class="bi bi-key"></i> Generate Surrogate Key
+      </button>
+    </form>
+    <span class="small text-muted ms-2">Requires an active Business Key and no existing Surrogate Key.</span>
+  </div>
+{% endif %}
+
 <div class="mt-3 d-flex flex-wrap align-items-center gap-3">
   <!-- Dialect selector -->
   <div class="d-flex align-items-center">

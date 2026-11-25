@@ -98,6 +98,7 @@ class ArchitectureChangeReport:
   previous_semantic_fingerprint: str | None = None
   current_semantic_fingerprint: str | None = None
   semantic_has_changes: bool = False
+  calendar_changes: tuple[dict[str, Any], ...] = ()
 
 
   @property
@@ -144,6 +145,9 @@ class ArchitectureChangeReport:
       ],
       "is_blocked": self.is_blocked,
     }
+
+    if self.calendar_changes:
+      data["calendar_changes"] = list(self.calendar_changes)
 
     if self.current_semantic_fingerprint is not None:
       data["semantic_contract"] = {

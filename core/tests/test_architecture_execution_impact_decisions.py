@@ -468,3 +468,101 @@ def test_local_plan_is_deterministic_across_execution_postures() -> None:
     "rawcore.customer",
     "rawcore.order",
   )
+
+
+def test_approved_calendar_range_only_change_runs_incrementally():
+  from dataclasses import replace
+  evidence = replace(
+    _dataset_evidence(
+      dataset_key="bizcore.bc_calendar",
+      review_status="approved",
+      materialization_type="table",
+    ),
+    calendar_change_type="CHANGED",
+    calendar_changed_fields=("future_years",),
+  )
+  result = build_local_execution_impact_item(
+    dataset_evidence=evidence,
+    baseline_source="recorded_state",
+    baseline_can_execute=True,
+  )
+  assert result.decision == "INCREMENTAL_EXECUTE"
+  assert result.reason_codes == ("CALENDAR_RANGE_CHANGED",)
+
+
+def test_calendar_change_requires_approval_and_fiscal_changes_remain_blocked():
+  from dataclasses import replace
+  evidence = replace(
+    _dataset_evidence(dataset_key="bizcore.bc_calendar", review_status="pending"),
+    calendar_change_type="CHANGED", calendar_changed_fields=("future_years",),
+  )
+  pending = build_local_execution_impact_item(
+    dataset_evidence=evidence, baseline_source="recorded_state",
+    baseline_can_execute=True,
+  )
+  assert pending.decision == "BLOCKED"
+  assert "APPROVAL_REQUIRED" in pending.reason_codes
+  unsafe = build_local_execution_impact_item(
+    dataset_evidence=replace(evidence, review_status="approved",
+                             calendar_changed_fields=("fiscal_start_month",)),
+    baseline_source="recorded_state", baseline_can_execute=True,
+  )
+  assert unsafe.decision == "BLOCKED"
+  assert "MANUAL_REVIEW_REQUIRED" in unsafe.reason_codes
+
+
+def test_unchanged_generated_calendar_uses_runtime_maintenance():
+  from dataclasses import replace
+  calendar = replace(
+    _dataset_evidence(
+      dataset_key="bizcore.bc_calendar",
+      materialization_type="table",
+      incremental_strategy="full",
+    ),
+    is_generated_calendar=True,
+  )
+  result = build_local_execution_impact_item(
+    dataset_evidence=calendar,
+    baseline_source="recorded_state",
+    baseline_can_execute=True,
+  )
+  assert result.decision == "INCREMENTAL_EXECUTE"
+  assert result.reason_codes == ("CALENDAR_MAINTENANCE",)
+
+
+def test_calendar_maintenance_does_not_override_baseline_or_policy():
+  from dataclasses import replace
+  calendar = replace(
+    _dataset_evidence(dataset_key="bizcore.bc_calendar"),
+    is_generated_calendar=True,
+  )
+  missing_baseline = build_local_execution_impact_item(
+    dataset_evidence=replace(calendar, baseline_fingerprint=None),
+    baseline_source="recorded_state",
+    baseline_can_execute=True,
+  )
+  assert missing_baseline.decision == "BLOCKED"
+  assert "BASELINE_UNAVAILABLE" in missing_baseline.reason_codes
+
+  policy_blocked = build_local_execution_impact_item(
+    dataset_evidence=replace(calendar, policy_statuses=("BLOCKED_BY_POLICY",)),
+    baseline_source="recorded_state",
+    baseline_can_execute=True,
+  )
+  assert policy_blocked.decision == "BLOCKED"
+  assert "POLICY_BLOCKED" in policy_blocked.reason_codes
+
+
+def test_full_refresh_unrelated_dataset_remains_full_rebuild():
+  evidence = _dataset_evidence(
+    dataset_key="bizcore.other",
+    materialization_type="table",
+    incremental_strategy="full",
+  )
+  result = build_local_execution_impact_item(
+    dataset_evidence=evidence,
+    baseline_source="recorded_state",
+    baseline_can_execute=True,
+  )
+  assert result.decision == "FULL_REBUILD"
+  assert result.reason_codes == ("FULL_REFRESH_STRATEGY",)

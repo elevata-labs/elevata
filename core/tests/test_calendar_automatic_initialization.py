@@ -56,7 +56,7 @@ def test_empty_calendar_initializes_on_first_normal_load(_verify):
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 2))
   engine = FakeEngine()
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         side_effect=[(None, None), (required.start, required.end)]):
       result = execute_calendar_dataset(
@@ -73,7 +73,7 @@ def test_complete_calendar_is_no_op(_verify):
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 2))
   engine = FakeEngine()
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         side_effect=[(required.start, required.end), (required.start, required.end)]):
       result = execute_calendar_dataset(

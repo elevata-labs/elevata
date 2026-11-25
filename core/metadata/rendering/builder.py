@@ -126,6 +126,12 @@ def _target_columns_for_base_projection(target_dataset, required_input_columns: 
 
     if lineage_origin == "query_derived":
       continue
+    # Generated Bizcore SKs are appended *after* the complete query plan.
+    if (getattr(getattr(target_dataset, "target_schema", None), "short_name", "") == "bizcore"
+        and getattr(col, "is_system_managed", False)
+        and getattr(col, "system_role", "") == "surrogate_key"
+        and (getattr(col, "surrogate_expression", "") or "").strip()):
+      continue
     if not is_active and name not in required:
       continue
     selected.append(col)
@@ -1636,7 +1642,58 @@ def build_logical_select_for_target(target_dataset: TargetDataset):
   if query_plan is None:
     query_plan = _build_plan_from_dataset_definition(target_dataset, required_input_columns=None)
 
-  return _apply_dataset_distinct(query_plan, target_dataset)
+  final_plan = _apply_dataset_distinct(query_plan, target_dataset)
+  return _append_generated_bizcore_sk(final_plan, target_dataset)
+
+
+def _append_generated_bizcore_sk(plan, dataset):
+  """Compute a Bizcore SK from the final query output, never from an inner node."""
+  if dataset.target_schema.short_name != "bizcore":
+    return plan
+  keys = list(dataset.target_columns.filter(
+    active=True, system_role="surrogate_key", is_system_managed=True,
+  ).exclude(surrogate_expression__isnull=True).exclude(surrogate_expression=""))
+  if not keys:
+    return plan
+  if len(keys) != 1:
+    raise ValueError("Bizcore dataset must have exactly one generated Surrogate Key.")
+  key = keys[0]
+  output_names = _get_plan_output_column_names(plan)
+  if key.target_column_name.lower() in {name.lower() for name in output_names}:
+    raise ValueError("Generated Surrogate Key name collides with the query output.")
+  active_bks = list(dataset.target_columns.filter(
+    active=True, system_role="business_key",
+  ).order_by("ordinal_position", "pk"))
+  if not active_bks:
+    raise ValueError("Generated Bizcore Surrogate Key has no active Business Key components.")
+  expected = {c.target_column_name.lower() for c in active_bks}
+  present = {name.lower() for name in output_names}
+  if not expected.issubset(present):
+    raise ValueError("Generated Bizcore Surrogate Key references Business Keys missing from final output.")
+  from metadata.generation.hashing import build_surrogate_expression
+  schema = dataset.target_schema
+  canonical = build_surrogate_expression(
+    natural_key_cols=[c.target_column_name for c in active_bks],
+    pepper="", null_token=schema.surrogate_key_null_token,
+    pair_sep=schema.surrogate_key_pair_separator,
+    comp_sep=schema.surrogate_key_component_separator,
+  )
+  if (key.surrogate_expression or "").strip() != canonical:
+    raise ValueError("Generated Bizcore Surrogate Key expression is stale; reconcile BK changes before execution.")
+  alias = "sk_source"
+  return LogicalSelect(
+    from_=SubquerySource(select=plan, alias=alias),
+    select_list=[
+      SelectItem(
+        expr=parse_surrogate_dsl(key.surrogate_expression, table_alias=alias),
+        alias=key.target_column_name,
+      ),
+      *[
+        SelectItem(expr=ColumnRef(table_alias=alias, column_name=name), alias=name)
+        for name in output_names
+      ],
+    ],
+  )
 
 
 def _build_plan_from_dataset_definition(

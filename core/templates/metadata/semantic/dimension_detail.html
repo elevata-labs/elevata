@@ -22,7 +22,23 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% extends "base.html" %}
 {% block title %}{{ dimension.name }} · Semantic Dimension · elevata{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between mb-3"><div><a class="small" href="{% url 'semantic_dimension_catalog' %}">Semantic Dimensions</a><h1 class="h4 mt-2">{{ dimension.name }}</h1><p class="small text-muted">{{ dimension.description }}</p></div>{% if can_edit %}<a class="btn btn-primary btn-sm" href="{% url 'semantic_dimension_edit' dimension.pk %}">Edit Dimension</a>{% endif %}</div>
+<div class="d-flex justify-content-between align-items-start mb-3"><div><a class="small" href="{% url 'semantic_dimension_catalog' %}">Semantic Dimensions</a><h1 class="h4 mt-2">{{ dimension.name }}</h1><p class="small text-muted">{{ dimension.description }}</p></div><div class="d-flex gap-2 align-items-start">
+  {% if can_edit %}<a class="btn btn-primary btn-sm" href="{% url 'semantic_dimension_edit' dimension.pk %}">Edit Dimension</a>{% endif %}
+  {% if can_delete %}
+    {% if delete_blocked %}
+      <div class="text-end">
+        <button type="button" class="btn btn-sm btn-outline-danger" disabled>Delete</button>
+        <div class="small text-muted mt-1">Remove references to this Dimension or its hierarchies before deleting it.</div>
+      </div>
+    {% else %}
+      <form method="post" action="{% url 'semantic_dimension_delete' dimension.pk %}"
+            onsubmit="return confirm('Delete Semantic Dimension &quot;{{ dimension.name|escapejs }}&quot; including its keys, attributes and hierarchies? This action cannot be undone.');">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+      </form>
+    {% endif %}
+  {% endif %}
+</div></div>
 <div class="row g-3 mb-3"><div class="col-lg-4"><div class="card h-100"><div class="card-body"><h2 class="h6">Source</h2><p class="small">{{ dimension.source_dataset }}</p><p class="small">Label: {{ dimension.label_column|default:'Not selected' }}</p><p class="small">{% if dimension.active %}Active{% else %}Retired{% endif %}</p></div></div></div><div class="col-lg-4"><div class="card h-100"><div class="card-body"><h2 class="h6">Dimension Key</h2><ul class="small mb-0">{% for component in key_components %}<li>{{ component.target_column.target_column_name }}</li>{% empty %}<li>No key defined</li>{% endfor %}</ul></div></div></div><div class="col-lg-4"><div class="card h-100"><div class="card-body"><h2 class="h6">Attributes</h2><ul class="small mb-0">{% for attribute in attributes %}<li>{{ attribute.target_column.target_column_name }}</li>{% empty %}<li>No attributes selected</li>{% endfor %}</ul></div></div></div></div>
 <div class="card"><div class="card-header d-flex justify-content-between align-items-center"><strong>Hierarchies</strong>{% if can_add_hierarchy %}<a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_hierarchy_create' dimension.pk %}">New Hierarchy</a>{% endif %}</div><div class="list-group list-group-flush">{% for hierarchy in hierarchies %}<a class="list-group-item list-group-item-action" href="{% url 'semantic_hierarchy_detail' hierarchy.pk %}"><strong>{{ hierarchy.name }}</strong><div class="small text-muted">{% for level in hierarchy.levels.all %}{{ level.name }}{% if not forloop.last %} → {% endif %}{% empty %}No levels yet{% endfor %}</div></a>{% empty %}<div class="list-group-item text-muted small">No hierarchies defined.</div>{% endfor %}</div></div>
 {% endblock %}

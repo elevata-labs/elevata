@@ -22,9 +22,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from django import forms
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods
@@ -32,7 +34,12 @@ from django.views.decorators.http import require_http_methods
 from metadata.models import (
   SemanticDomain, SemanticModel, SemanticDimension, SemanticHierarchy,
   SemanticHierarchyLevel, SemanticRelationship, SemanticMetric, SemanticMetricExpressionNode, TargetDataset, TargetColumn,
+  SemanticMetricContextOverride, SemanticMetricTimeContext, CalendarDefinition,
 )
+from metadata.services.calendar_authoring import (
+  create_calendar_architecture, calendar_delete_blockers, delete_calendar_architecture,
+)
+import calendar as calendar_months
 from metadata.services.semantic_dimensions import (
   suggest_dimension_initialization, initialize_semantic_dimension,
   set_dimension_attributes, set_dimension_key,
@@ -65,6 +72,161 @@ from metadata.services.semantic_relationships import (
 from metadata.services.semantic_validation import (
   validate_semantic_model_contract,
 )
+
+
+class CalendarDefinitionForm(forms.ModelForm):
+  bizcore_name = forms.CharField(
+    max_length=63, label="Bizcore Dataset Name", initial="bc_calendar",
+    help_text="Technical name for the automatically generated Bizcore Calendar dataset.",
+  )
+  serving_name = forms.CharField(
+    max_length=63, label="Serving Dataset Name", initial="Calendar",
+    help_text="Published Calendar dataset name. You may customize it later in the Architecture Catalog.",
+  )
+
+  class Meta:
+    model = CalendarDefinition
+    fields = (
+      "name", "description", "range_mode", "past_years", "future_years",
+      "start_year", "end_year", "retention", "fiscal_enabled",
+      "fiscal_start_month", "active",
+    )
+    widgets = {"description": forms.Textarea(attrs={"rows": 2})}
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    if not self.is_bound and self.instance._state.adding:
+      self.initial.setdefault("name", "Calendar")
+      self.initial.setdefault("description", "Standard calendar for analytical consumption.")
+    self.fields["fiscal_start_month"].widget = forms.Select(choices=[
+      ("", "Select a month"),
+      *[(str(number), calendar_months.month_name[number]) for number in range(1, 13)],
+    ])
+    if self.instance.pk:
+      self.fields.pop("bizcore_name", None)
+      self.fields.pop("serving_name", None)
+    self.order_fields((
+      "name", "description", "bizcore_name", "serving_name", "range_mode",
+      "past_years", "future_years", "start_year", "end_year", "retention",
+      "fiscal_enabled", "fiscal_start_month", "active",
+    ))
+
+  def clean(self):
+    cleaned = super().clean()
+    if cleaned.get("range_mode") == "rolling":
+      cleaned["start_year"] = None
+      cleaned["end_year"] = None
+    elif cleaned.get("range_mode") == "fixed":
+      cleaned["past_years"] = None
+      cleaned["future_years"] = None
+    if not cleaned.get("fiscal_enabled"):
+      cleaned["fiscal_start_month"] = None
+    if self.instance.pk and (
+      cleaned.get("fiscal_enabled") != self.instance.fiscal_enabled
+      or cleaned.get("fiscal_start_month") != self.instance.fiscal_start_month
+    ):
+      self.add_error(
+        "fiscal_enabled",
+        "Fiscal Calendar configuration cannot be changed after dataset generation because existing calendar rows and published fields must remain consistent.",
+      )
+    if not self.instance.pk:
+      from metadata.generation import validators
+      from metadata.generation.validators import serving_clean_identifier, serving_normalize_identifier
+      bizcore_name = cleaned.get("bizcore_name")
+      serving_name = cleaned.get("serving_name")
+      if bizcore_name:
+        try:
+          validators.validate_or_raise(bizcore_name, context="target_dataset_name")
+        except Exception as exc:
+          self.add_error("bizcore_name", str(exc))
+      if serving_name:
+        try:
+          cleaned["serving_name"] = serving_clean_identifier(serving_name, kind="Dataset")
+        except Exception as exc:
+          self.add_error("serving_name", str(exc))
+      for field_name, layer in (("bizcore_name", "bizcore"), ("serving_name", "serving")):
+        name = cleaned.get(field_name)
+        if not name:
+          continue
+        existing = TargetDataset.objects.filter(target_schema__short_name=layer)
+        for current in existing.values_list("target_dataset_name", flat=True):
+          if (serving_normalize_identifier(current) if layer == "serving" else current.lower()) == (serving_normalize_identifier(name) if layer == "serving" else name.lower()):
+            self.add_error(field_name, f"Dataset '{current}' already exists in {layer}.")
+            break
+    return cleaned
+
+
+@login_required
+@permission_required("metadata.view_calendardefinition", raise_exception=True)
+def semantic_calendar_catalog(request):
+  calendars = CalendarDefinition.objects.select_related("generated_dataset").order_by("name")
+  return render(request, "metadata/semantic/calendars.html", {
+    "calendars": calendars,
+    "can_create": request.user.has_perm("metadata.add_calendardefinition") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+  })
+
+
+@login_required
+@permission_required("metadata.view_calendardefinition", raise_exception=True)
+def semantic_calendar_detail(request, pk):
+  definition = get_object_or_404(CalendarDefinition.objects.select_related("generated_dataset"), pk=pk)
+  serving = TargetDataset.objects.filter(
+    input_links__upstream_target_dataset_id=definition.generated_dataset_id,
+    target_schema__short_name="serving", input_links__active=True,
+  ).distinct().order_by("pk")
+  return render(request, "metadata/semantic/calendar_detail.html", {
+    "calendar": definition, "serving_datasets": serving,
+    "can_delete": request.user.has_perm("metadata.delete_calendardefinition") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+    "delete_blockers": calendar_delete_blockers(definition),
+    "can_edit": request.user.has_perm("metadata.change_calendardefinition") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+  })
+
+
+@login_required
+@require_http_methods(["POST"])
+def semantic_calendar_delete(request, pk):
+  _require_authoring()
+  if not request.user.has_perm("metadata.delete_calendardefinition"):
+    raise PermissionDenied
+  definition = get_object_or_404(CalendarDefinition, pk=pk)
+  try:
+    delete_calendar_architecture(definition)
+  except (ValidationError, ProtectedError, IntegrityError):
+    messages.error(request, "Calendar cannot be deleted while its generated architecture is referenced or customized.")
+    return redirect("semantic_calendar_detail", pk=pk)
+  messages.success(request, "Calendar and generated dataset metadata deleted.")
+  return redirect("semantic_calendar_catalog")
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def semantic_calendar_editor(request, pk=None):
+  _require_authoring()
+  permission = "metadata.change_calendardefinition" if pk is not None else "metadata.add_calendardefinition"
+  if not request.user.has_perm(permission):
+    raise PermissionDenied
+  definition = get_object_or_404(CalendarDefinition, pk=pk) if pk is not None else None
+  form = _field_styles(CalendarDefinitionForm(request.POST or None, instance=definition))
+  if request.method == "POST" and form.is_valid():
+    try:
+      with transaction.atomic():
+        if definition is None:
+          created, _, _ = create_calendar_architecture(
+            definition=form.save(commit=False),
+            bizcore_name=form.cleaned_data["bizcore_name"],
+            serving_name=form.cleaned_data["serving_name"],
+          )
+        else:
+          created = form.save()
+      return redirect("semantic_calendar_detail", pk=created.pk)
+    except (ValidationError, IntegrityError) as exc:
+      form.add_error(None, str(exc))
+  return render(request, "metadata/semantic/calendar_editor.html", {
+    "form": form,
+    "calendar": definition,
+    "heading": "Edit Calendar Definition" if definition else "Create Calendar Definition",
+    "back_url": reverse("semantic_calendar_detail", args=[pk]) if definition else reverse("semantic_calendar_catalog"),
+  })
 
 
 class SemanticDomainForm(forms.ModelForm):
@@ -115,7 +277,7 @@ def _require_authoring():
 
 def _field_styles(form):
   for field in form.fields.values():
-    kind = "form-check-input" if isinstance(field.widget, forms.CheckboxInput) else "form-select" if isinstance(field.widget, forms.Select) else "form-control"
+    kind = "form-check-input" if isinstance(field.widget, (forms.CheckboxInput, forms.CheckboxSelectMultiple)) else "form-select" if isinstance(field.widget, forms.Select) else "form-control"
     field.widget.attrs["class"] = kind
   return form
 
@@ -131,6 +293,8 @@ def semantic_catalog(request):
     "unassigned_models": models.filter(domain__isnull=True).order_by("name"),
     "can_add_domain": request.user.has_perm("metadata.add_semanticdomain") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "can_add_model": request.user.has_perm("metadata.add_semanticmodel") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+    "can_edit_domain": request.user.has_perm("metadata.change_semanticdomain") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+    "can_delete_domain": request.user.has_perm("metadata.delete_semanticdomain") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
   })
 
 
@@ -151,6 +315,22 @@ def semantic_domain_editor(request, pk=None):
     "form": form, "heading": "Edit Semantic Domain" if instance else "Create Semantic Domain",
     "back_url": reverse("semantic_catalog"),
   })
+
+
+@login_required
+@require_http_methods(["POST"])
+def semantic_domain_delete(request, pk):
+  _require_authoring()
+  if not request.user.has_perm("metadata.delete_semanticdomain"):
+    raise PermissionDenied
+  with transaction.atomic():
+    domain = get_object_or_404(SemanticDomain.objects.select_for_update(), pk=pk)
+    if domain.semantic_models.exists():
+      messages.error(request, "Semantic Domain cannot be deleted while Semantic Models are assigned to it.")
+    else:
+      domain.delete()
+      messages.success(request, "Semantic Domain deleted.")
+  return redirect("semantic_catalog")
 
 
 @login_required
@@ -200,6 +380,17 @@ def _serving_datasets():
   ).order_by("target_dataset_name", "pk")
 
 
+def _available_dimension_datasets():
+  return _serving_datasets().exclude(pk__in=SemanticDimension.objects.values("source_dataset_id"))
+
+
+def _requested_serving_dataset(value):
+  try:
+    return _serving_datasets().filter(pk=value).first()
+  except (ValueError, TypeError, ValidationError, OverflowError):
+    return None
+
+
 def _published_columns(dataset):
   if dataset is None:
     return TargetColumn.objects.none()
@@ -221,39 +412,59 @@ class SemanticDimensionEditorForm(forms.ModelForm):
   attribute_columns = forms.MultipleChoiceField(
     label="Published semantic attributes", required=False,
     widget=forms.CheckboxSelectMultiple,
-    help_text="Suggested on creation; only selected fields become semantic attributes.",
+    help_text="Select the fields to publish as semantic attributes. No attributes are selected automatically.",
   )
 
   class Meta:
     model = SemanticDimension
-    fields = ("name", "description", "source_dataset", "label_column", "active")
+    fields = ("source_dataset", "name", "description", "key_columns", "label_column", "attribute_columns", "active")
     widgets = {"description": forms.Textarea(attrs={"rows": 2})}
     labels = {"source_dataset": "Serving Dataset", "label_column": "Label Field (optional)"}
 
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
-    self.fields["source_dataset"].queryset = _serving_datasets()
+    self.fields["source_dataset"].queryset = _available_dimension_datasets()
+    self.fields["source_dataset"].error_messages["invalid_choice"] = (
+      "Select an active Serving dataset that is not already bound to a Semantic Dimension."
+    )
     if self.instance.pk:
       self.fields["source_dataset"].disabled = True
       self.fields["source_dataset"].queryset = TargetDataset.objects.filter(pk=self.instance.source_dataset_id)
     dataset = None
     if self.instance.pk:
       dataset = self.instance.source_dataset
-    elif self.is_bound:
-      dataset = _serving_datasets().filter(pk=self.data.get("source_dataset")).first()
-    elif self.initial.get("source_dataset"):
-      dataset = _serving_datasets().filter(pk=self.initial["source_dataset"]).first()
+    elif self.is_bound or self.initial.get("source_dataset"):
+      value = self.data.get("source_dataset") if self.is_bound else self.initial["source_dataset"]
+      candidate = _requested_serving_dataset(value)
+      if candidate and self.fields["source_dataset"].queryset.filter(pk=candidate.pk).exists():
+        dataset = candidate
     columns = _published_columns(dataset)
     self.fields["key_columns"].choices = _column_choices(dataset)
-    self.fields["attribute_columns"].choices = _column_choices(dataset)
+    suggestion = suggest_dimension_initialization(dataset) if dataset and dataset.target_schema.short_name == "serving" else None
+    attribute_ids = set(suggestion.candidate_attribute_column_ids) if suggestion else set()
+    if self.instance.pk:
+      attribute_ids.update(self.instance.attributes.values_list("target_column_id", flat=True))
+    self.fields["attribute_columns"].choices = [
+      (col.pk, col.target_column_name) for col in columns if col.pk in attribute_ids
+    ]
     self.fields["label_column"].queryset = columns
+    self.fields["label_column"].label_from_instance = lambda column: column.target_column_name
     if self.instance.pk:
       self.initial["key_columns"] = list(self.instance.key_components.values_list("target_column_id", flat=True))
       self.initial["attribute_columns"] = list(self.instance.attributes.values_list("target_column_id", flat=True))
-    elif dataset:
-      suggestion = suggest_dimension_initialization(dataset)
+    elif dataset and not self.is_bound:
+      self.initial.setdefault("name", dataset.target_dataset_name)
       self.initial["key_columns"] = suggestion.suggested_key_column_ids
-      self.initial["attribute_columns"] = suggestion.candidate_attribute_column_ids
+    if not self.instance.pk:
+      self.fields["source_dataset"].widget.attrs.update({
+        "hx-get": reverse("semantic_dimension_create"),
+        "hx-trigger": "change",
+        "hx-target": "#dimension-fields",
+        "hx-swap": "outerHTML",
+        "hx-include": "#id_name, #id_description, #id_active, #dimension-previous-dataset",
+        "hx-sync": "closest form:replace",
+        "hx-disabled-elt": "#dimension-save, #id_name, #id_description, #id_active",
+      })
 
   def clean(self):
     cleaned = super().clean()
@@ -291,10 +502,21 @@ def semantic_dimension_editor(request, pk=None):
   instance = get_object_or_404(SemanticDimension, pk=pk) if pk else None
   initial = {}
   if not instance and request.method == "GET":
-    dataset = _serving_datasets().filter(pk=request.GET.get("source_dataset")).first()
+    dataset = _requested_serving_dataset(request.GET.get("source_dataset"))
+    if dataset and not _available_dimension_datasets().filter(pk=dataset.pk).exists():
+      dataset = None
     if dataset:
       initial["source_dataset"] = dataset.pk
-  form = _field_styles(SemanticDimensionEditorForm(request.POST or None, instance=instance, initial=initial))
+    if "previous_dataset" in request.GET:
+      previous = _requested_serving_dataset(request.GET.get("previous_dataset"))
+      name = request.GET.get("name", "")
+      previous_name = previous.target_dataset_name if previous else ""
+      initial["name"] = (dataset.target_dataset_name if dataset else "") if name == previous_name else name
+      initial["description"] = request.GET.get("description", "")
+      initial["active"] = request.GET.get("active") == "on"
+  form = _field_styles(SemanticDimensionEditorForm(
+    request.POST if request.method == "POST" else None, instance=instance, initial=initial,
+  ))
   if request.method == "POST" and form.is_valid():
     data = form.cleaned_data
     try:
@@ -317,13 +539,49 @@ def semantic_dimension_editor(request, pk=None):
       return redirect("semantic_dimension_detail", pk=obj.pk)
     except ValidationError as exc:
       form.add_error(None, exc)
-  return render(request, "metadata/semantic/dimension_editor.html", {
+    except IntegrityError:
+      if instance or not SemanticDimension.objects.filter(source_dataset=data["source_dataset"]).exists():
+        raise
+      form.add_error("source_dataset", "This Serving dataset already has a Semantic Dimension.")
+  template = "metadata/semantic/dimension_editor.html"
+  if not instance and request.method == "GET" and request.headers.get("HX-Request") == "true":
+    template = "metadata/partials/_dimension_fields.html"
+  return render(request, template, {
     "form": form,
     "dimension": instance,
     "heading": "Edit Semantic Dimension" if instance else "Create Semantic Dimension",
     "back_url": reverse("semantic_dimension_detail", args=[pk]) if instance else reverse("semantic_dimension_catalog"),
-    "available_datasets": _serving_datasets() if not instance else None,
   })
+
+
+def _dimension_delete_blocked(dimension):
+  return (
+    dimension.relationships.exists()
+    or SemanticMetricContextOverride.objects.filter(hierarchy__dimension=dimension).exists()
+    or SemanticMetricContextOverride.objects.filter(target_level__hierarchy__dimension=dimension).exists()
+    or SemanticMetricTimeContext.objects.filter(hierarchy__dimension=dimension).exists()
+    or SemanticMetricTimeContext.objects.filter(rolling_level__hierarchy__dimension=dimension).exists()
+  )
+
+
+@login_required
+@require_http_methods(["POST"])
+def semantic_dimension_delete(request, pk):
+  _require_authoring()
+  if not request.user.has_perm("metadata.delete_semanticdimension"):
+    raise PermissionDenied
+  try:
+    with transaction.atomic():
+      dimension = get_object_or_404(SemanticDimension.objects.select_for_update(), pk=pk)
+      if _dimension_delete_blocked(dimension):
+        messages.error(request, "Semantic Dimension cannot be deleted while it or its hierarchies are referenced.")
+        return redirect("semantic_dimension_detail", pk=pk)
+      dimension.delete()
+  except ProtectedError:
+    messages.error(request, "Semantic Dimension cannot be deleted while it or its hierarchies are referenced.")
+    return redirect("semantic_dimension_detail", pk=pk)
+  messages.success(request, "Semantic Dimension deleted.")
+  return redirect("semantic_dimension_catalog")
 
 
 @login_required
@@ -337,6 +595,9 @@ def semantic_dimension_detail(request, pk):
     "key_components": dimension.key_components.select_related("target_column"),
     "attributes": dimension.attributes.select_related("target_column"),
     "hierarchies": dimension.hierarchies.prefetch_related("levels").order_by("name"),
+    "can_delete": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+      and request.user.has_perm("metadata.delete_semanticdimension"),
+    "delete_blocked": _dimension_delete_blocked(dimension),
     "can_edit": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
       and request.user.has_perm("metadata.change_semanticdimension"),
     "can_add_hierarchy": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
@@ -505,11 +766,12 @@ class SemanticRelationshipForm(forms.ModelForm):
   class Meta:
     model = SemanticRelationship
     fields = ("dimension", "role", "cardinality")
-    labels = {"dimension": "Semantic Dimension", "role": "Relationship Role", "cardinality": "Fact-to-Dimension Cardinality"}
+    labels = {"dimension": "Semantic Dimension", "role": "Relationship Role (optional)", "cardinality": "Fact-to-Dimension Cardinality"}
 
   def __init__(self, *args, semantic_model, **kwargs):
     super().__init__(*args, **kwargs)
     self.semantic_model = semantic_model
+    self.instance.semantic_model = semantic_model
     self.fields["dimension"].queryset = SemanticDimension.objects.filter(active=True).select_related("source_dataset").order_by("name")
     if self.instance.pk:
       # Changing the Dimension would silently invalidate existing mapped target keys.
@@ -517,8 +779,15 @@ class SemanticRelationshipForm(forms.ModelForm):
       self.fields["dimension"].queryset = SemanticDimension.objects.filter(pk=self.instance.dimension_id)
     dimension = self.instance.dimension if self.instance.pk else None
     if not self.instance.pk:
+      self.fields["dimension"].widget.attrs.update({
+        "hx-get": reverse("semantic_relationship_create", args=[semantic_model.pk]),
+        "hx-trigger": "change", "hx-target": "#relationship-fields",
+        "hx-swap": "outerHTML", "hx-include": "#id_role, #id_cardinality",
+        "hx-sync": "closest form:replace",
+        "hx-disabled-elt": "#relationship-save, #id_role, #id_cardinality",
+      })
       selected = self.data.get("dimension") if self.is_bound else self.initial.get("dimension")
-      if selected:
+      if selected and str(selected).isdigit():
         dimension = self.fields["dimension"].queryset.filter(pk=selected).first()
     self.selected_dimension = dimension
     self.mapping_fields = []
@@ -535,9 +804,9 @@ class SemanticRelationshipForm(forms.ModelForm):
       ):
         field_name = f"fact_key_for_{key.target_column_id}"
         field = forms.ChoiceField(
-          label=f"Fact field for {key.target_column.target_column_name}",
+          label=f"Key field in Fact Dataset for {key.target_column.target_column_name}",
           choices=source_choices, required=True,
-          help_text=f"Dimension key: {key.target_column.target_column_name}",
+          help_text="Select the field in the Fact Dataset that matches this Dimension Key.",
         )
         self.fields[field_name] = field
         if key.target_column_id in existing:
@@ -584,19 +853,22 @@ def semantic_relationship_editor(request, model_pk, pk=None):
   initial = {}
   if not relationship and request.method == "GET":
     selected = request.GET.get("dimension")
-    if selected and SemanticDimension.objects.filter(pk=selected, active=True).exists():
+    if selected and selected.isdigit() and SemanticDimension.objects.filter(pk=selected, active=True).exists():
       initial["dimension"] = selected
+    for name in ("role", "cardinality"):
+      if name in request.GET:
+        initial[name] = request.GET[name]
   form = SemanticRelationshipForm(
     request.POST or None, instance=relationship,
     semantic_model=semantic_model, initial=initial,
   )
-  # For a new Relationship, use a GET to choose the Dimension first. POST always
-  # validates the chosen dimension and its entire key mapping server-side.
+  # GET refreshes the key mapping; POST validates the complete mapping.
   if request.method == "POST" and form.is_valid():
     data = form.cleaned_data
     try:
       if relationship:
         with transaction.atomic():
+          SemanticModel.objects.select_for_update().get(pk=semantic_model.pk)
           locked = SemanticRelationship.objects.select_for_update().get(pk=relationship.pk)
           locked.role = data["role"]
           locked.cardinality = data["cardinality"]
@@ -612,7 +884,12 @@ def semantic_relationship_editor(request, model_pk, pk=None):
       return redirect("semantic_relationship_detail", model_pk=model_pk, pk=relationship.pk)
     except ValidationError as exc:
       form.add_error(None, exc)
-  return render(request, "metadata/semantic/relationship_editor.html", {
+    except IntegrityError:
+      form.add_error(None, "Relationship names or key mappings conflict with existing metadata. Reload and try again.")
+  template = "metadata/semantic/relationship_editor.html"
+  if not relationship and request.method == "GET" and request.headers.get("HX-Request") == "true":
+    template = "metadata/partials/_relationship_fields.html"
+  return render(request, template, {
     "form": _field_styles(form), "semantic_model": semantic_model,
     "relationship": relationship, "selected_dimension": form.selected_dimension,
     "mapping_fields": form.mapping_fields,

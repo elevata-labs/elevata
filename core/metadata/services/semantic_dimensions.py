@@ -53,8 +53,10 @@ def suggest_dimension_initialization(dataset: TargetDataset) -> DimensionInitial
     TargetColumn.objects.filter(target_dataset=dataset, active=True)
     .order_by("ordinal_position", "pk")
   )
-  eligible = [col for col in columns if not (col.system_role or "").strip()]
-  key_columns = [col.pk for col in columns if col.system_role == "business_key"]
+  eligible = [col for col in columns if (col.system_role or "").strip() in ("", "business_key")]
+  surrogate_keys = [col.pk for col in columns if col.system_role == "surrogate_key"]
+  business_keys = [col.pk for col in columns if col.system_role == "business_key"]
+  key_columns = surrogate_keys if len(surrogate_keys) == 1 else business_keys if not surrogate_keys else []
   # The label remains an explicit choice: field names cannot prove semantic meaning.
   return DimensionInitializationSuggestion(
     dataset_id=dataset.pk,

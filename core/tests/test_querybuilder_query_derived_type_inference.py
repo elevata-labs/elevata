@@ -345,9 +345,9 @@ def test_query_derived_creation_ordinal_defaults_to_zero_without_columns():
 def test_query_sync_manages_only_query_derived_columns():
   """Original dataset columns must never become deletion candidates during query authoring."""
   svc = QueryContractColumnSyncService()
-  direct = type("_Col", (), {"lineage_origin": "direct", "system_column_role": ""})()
-  query = type("_Col", (), {"lineage_origin": "query_derived", "system_column_role": ""})()
-  technical = type("_Col", (), {"lineage_origin": "query_derived", "system_column_role": "loaded_at"})()
+  direct = type("_Col", (), {"lineage_origin": "direct", "system_role": ""})()
+  query = type("_Col", (), {"lineage_origin": "query_derived", "system_role": ""})()
+  technical = type("_Col", (), {"lineage_origin": "query_derived", "system_role": "loaded_at"})()
 
   assert svc._managed_query_columns([direct, query, technical]) == [query]
 

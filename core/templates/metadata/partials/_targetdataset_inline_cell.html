@@ -1,6 +1,6 @@
 <!--
 elevata - Metadata-driven Data Platform Framework
-Copyright © 2025 Ilona Tag
+Copyright © 2025-2026 Ilona Tag
 
 This file is part of elevata.
 
@@ -27,8 +27,10 @@ Contact: <https://github.com/elevata-labs/elevata>.
     - Uses HTMX to trigger dry-run/commit via targetdataset_rename endpoint
 -->
 
+{% load attr %}
+
 {% with schema_short=ds.target_schema.short_name dataset_name=ds.target_dataset_name %}
-  {% if schema_short == "raw" or schema_short == "stage" or schema_short == "rawcore" and dataset_name|slice:"-5:" == "_hist" %}
+  {% if schema_short == "raw" or schema_short == "stage" or schema_short == "rawcore" and dataset_name|slice:"-5:" == "_hist" or ds|is_generated_bizcore_calendar %}
     <div id="tds-cell-{{ ds.id }}" class="form-control-plaintext d-flex align-items-center gap-1">
       <span>{{ ds.target_dataset_name }}</span>
       <i class="bi bi-ban text-muted" title="System-managed: rename not allowed"></i>

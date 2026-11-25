@@ -109,3 +109,25 @@ def test_release_validator_invokes_portable_semantic_guard(monkeypatch):
   result = validation.validate_architecture_release_bundle(bundle)
   assert not result.is_valid
   assert [issue.code for issue in result.errors] == ['semantic_reference_missing']
+
+
+def test_semantic_release_rejects_duplicate_dimension_dataset_even_if_retired():
+  bundle = _bundle(
+    _item('TargetSchema', 'schema-serving', short_name='serving'),
+    _item('TargetDataset', 'dataset-customer', target_schema='schema-serving'),
+    _item('SemanticDimension', 'dimension-customer', source_dataset='dataset-customer', active=True),
+    _item('SemanticDimension', 'dimension-retired', source_dataset='dataset-customer', active=False),
+  )
+  errors = _validate_semantic_transport_graph(bundle)
+  assert [item.code for item in errors] == ['semantic_dimension_dataset_duplicate']
+
+
+def test_semantic_release_rejects_colliding_analytical_relationship_names():
+  bundle = _bundle(
+    _item('SemanticModel', 'model'),
+    _item('SemanticDimension', 'customer', name='Customer'),
+    _item('SemanticDimension', 'product', name='Product'),
+    _item('SemanticRelationship', 'r1', semantic_model='model', dimension='customer', role=''),
+    _item('SemanticRelationship', 'r2', semantic_model='model', dimension='product', role='Customer'),
+  )
+  assert any(item.code == 'semantic_relationship_name_conflict' for item in _validate_semantic_transport_graph(bundle))

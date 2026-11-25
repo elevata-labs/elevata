@@ -720,7 +720,7 @@ class SqlDialect(ABC):
   def render_calendar_bounds(self, *, schema: str, table: str) -> str:
     """Inspect generated Calendar completeness using canonical date identity."""
     tbl = self.render_table_identifier(schema, table)
-    day = self.render_identifier('date')
+    day = self.render_identifier('calendar_date')
     return (
       f'SELECT COUNT(*), COUNT(DISTINCT {day}), MIN({day}), MAX({day}) '
       f'FROM {tbl}'
@@ -731,7 +731,7 @@ class SqlDialect(ABC):
     """Return every stored Calendar attribute for deterministic integrity review."""
     tbl = self.render_table_identifier(schema, table)
     cols = ', '.join(self.render_identifier(col) for col in columns)
-    day = self.render_identifier('date')
+    day = self.render_identifier('calendar_date')
     return f'SELECT {cols} FROM {tbl} ORDER BY {day}'
 
   def render_calendar_insert_rows(self, *, schema: str, table: str,
@@ -750,7 +750,7 @@ class SqlDialect(ABC):
   def render_calendar_prune(self, *, schema: str, table: str,
       start: datetime.date, end: datetime.date) -> str:
     tbl = self.render_table_identifier(schema, table)
-    day = self.render_identifier('date')
+    day = self.render_identifier('calendar_date')
     return (
       f'DELETE FROM {tbl} WHERE {day} < {self.render_literal(start)} '
       f'OR {day} > {self.render_literal(end)}'

@@ -537,11 +537,21 @@ def _validate_semantic_transport_graph(
         "Choose a Serving dataset in DEV and create a new release.",
       )
 
+  bound_dimension_datasets = set()
   for obj in objects:
     if obj.model_name == "SemanticModel":
       require_serving(obj, "fact_dataset")
     elif obj.model_name == "SemanticDimension":
       require_serving(obj, "source_dataset")
+      dataset_key = obj.fields.get("source_dataset")
+      if dataset_key:
+        if dataset_key in bound_dimension_datasets:
+          issue(
+            "semantic_dimension_dataset_duplicate", obj, "source_dataset",
+            "A Serving dataset may bind to only one Semantic Dimension, including retired Dimensions. "
+            "Resolve duplicate bindings in DEV and create a new release.",
+          )
+        bound_dimension_datasets.add(dataset_key)
     elif obj.model_name == "CalendarDefinition":
       dataset = resolve(obj, "generated_dataset", "TargetDataset")
       if dataset is not None:
@@ -552,6 +562,19 @@ def _validate_semantic_transport_graph(
             "A generated Calendar must bind to a Bizcore dataset. "
             "Correct its generated dataset in DEV.",
           )
+
+  from metadata.services.semantic_relationships import relationship_name_issues
+  relationships_by_model = {}
+  for obj in objects:
+    if obj.model_name == "SemanticRelationship":
+      dimension = resolve(obj, "dimension", "SemanticDimension")
+      if dimension is not None:
+        relationships_by_model.setdefault(obj.fields.get("semantic_model"), []).append(
+          (obj, dimension.object_key, dimension.fields.get("name", ""), obj.fields.get("role", "")),
+        )
+  for entries in relationships_by_model.values():
+    for message in relationship_name_issues([entry[1:] for entry in entries]):
+      issue("semantic_relationship_name_conflict", entries[0][0], "role", message)
 
   # The caller sorts findings together with all existing release checks.
   # Deduplicate missing references encountered in both the generic FK

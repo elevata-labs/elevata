@@ -47,6 +47,10 @@ def _ensure_targetdataset_rename_allowed(ds: TargetDataset) -> list[str]:
   if getattr(ds, "target_schema", None):
     schema_short = getattr(ds.target_schema, "short_name", None)
 
+  from metadata.services.calendar_authoring import calendar_managed_layer
+  if calendar_managed_layer(ds) == "bizcore":
+    errors.append("Generated Bizcore Calendar dataset names are managed by elevata.")
+
   if schema_short is not None and schema_short not in ["bizcore", "rawcore", "serving"]:
     errors.append(
       f"Dataset '{ds.target_dataset_name}' belongs to schema '{schema_short}', "

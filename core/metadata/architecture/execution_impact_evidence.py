@@ -59,6 +59,9 @@ class ExecutionImpactDatasetEvidence:
   dataset_changed_fields: tuple[str, ...] = field(default_factory=tuple)
   column_change_types: tuple[str, ...] = field(default_factory=tuple)
   migration_action_types: tuple[str, ...] = field(default_factory=tuple)
+  is_generated_calendar: bool = False
+  calendar_change_type: str | None = None
+  calendar_changed_fields: tuple[str, ...] = field(default_factory=tuple)
   policy_statuses: tuple[str, ...] = field(default_factory=tuple)
   policy_codes: tuple[str, ...] = field(default_factory=tuple)
   evidence: tuple[ExecutionImpactEvidenceReference, ...] = field(
@@ -132,6 +135,7 @@ class ExecutionImpactDatasetEvidence:
       "migration_action_types",
       "policy_statuses",
       "policy_codes",
+      "calendar_changed_fields",
     ):
       values = getattr(self, field_name)
       object.__setattr__(self, field_name, tuple(sorted(set(values))))
@@ -151,6 +155,7 @@ class ExecutionImpactDatasetEvidence:
       self.dataset_change_types
       or self.column_change_types
       or self.migration_action_types
+      or self.calendar_change_type
     )
 
   @property
@@ -194,6 +199,9 @@ class ExecutionImpactDatasetEvidence:
       "dataset_changed_fields": list(self.dataset_changed_fields),
       "column_change_types": list(self.column_change_types),
       "migration_action_types": list(self.migration_action_types),
+      "is_generated_calendar": self.is_generated_calendar,
+      "calendar_change_type": self.calendar_change_type,
+      "calendar_changed_fields": list(self.calendar_changed_fields),
       "policy_statuses": list(self.policy_statuses),
       "policy_codes": list(self.policy_codes),
       "has_architecture_changes": self.has_architecture_changes,
@@ -430,6 +438,10 @@ def _build_dataset_evidence(
     report_payload.get("migration_actions"),
     dataset_key,
   )
+  calendar_changes = _dataset_payloads(
+    report_payload.get("calendar_changes"),
+    dataset_key,
+  )
   policy_decisions = _dataset_payloads(
     report_payload.get("policy_decisions"),
     dataset_key,
@@ -473,11 +485,12 @@ def _build_dataset_evidence(
     "dataset_changes": dataset_changes,
     "column_changes": column_changes,
     "migration_actions": migration_actions,
+    "calendar_changes": calendar_changes,
     "policy_decisions": policy_decisions,
   }
   report_evidence_fingerprint = _stable_json_hash(report_evidence_payload)
   has_dataset_changes = bool(
-    dataset_changes or column_changes or migration_actions
+    dataset_changes or column_changes or migration_actions or calendar_changes
   )
   review_status_key = str(
     getattr(review_status, "status", "") or ""
@@ -571,11 +584,19 @@ def _build_dataset_evidence(
     dataset_changed_fields=dataset_changed_fields,
     column_change_types=column_change_types,
     migration_action_types=migration_action_types,
+    calendar_change_type=(
+      str(calendar_changes[0].get("change_type")) if len(calendar_changes) == 1 else None
+    ),
+    calendar_changed_fields=tuple(sorted(
+      str(field.get("field"))
+      for change in calendar_changes
+      for field in (change.get("fields") or [])
+      if field.get("field")
+    )),
     policy_statuses=policy_statuses,
     policy_codes=policy_codes,
     evidence=evidence,
   )
-
 
 
 def _execution_impact_dataset_fingerprint(dataset: DatasetState) -> str:

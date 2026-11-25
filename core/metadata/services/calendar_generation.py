@@ -113,17 +113,17 @@ def calendar_row(day: date, *, fiscal_start_month: int | None = None) -> dict:
   quarter_first = 3 * (quarter - 1) + 1
   quarter_last = quarter_first + 2
   values = {
-    'date': day,
-    'date_key': day.year * 10000 + day.month * 100 + day.day,
-    'day': day.day,
+    'calendar_date': day,
+    'calendar_code': day.year * 10000 + day.month * 100 + day.day,
+    'calendar_day': day.day,
     'day_of_week': iso_weekday,
     'day_name': english_day_names[day.weekday()],
     'day_of_year': day.timetuple().tm_yday,
-    'month': day.month,
+    'calendar_month': day.month,
     'month_number': day.month,
     'month_name': english_month_names[day.month],
-    'quarter': quarter,
-    'year': day.year,
+    'calendar_quarter': quarter,
+    'calendar_year': day.year,
     'year_month': f'{day.year:04d}-{day.month:02d}',
     'year_quarter': f'{day.year:04d}-Q{quarter}',
     'weekend_flag': iso_weekday >= 6,

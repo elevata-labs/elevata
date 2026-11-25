@@ -1,0 +1,47 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+<div id="dimension-fields">
+  {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+  {% if not dimension %}<input type="hidden" id="dimension-previous-dataset" name="previous_dataset" value="{{ form.source_dataset.value|default_if_none:'' }}">{% endif %}
+  {% for field in form %}
+    <div class="mb-3">
+      {% if field.name == 'key_columns' or field.name == 'attribute_columns' %}
+        <fieldset>
+          <legend class="h6">{{ field.label }}</legend>
+          <p class="form-text">{{ field.help_text }}</p>
+          <div class="row row-cols-1 row-cols-lg-2 g-2">
+            {% for choice in field %}
+              <div class="col"><label class="dimension-field-option" for="{{ choice.id_for_label }}">{{ choice.tag }} <span>{{ choice.choice_label }}</span></label></div>
+            {% empty %}<div class="col text-muted small">No eligible fields available.</div>{% endfor %}
+          </div>
+        </fieldset>
+      {% elif field.field.widget.input_type == 'checkbox' %}
+        <div class="form-check">{{ field }} <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label></div>
+      {% else %}
+        <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+        {% if field.name == 'source_dataset' and not dimension %}<div class="form-text">Changing the dataset resets the key, label and attribute selections.</div>{% endif %}
+      {% endif %}
+      {% if field.help_text and field.name != 'key_columns' and field.name != 'attribute_columns' %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
+      {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+    </div>
+  {% endfor %}
+</div>

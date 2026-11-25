@@ -35,8 +35,8 @@ from metadata.models import (
 # Typed paths in detail-to-coarse order. Physical keys and labels remain
 # TargetColumn references, never duplicate Calendar column names in the model.
 CALENDAR_PERIOD_SOURCE_KEYS = {
-  'date': ('date', 'date_key'),
-  'month': ('year_month',), 'quarter': ('year_quarter',), 'year': ('year',),
+  'date': ('calendar_date', 'calendar_code'),
+  'month': ('year_month',), 'quarter': ('year_quarter',), 'year': ('calendar_year',),
   'iso_week': ('iso_year_week',), 'iso_week_year': ('iso_week_year',),
   'fiscal_month': ('fiscal_year_month',),
   'fiscal_quarter': ('fiscal_year_quarter',), 'fiscal_year': ('fiscal_year',),
@@ -110,10 +110,10 @@ def validate_calendar_relationship(relationship: SemanticRelationship) -> tuple[
     issues.append(CalendarIssue('CALENDAR_CARDINALITY', 'Calendar role requires a many-to-one or one-to-one Relationship.'))
   components = list(relationship.components.select_related('target_column'))
   if len(components) != 1:
-    issues.append(CalendarIssue('CALENDAR_KEYS', 'Calendar Relationship requires one mapped date key.'))
+    issues.append(CalendarIssue('CALENDAR_KEYS', 'Calendar Relationship requires one mapped Calendar date identifier.'))
   elif relationship.dimension.calendar_definition_id and relationship.dimension.calendar_definition.generated_dataset_id:
-    if not _is_calendar_field(relationship.dimension, components[0].target_column, ('date', 'date_key')):
-      issues.append(CalendarIssue('CALENDAR_DATE_KEY', 'Map the Relationship to the published Calendar Date or Date Key.'))
+    if not _is_calendar_field(relationship.dimension, components[0].target_column, ('calendar_date', 'calendar_code')):
+      issues.append(CalendarIssue('CALENDAR_DATE_KEY', 'Map the Relationship to the published Calendar Date or Calendar Code.'))
   return tuple(issues)
 
 
@@ -160,11 +160,11 @@ def bind_calendar_dataset(*, definition: CalendarDefinition,
 # Canonical generated column definitions. Serving may rename columns as its
 # consumer-facing contract; the Calendar source retains these stable fields.
 CALENDAR_COLUMNS = (
-  ('date', 'DATE'), ('date_key', 'INTEGER'), ('day', 'INTEGER'),
+  ('calendar_date', 'DATE'), ('calendar_code', 'INTEGER'), ('calendar_day', 'INTEGER'),
   ('day_of_week', 'INTEGER'), ('day_name', 'STRING'),
-  ('day_of_year', 'INTEGER'), ('month', 'INTEGER'),
+  ('day_of_year', 'INTEGER'), ('calendar_month', 'INTEGER'),
   ('month_number', 'INTEGER'), ('month_name', 'STRING'),
-  ('quarter', 'INTEGER'), ('year', 'INTEGER'),
+  ('calendar_quarter', 'INTEGER'), ('calendar_year', 'INTEGER'),
   ('year_month', 'STRING'), ('year_quarter', 'STRING'),
   ('weekend_flag', 'BOOLEAN'),
   ('month_start', 'DATE'), ('month_end', 'DATE'),
@@ -200,25 +200,25 @@ def initialize_calendar_metadata(*, definition: CalendarDefinition):
   expected = CALENDAR_COLUMNS + (FISCAL_COLUMNS if definition.fiscal_enabled else ())
   names = {name for name, datatype in expected}
   existing = {col.target_column_name: col for col in dataset.target_columns.select_for_update()}
-  for name, datatype in expected:
+  for position, (name, datatype) in enumerate(expected, start=1):
     column = existing.get(name)
     if column:
       if column.datatype != datatype:
         raise ValidationError(f'Calendar field {name} has datatype {column.datatype}; expected {datatype}.')
       if not column.active:
         raise ValidationError(f'Reactivate Calendar field {name} before Initialize.')
-      if name == 'date' and column.system_role != 'business_key':
+      if name == 'calendar_date' and column.system_role != 'business_key':
         raise ValidationError('Calendar Date must use the existing business_key row-identity role.')
       continue
     TargetColumn.objects.create(
       target_dataset=dataset, target_column_name=name, datatype=datatype,
-      nullable=False, is_system_managed=True,
-      system_role='business_key' if name == 'date' else '',
+      ordinal_position=position, nullable=False, is_system_managed=True,
+      system_role='business_key' if name == 'calendar_date' else '',
     )
   unexpected_fiscal = set(name for name, _ in FISCAL_COLUMNS) - names
   if unexpected_fiscal & existing.keys():
     raise ValidationError('Fiscal Calendar is disabled, but fiscal columns already exist. Review before changing the definition.')
-  date_col = dataset.target_columns.get(target_column_name='date')
+  date_col = dataset.target_columns.get(target_column_name='calendar_date')
   grain, _ = DatasetGrain.objects.get_or_create(
     target_dataset=dataset,
     defaults={

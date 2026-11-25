@@ -555,3 +555,33 @@ def test_architecture_change_report_still_detects_rename_by_stable_lineage():
   assert report.column_changes[0].previous_column_name == "customer_no"
   assert report.column_changes[0].column_name == "customer_number"
   assert [a.action_type for a in report.migration_actions] == ["RENAME_COLUMN"]
+
+
+def test_calendar_range_change_is_visible_without_schema_evolution():
+  dataset = _dataset("bc_calendar", schema_short_name="bizcore", columns=(
+    _column("calendar_date", datatype="date", nullable=False),
+  ))
+  common = {"kind": "calendar", "key": "calendar-1", "name": "Calendar",
+            "dataset": "bizcore.bc_calendar", "past_years": 5}
+  before = ArchitectureState(datasets=(dataset,), semantic_contract=(
+    {**common, "future_years": 1},
+  ))
+  after = ArchitectureState(datasets=(dataset,), semantic_contract=(
+    {**common, "future_years": 2},
+  ))
+  report = build_architecture_change_report(
+    previous_state=before, current_state=after, policy=_policy(),
+    relevant_dataset_keys={"bizcore.bc_calendar"},
+  )
+  assert report.has_changes is True
+  assert not report.migration_actions
+  assert report.calendar_changes == ({
+    "calendar_key": "calendar-1", "dataset_key": "bizcore.bc_calendar",
+    "calendar_name": "Calendar", "change_type": "CHANGED",
+    "fields": [{"field": "future_years", "previous": 1, "current": 2}],
+  },)
+  assert report.to_dict()["calendar_changes"] == list(report.calendar_changes)
+  from metadata.architecture.renderers import render_architecture_report_text
+  content = render_architecture_report_text(report)
+  assert "Calendar Contract Changes" in content
+  assert "future_years: 1 -> 2" in content

@@ -23,13 +23,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% block title %}{{ heading }} · elevata{% endblock %}
 {% block content %}
 <div class="mb-3"><a class="small" href="{% url 'semantic_model_detail' semantic_model.pk %}">Back to {{ semantic_model.name }}</a><h1 class="h4 mt-2">{{ heading }}</h1><p class="text-muted small">Fact Dataset: {{ semantic_model.fact_dataset }}. Each Dimension key must map to exactly one Fact field.</p></div>
-{% if not relationship %}
-<form method="get" class="card card-body mb-3"><label class="form-label" for="dimension_choice">Choose a Dimension to see its key fields</label>
-<select class="form-select" name="dimension" id="dimension_choice"><option value="">— Choose Dimension —</option>{% for item in form.fields.dimension.queryset %}<option value="{{ item.pk }}" {% if selected_dimension.pk == item.pk %}selected{% endif %}>{{ item.name }} ({{ item.source_dataset }})</option>{% endfor %}</select><div class="mt-2"><button class="btn btn-outline-secondary" type="submit">Use Dimension</button></div></form>
-{% endif %}
 <div class="card"><div class="card-body"><form method="post">{% csrf_token %}
-{% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
-{% for field in form %}<div class="mb-3"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}</div>{% endfor %}
-{% if not selected_dimension %}<p class="text-muted small">Select a Dimension to configure its complete key mapping.</p>{% endif %}
-<button type="submit" class="btn btn-primary" {% if not selected_dimension %}disabled{% endif %}>Save Relationship</button> <a class="btn btn-outline-secondary" href="{% url 'semantic_model_detail' semantic_model.pk %}">Cancel</a></form></div></div>
+{% include "metadata/partials/_relationship_fields.html" %}
+</form></div></div>
 {% endblock %}

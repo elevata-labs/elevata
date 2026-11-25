@@ -44,6 +44,23 @@ class RelationshipValidationResult:
   issues: tuple[str, ...]
 
 
+def relationship_name_issues(rows):
+  """Validate names across one Model, independent of ORM or consumer."""
+  by_dimension = {}
+  names = set()
+  issues = []
+  for dimension_id, dimension_name, role in rows:
+    role = (role or "").strip()
+    by_dimension.setdefault(dimension_id, []).append(role)
+    name = (role or dimension_name).strip().casefold()
+    if name in names:
+      issues.append("Analytical Relationship names must be unique within a Semantic Model.")
+    names.add(name)
+  if any(len(roles) > 1 and not all(roles) for roles in by_dimension.values()):
+    issues.append("Assign distinct business roles to all Relationships using the same Dimension.")
+  return list(dict.fromkeys(issues))
+
+
 def _column_map(
   model: SemanticModel,
   dimension: SemanticDimension,
@@ -89,6 +106,10 @@ def validate_semantic_relationship(relationship: SemanticRelationship) -> Relati
     issues.append("Activate the Dimension before using this Relationship.")
   if relationship.cardinality not in dict(RELATIONSHIP_TYPE_CHOICES):
     issues.append("Choose an explicit Relationship cardinality.")
+  issues.extend(relationship_name_issues([
+    (r.dimension_id, r.dimension.name, r.role)
+    for r in model.relationships.select_related("dimension")
+  ]))
   pairs = list(relationship.components.select_related("source_column", "target_column"))
   if not pairs:
     issues.append("Map at least one Fact key to its corresponding Dimension key.")
@@ -122,8 +143,7 @@ def create_semantic_relationship(
 ) -> SemanticRelationship:
   """Create an explicitly declared role and its full key mapping atomically."""
   role = (role or "").strip()
-  if not role:
-    raise ValidationError("Give the Dimension Relationship a business role.")
+  SemanticModel.objects.select_for_update().get(pk=semantic_model.pk)
   if cardinality not in dict(RELATIONSHIP_TYPE_CHOICES):
     raise ValidationError("Choose a valid source-to-target cardinality.")
   if semantic_model.fact_dataset.target_schema.short_name != "serving":

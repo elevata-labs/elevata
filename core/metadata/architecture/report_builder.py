@@ -102,6 +102,7 @@ def build_architecture_change_report(
   current_semantic = _scoped_semantic_contract(current_state, scope_dataset_keys, relevant_dataset_keys)
   semantic_changed = previous_semantic != current_semantic
   semantic_present = bool(previous_semantic or current_semantic)
+  calendar_changes = _calendar_contract_changes(previous_semantic, current_semantic)
 
   return ArchitectureChangeReport(
     scope=scope,
@@ -115,6 +116,7 @@ def build_architecture_change_report(
       _stable_json_hash(list(current_semantic)) if semantic_present else None
     ),
     semantic_has_changes=semantic_changed,
+    calendar_changes=calendar_changes,
     dataset_changes=tuple(scoped_diff.dataset_changes),
     column_changes=tuple(scoped_diff.column_changes),
     migration_actions=tuple(migration_plan.actions),
@@ -211,3 +213,37 @@ def _scoped_semantic_contract(
     or row["kind"] == "model" and row["fact_dataset"] in scope
     or row["kind"] == "dimension" and (row["key"] in dimension_keys or row["dataset"] in scope)
   ))
+
+
+def _calendar_contract_changes(
+  previous_rows: tuple[dict, ...],
+  current_rows: tuple[dict, ...],
+) -> tuple[dict, ...]:
+  """Expose Calendar Definition changes without fabricating physical DDL actions."""
+  previous = {row["key"]: row for row in previous_rows if row.get("kind") == "calendar"}
+  current = {row["key"]: row for row in current_rows if row.get("kind") == "calendar"}
+  changes = []
+  for key in sorted(set(previous) | set(current)):
+    before = previous.get(key)
+    after = current.get(key)
+    if before == after:
+      continue
+    dataset = (after or before).get("dataset")
+    if not dataset:
+      continue
+    fields = sorted(set(before or {}) | set(after or {}))
+    differences = tuple({
+      "field": field,
+      "previous": (before or {}).get(field),
+      "current": (after or {}).get(field),
+    } for field in fields if (before or {}).get(field) != (after or {}).get(field)
+      and field not in {"key", "kind", "dataset"})
+    changes.append({
+      "calendar_key": key,
+      "dataset_key": dataset,
+      "calendar_name": (after or before).get("name", ""),
+      "change_type": "CHANGED" if before is not None and after is not None
+        else ("ADDED" if after is not None else "REMOVED"),
+      "fields": list(differences),
+    })
+  return tuple(changes)

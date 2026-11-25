@@ -73,11 +73,11 @@ def test_window_column_argument_resolves_owning_dataset_through_window_column():
 def test_window_column_function_help_points_to_arguments_editor():
   """Parameterized window functions must expose the separate Arguments workflow."""
   view = views_scoped.QueryWindowColumnScopedView()
-  form = forms.Form()
-  form.fields["function"] = forms.CharField()
+  form = forms.modelform_factory(view.model, fields=["function"])()
 
   enhanced = view.enhance_form(form)
 
+  assert enhanced.fields["function"].help_text == view.model._meta.get_field("function").help_text
   assert "use Arguments" in enhanced.fields["function"].help_text
   assert "LAG" in enhanced.fields["function"].help_text
 
@@ -85,6 +85,9 @@ def test_window_column_function_help_points_to_arguments_editor():
 class _FakeQuerySet:
   def __init__(self):
     self.calls = []
+
+  def all(self):
+    return self
 
   def filter(self, **kwargs):
     self.calls.append(("filter", kwargs))
@@ -104,15 +107,11 @@ def test_window_column_scopes_reusable_definitions_to_owning_dataset(monkeypatch
   monkeypatch.setattr(view, "get_parent_object", lambda: parent)
   monkeypatch.setattr(views_scoped, "_get_query_builder_dataset", lambda _obj: target_dataset)
 
+  form = forms.modelform_factory(view.model, fields=["order_by", "partition_by", "function"])()
   order_qs = _FakeQuerySet()
   partition_qs = _FakeQuerySet()
   monkeypatch.setattr(views_scoped.OrderByExpression, "objects", order_qs)
   monkeypatch.setattr(views_scoped.PartitionByExpression, "objects", partition_qs)
-
-  form = forms.Form()
-  form.fields["order_by"] = SimpleNamespace(queryset=None, help_text="")
-  form.fields["partition_by"] = SimpleNamespace(queryset=None, help_text="")
-  form.fields["function"] = forms.CharField()
 
   enhanced = view.enhance_form(form)
 
@@ -128,6 +127,9 @@ def test_window_column_scopes_reusable_definitions_to_owning_dataset(monkeypatch
   assert enhanced.fields["partition_by"].queryset is partition_qs
   assert "for this dataset" in enhanced.fields["order_by"].help_text
   assert "for this dataset" in enhanced.fields["partition_by"].help_text
+  assert "deterministic results" in enhanced.fields["order_by"].help_text
+  for name in ("order_by", "partition_by", "function"):
+    assert enhanced.fields[name].help_text == view.model._meta.get_field(name).help_text
 
 
 def test_aggregate_measure_scopes_order_by_to_owning_dataset(monkeypatch):
@@ -145,12 +147,9 @@ def test_aggregate_measure_scopes_order_by_to_owning_dataset(monkeypatch):
     lambda _td, query_node=None: ["product_name"],
   )
 
+  form = forms.modelform_factory(view.model, fields=["input_column_name", "order_by"])()
   order_qs = _FakeQuerySet()
   monkeypatch.setattr(views_scoped.OrderByExpression, "objects", order_qs)
-
-  form = forms.Form()
-  form.fields["input_column_name"] = forms.CharField(required=False)
-  form.fields["order_by"] = SimpleNamespace(queryset=None, help_text="")
 
   enhanced = view.enhance_form(form)
 
@@ -159,4 +158,6 @@ def test_aggregate_measure_scopes_order_by_to_owning_dataset(monkeypatch):
     ("order_by", ("name", "id")),
   ]
   assert enhanced.fields["order_by"].queryset is order_qs
-  assert "for this dataset" in enhanced.fields["order_by"].help_text
+  assert enhanced.fields["order_by"].help_text == view.model._meta.get_field("order_by").help_text
+  assert "inside the aggregate function" in enhanced.fields["order_by"].help_text
+  assert "STRING_AGG" in enhanced.fields["order_by"].help_text

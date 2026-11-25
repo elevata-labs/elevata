@@ -78,13 +78,28 @@ def _definition(retention='keep_history'):
     fiscal_enabled=False, fiscal_start_month=None)
 
 
+def test_calendar_schema_queries_use_canonical_date_column():
+  dialect = CalendarDialect()
+  bounds = dialect.render_calendar_bounds(schema='bizcore', table='dim_calendar')
+  rows = dialect.render_calendar_existing_rows(
+    schema='bizcore', table='dim_calendar', columns=['calendar_date', 'calendar_code'],
+  )
+  prune = dialect.render_calendar_prune(
+    schema='bizcore', table='dim_calendar',
+    start=date(2026, 1, 1), end=date(2026, 12, 31),
+  )
+  for statement in (bounds, rows, prune):
+    assert '"calendar_date"' in statement
+    assert '"date"' not in statement
+
+
 def test_sql_rendering_escapes_identifiers_and_uses_calendar_dates():
   dialect = CalendarDialect()
   sql = dialect.render_calendar_insert_rows(
-    schema='bizcore', table='dim_calendar', columns=['date', 'day_name'],
-    rows=[{'date': date(2026, 1, 1), 'day_name': "New Year's Day"}],
+    schema='bizcore', table='dim_calendar', columns=['calendar_date', 'day_name'],
+    rows=[{'calendar_date': date(2026, 1, 1), 'day_name': "New Year's Day"}],
   )
-  assert '"date"' in sql
+  assert '"calendar_date"' in sql
   assert "DATE '2026-01-01'" in sql
   assert "New Year''s Day" in sql
 
@@ -94,7 +109,7 @@ def test_normal_load_only_appends_missing_dates(_verify):
   engine = FakeEngine()
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 3))
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         side_effect=[(date(2026, 1, 1), date(2026, 1, 2)),
           (date(2026, 1, 1), date(2026, 1, 3))]):
@@ -111,7 +126,7 @@ def test_explicit_rebuild_repairs_invalid_existing_calendar(_verify):
   engine = FakeEngine()
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 2))
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         return_value=(date(2026, 1, 1), date(2026, 1, 2))) as bounds:
       result = execute_calendar_dataset(definition=_definition(),
@@ -128,7 +143,7 @@ def test_prune_only_with_explicit_retention_policy(_verify):
   engine = FakeEngine()
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 2))
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         side_effect=[(date(2025, 1, 1), date(2026, 1, 2)),
           (date(2026, 1, 1), date(2026, 1, 2))]):
@@ -153,7 +168,7 @@ def test_calendar_content_fails_closed_on_stale_fiscal_values():
   import pytest
   day = date(2026, 4, 1)
   original = calendar_row(day, fiscal_start_month=4)
-  columns = ['date', 'fiscal_month', 'fiscal_year']
+  columns = ['calendar_date', 'fiscal_month', 'fiscal_year']
   engine = SimpleNamespace(fetch_all=lambda sql: [tuple(original[name] for name in columns)])
   with pytest.raises(ValidationError, match='fiscal_month'):
     verify_calendar_content(
@@ -166,7 +181,7 @@ def test_calendar_content_accepts_matching_generated_values():
   from metadata.services.calendar_generation import calendar_row
   day = date(2026, 4, 1)
   original = calendar_row(day, fiscal_start_month=7)
-  columns = ['date', 'fiscal_month', 'fiscal_year', 'weekend_flag', 'iso_week_year']
+  columns = ['calendar_date', 'fiscal_month', 'fiscal_year', 'weekend_flag', 'iso_week_year']
   engine = SimpleNamespace(fetch_all=lambda sql: [tuple(original[name] for name in columns)])
   verify_calendar_content(
     engine=engine, dialect=CalendarDialect(), schema='bizcore',
@@ -181,7 +196,7 @@ def test_post_write_attribute_validation_happens_before_prune(_verify):
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 2))
   _verify.side_effect = [None, ValidationError('written Calendar attributes are incorrect')]
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         return_value=(date(2025, 1, 1), required.end)):
       with pytest.raises(ValidationError, match='written Calendar attributes'):
@@ -197,7 +212,7 @@ def test_rebuild_verifies_generated_values_after_insert(_verify):
   engine = FakeEngine()
   required = CalendarRange(date(2026, 1, 1), date(2026, 1, 2))
   with patch('metadata.services.calendar_runtime.prepare_calendar_runtime',
-      return_value=(required, ['date'])):
+      return_value=(required, ['calendar_date'])):
     with patch('metadata.services.calendar_runtime._existing_bounds',
         return_value=(required.start, required.end)):
       execute_calendar_dataset(definition=_definition(), engine=engine,

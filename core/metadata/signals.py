@@ -324,6 +324,75 @@ def _td_from_instance(obj):
 
   return None
 
+# Preserve TargetColumn identity when an existing query output is renamed.
+# The query-output row PK is the rename identity; guessing by position or
+# datatype would risk carrying key roles to a different business column.
+_QUERY_OUTPUT_RENAME_MODELS = (
+  QueryWindowColumn,
+  QueryAggregateGroupKey,
+  QueryAggregateMeasure,
+  QueryUnionOutputColumn,
+)
+
+
+def _effective_query_output_name(instance):
+  if isinstance(instance, QueryAggregateGroupKey):
+    return (instance.output_name or instance.input_column_name or "").strip()
+  return (getattr(instance, "output_name", "") or "").strip()
+
+
+def _remember_query_output_rename(sender, instance, **kwargs):
+  instance._previous_query_output_name = None
+  if metadata_artifact_reconstruction_active() or not instance.pk:
+    return
+  old = sender.objects.filter(pk=instance.pk).first()
+  if old is None:
+    return
+  before = _effective_query_output_name(old)
+  after = _effective_query_output_name(instance)
+  if before and after and before != after:
+    instance._previous_query_output_name = before
+
+
+def _preserve_renamed_query_output_column(sender, instance, **kwargs):
+  if metadata_artifact_reconstruction_active():
+    return
+  before = getattr(instance, "_previous_query_output_name", None)
+  after = _effective_query_output_name(instance)
+  if not before or not after or before == after:
+    return
+  td = _td_from_instance(instance)
+  if td is None:
+    return
+  from metadata.services.query_contract_column_sync import QueryContractColumnSyncService
+  svc = QueryContractColumnSyncService()
+  existing = list(TargetColumn.objects.filter(target_dataset=td))
+  matching = [col for col in existing if (col.target_column_name or "").casefold() == before.casefold()]
+  if len(matching) != 1 or not svc._is_query_owned_column(matching[0]):
+    return
+  if any((col.target_column_name or "").casefold() == after.casefold() for col in existing):
+    return
+  col = matching[0]
+  # Persist the rename in place: the key role, logical lineage and related
+  # metadata stay attached to the same TargetColumn primary key.
+  col.target_column_name = after
+  col.former_names = _merge_former_names(getattr(col, "former_names", None), [before])
+  col.save(update_fields=["target_column_name", "former_names"])
+
+
+for _Model in _QUERY_OUTPUT_RENAME_MODELS:
+  pre_save.connect(
+    _remember_query_output_rename,
+    sender=_Model,
+    dispatch_uid=f"qb_output_rename_capture::{_Model.__name__}",
+  )
+  post_save.connect(
+    _preserve_renamed_query_output_column,
+    sender=_Model,
+    dispatch_uid=f"qb_output_rename_preserve::{_Model.__name__}",
+  )
+
+
 # Any change in query structure or output contract should sync columns.
 _SYNC_MODELS = (
   QueryNode,

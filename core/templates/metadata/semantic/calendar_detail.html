@@ -1,0 +1,74 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+{% extends "base.html" %}
+{% block title %}{{ calendar.name }} · Calendar · elevata{% endblock %}
+{% block content %}
+<a class="small" href="{% url 'semantic_calendar_catalog' %}">Back to Calendars</a>
+<div class="d-flex justify-content-between align-items-start mb-3 gap-3">
+  <div><h1 class="h4 mt-2">{{ calendar.name }}</h1>{% if calendar.description %}<p class="small text-muted">{{ calendar.description }}</p>{% endif %}</div>
+  <div class="d-flex align-items-start gap-2">
+    {% if can_edit %}<a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_calendar_edit' calendar.pk %}">Edit Calendar</a>{% endif %}
+    {% if can_delete %}
+      {% if delete_blockers %}
+        <button class="btn btn-sm btn-outline-danger" disabled title="Calendar has existing dependencies or modified generated datasets.">Delete</button>
+      {% else %}
+        <form method="post" action="{% url 'semantic_calendar_delete' calendar.pk %}" onsubmit="return confirm('Delete Calendar &quot;{{ calendar.name|escapejs }}&quot; and its generated dataset metadata? Physical objects already created by a load are not dropped. This cannot be undone.');">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+        </form>
+      {% endif %}
+    {% endif %}
+  </div>
+</div>
+{% if can_delete and delete_blockers %}<p class="small text-muted">This Calendar cannot be deleted while its generated datasets are referenced or customized.</p>{% endif %}
+<div class="card mb-3"><div class="card-body">
+  <h2 class="h6">Calendar Contract</h2>
+  <dl class="row mb-0">
+    <dt class="col-sm-4">Range</dt><dd class="col-sm-8">{{ calendar.get_range_mode_display }}{% if calendar.range_mode == 'rolling' %}: {{ calendar.past_years }} past / {{ calendar.future_years }} future years{% else %}: {{ calendar.start_year }}–{{ calendar.end_year }}{% endif %}</dd>
+    <dt class="col-sm-4">Retention</dt><dd class="col-sm-8">{{ calendar.get_retention_display }}</dd>
+    <dt class="col-sm-4">Fiscal</dt><dd class="col-sm-8">{% if calendar.fiscal_enabled %}Starts in month {{ calendar.fiscal_start_month }}{% else %}Disabled{% endif %}</dd>
+    <dt class="col-sm-4">Status</dt><dd class="col-sm-8">{% if calendar.active %}Active{% else %}Retired{% endif %}</dd>
+  </dl>
+</div></div>
+<div class="card"><div class="card-body">
+  <h2 class="h6">Generated Datasets</h2>
+  <div class="row g-3 mb-3">
+    <div class="col-md-6">
+      <div class="border rounded p-3 h-100">
+        <h3 class="h6">Bizcore</h3>
+        <a href="{% url 'targetdataset_detail' calendar.generated_dataset.pk %}">{{ calendar.generated_dataset.target_dataset_name }}</a>
+        <div class="form-text">Generated Calendar Dataset</div>
+      </div>
+    </div>
+    <div class="col-md-6">
+      <div class="border rounded p-3 h-100">
+        <h3 class="h6">Serving</h3>
+        {% for dataset in serving_datasets %}
+          <div><a href="{% url 'targetdataset_detail' dataset.pk %}">{{ dataset.target_dataset_name }}</a></div>
+        {% empty %}<div class="text-muted small">No Serving dataset linked.</div>{% endfor %}
+        <div class="form-text">Published Calendar Dataset</div>
+      </div>
+    </div>
+  </div>
+  <p class="form-text mb-0">Physical Calendar rows are maintained through the regular load.</p>
+</div></div>
+{% endblock %}

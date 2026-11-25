@@ -297,6 +297,14 @@ def _select_authored_column_names(td) -> List[str]:
     for c in items:
       if (getattr(c, "lineage_origin", "") or "") == "query_derived":
         continue
+      # A generated Bizcore SK belongs to the outer projection, not the
+      # Query Builder's authored SELECT or selectable input contract.
+      schema = getattr(td, "target_schema", None)
+      if (getattr(schema, "short_name", "") == "bizcore"
+          and getattr(c, "is_system_managed", False)
+          and (getattr(c, "system_role", "") or "") == "surrogate_key"
+          and (getattr(c, "surrogate_expression", "") or "").strip()):
+        continue
       name = (getattr(c, "target_column_name", "") or "").strip()
       if not name:
         continue

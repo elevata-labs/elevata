@@ -78,6 +78,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
             <a href="{% url 'targetdatasetownership_list' object.pk %}" class="btn btn-sm btn-outline-primary">
               <i class="bi bi-person-badge"></i> Ownership
             </a>
+            {% if can_adopt_dataset_keys %}
+              <a href="{% url 'dataset_key_adoption' object.pk %}" class="btn btn-sm btn-outline-primary">
+                <i class="bi bi-key"></i> Adopt Keys
+              </a>
+            {% endif %}
             {% if can_manage_dataset_grain %}
               <a href="{% url 'dataset_grain_editor' object.pk %}" class="btn btn-sm btn-outline-primary">
                 <i class="bi bi-layers"></i> Dataset Grain

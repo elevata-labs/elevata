@@ -1122,10 +1122,19 @@ class TargetDataset(AuditFields):
       new_sk_name = naming.build_surrogate_key_name(self.target_dataset_name)
 
       # Update all surrogate key columns of this dataset
-      TargetColumn.objects.filter(
+      # Only system-generated keys follow the dataset naming convention.
+      # A curated key merely marked as an adopted SK retains its output name.
+      sk_columns = TargetColumn.objects.filter(
         target_dataset=self,
         system_role="surrogate_key",
-      ).update(target_column_name=new_sk_name)
+        is_system_managed=True,
+      )
+      if self.target_schema.short_name == "rawcore":
+        sk_columns.update(target_column_name=new_sk_name)
+      elif self.target_schema.short_name == "bizcore":
+        sk_columns.exclude(surrogate_expression__isnull=True).exclude(
+          surrogate_expression=""
+        ).update(target_column_name=new_sk_name)
 
       # If this dataset is referenced by other datasets, their FK column names depend on
       # the parent dataset name. Re-sync all inbound references so planner can rename FK columns.
@@ -1344,7 +1353,7 @@ class QueryAggregateMeasure(AuditFields):
     help_text="Delimiter used by STRING_AGG (ignored for other aggregate functions).",
   )
   order_by = models.ForeignKey("OrderByExpression", null=True, blank=True, on_delete=models.PROTECT,
-    help_text="Optional ORDER BY expression used inside the aggregate function (e.g., STRING_AGG).",
+    help_text='Optional reusable ORDER BY definition used inside the aggregate function (e.g., STRING_AGG).',
   )  
   distinct = models.BooleanField(default=False,
     help_text="If true, applies DISTINCT on the argument when supported (e.g., COUNT(DISTINCT x)).",
@@ -1696,13 +1705,13 @@ class QueryWindowColumn(AuditFields):
     help_text="Output column name (can be friendly in serving).",
   )
   function = models.CharField(max_length=32, choices=WINDOW_FUNCTION_CHOICES,
-    help_text="Window function.",
+    help_text='Window function. After saving, use Arguments for functions that take values such as LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTILE, and window aggregates.',
   )
   partition_by = models.ForeignKey(PartitionByExpression, null=True, blank=True, on_delete=models.PROTECT,
-    help_text="Optional PARTITION BY definition.",
+    help_text='Optional reusable PARTITION BY definition for this dataset.',
   )
   order_by = models.ForeignKey(OrderByExpression, null=True, blank=True, on_delete=models.PROTECT,
-    help_text="Optional ORDER BY definition (recommended for deterministic results).",
+    help_text='Optional reusable ORDER BY definition for this dataset. Recommended for deterministic results.',
   )
   frame_type = models.CharField(max_length=5, choices=WINDOW_FRAME_TYPE_CHOICES, blank=True, default="",
     help_text="Optional explicit window frame type. Leave empty only when the function does not require an explicit frame.",
@@ -2299,9 +2308,7 @@ class TargetColumn(AuditFields):
   # Do not infer semantics from naming conventions.
   system_role = models.CharField(max_length=30, choices=SYSTEM_COLUMN_ROLE_CHOICES, blank=True, default="",
     help_text=(
-      "Semantic role for system-managed columns. "
-      "Used to reliably render/execute technical columns (e.g. payload, load_run_id, loaded_at) "
-      "and to support forensics without relying on naming conventions."
+      'Semantic role for system-managed columns or declared business and adopted surrogate keys. Used to render technical columns reliably without relying on naming conventions and to support forensics. Declaring a key role does not generate a key or verify its uniqueness.'
     ),
   )
   portable_expression = models.JSONField(blank=True, null=True, editable=False,
@@ -2382,18 +2389,13 @@ class TargetColumn(AuditFields):
 
   @property
   def is_protected_name(self) -> bool:
+    """Lock system-generated technical names, not declared curated key roles."""
+    if not self.is_system_managed:
+      return False
     return (self.system_role or "") in {
-      "surrogate_key",
-      "foreign_key",
-      "entity_key",
-      "row_hash",
-      "load_run_id",
-      "loaded_at",
-      "version_started_at",
-      "version_ended_at",
-      "version_state",
-      "inferred_member",
-      "default_member",
+      "surrogate_key", "foreign_key", "entity_key", "row_hash",
+      "load_run_id", "loaded_at", "version_started_at", "version_ended_at",
+      "version_state", "inferred_member", "default_member",
     }
 
   @property
@@ -2429,13 +2431,71 @@ class TargetColumn(AuditFields):
     elif self.active:
       self.retired_at = None
 
-    super().save(*args, **kwargs)
+    # A BK role change or rename changes the input contract of an optional
+    # generated Bizcore SK. Do not affect Rawcore or adopted SKs.
+    previous = None
+    if self.pk:
+      previous = TargetColumn.objects.filter(pk=self.pk).values(
+        "system_role", "active", "target_column_name"
+      ).first()
+    was_bk = bool(previous and previous["system_role"] == "business_key" and previous["active"])
+    is_bk = self.system_role == "business_key" and self.active
+    previous_name = previous["target_column_name"] if previous else None
+    relevant = (was_bk != is_bk) or (was_bk and is_bk and previous_name != self.target_column_name)
+    layer = self.target_dataset.target_schema.short_name if relevant else None
+    if relevant and layer == "bizcore":
+      from metadata.services.bizcore_surrogate_keys import reconcile_generated_bizcore_sk
+      with transaction.atomic():
+        super().save(*args, **kwargs)
+        reason = None
+        if was_bk and not is_bk:
+          reason = (
+            "Removing this Business Key component"
+            if self.system_role != "business_key"
+            else "Deactivating this Business Key column"
+          )
+        reconcile_generated_bizcore_sk(
+          self.target_dataset_id, lost_bk=was_bk and not is_bk, removal_reason=reason,
+        )
+    else:
+      super().save(*args, **kwargs)
+
+  def delete(self, *args, **kwargs):
+    # Used by ordinary CRUD. Query Builder bulk deletion explicitly reconciles
+    # in the same transaction (QuerySet.delete() skips the model override).
+    from metadata.services.bizcore_surrogate_keys import reconcile_generated_bizcore_sk
+    was_bk = self.active and self.system_role == "business_key"
+    layer = self.target_dataset.target_schema.short_name if was_bk else None
+    if was_bk and layer == "bizcore":
+      with transaction.atomic():
+        reconcile_generated_bizcore_sk(
+          self.target_dataset_id, lost_bk=True,
+          removal_reason="Deleting this Business Key column",
+        )
+        return super().delete(*args, **kwargs)
+    return super().delete(*args, **kwargs)
 
   def clean(self):
-    if self.system_role and not self.is_system_managed:
-      raise ValidationError(
-        "system_role can only be set on system-managed columns."
+    role = (self.system_role or "").strip()
+    if role and not self.is_system_managed:
+      # Curated roles are explicit declarations on existing output columns.
+      # All other technical roles remain owned by the generator.
+      schema = getattr(getattr(self, "target_dataset", None), "target_schema", None)
+      layer = getattr(schema, "short_name", None)
+      if role not in {"business_key", "surrogate_key"} or layer not in {"bizcore", "serving"} or not self.pk:
+        raise ValidationError(
+          "system_role can only be set on system-managed columns."
+        )
+      if role == "surrogate_key" and (self.surrogate_expression or "").strip():
+        raise ValidationError({"surrogate_expression": "An adopted surrogate key must not define a generation expression."})
+    if role == "surrogate_key" and self.active and self.target_dataset_id:
+      other_keys = TargetColumn.objects.filter(
+        target_dataset_id=self.target_dataset_id, system_role="surrogate_key", active=True,
       )
+      if self.pk:
+        other_keys = other_keys.exclude(pk=self.pk)
+      if other_keys.exists():
+        raise ValidationError({"system_role": "Only one active surrogate key is permitted per dataset."})
     if self.portable_expression is not None:
       from metadata.rendering.portable_expression import (
         PortableExpressionError,
@@ -2750,7 +2810,7 @@ class SemanticDimension(AuditFields):
   label_column = models.ForeignKey(
     TargetColumn, on_delete=models.PROTECT, null=True, blank=True,
     related_name="semantic_dimension_labels",
-    help_text="Optional label field published by the Dimension Serving dataset.",
+    help_text="Optional field used to represent dimension members by a readable name or business identifier.",
   )
   calendar_definition = models.ForeignKey(
     "CalendarDefinition", on_delete=models.PROTECT, null=True, blank=True,
@@ -2763,6 +2823,12 @@ class SemanticDimension(AuditFields):
   class Meta:
     db_table = "semantic_dimension"
     ordering = ["name"]
+    constraints = [
+      models.UniqueConstraint(
+        fields=["source_dataset"], name="unique_sem_dimension_dataset",
+        violation_error_message="This Serving dataset already has a Semantic Dimension.",
+      ),
+    ]
 
   def __str__(self):
     return self.name
@@ -2779,6 +2845,13 @@ class SemanticDimension(AuditFields):
     if self.label_column_id and self.source_dataset_id:
       if self.label_column.target_dataset_id != self.source_dataset_id:
         raise ValidationError({"label_column": "Select a field from this Dimension's Serving dataset."})
+    if self.pk:
+      from metadata.services.semantic_relationships import relationship_name_issues
+      for model_id in self.relationships.filter(role="").values_list("semantic_model_id", flat=True).distinct():
+        rows = [(r.dimension_id, self.name if r.dimension_id == self.pk else r.dimension.name, r.role)
+                for r in SemanticRelationship.objects.filter(semantic_model_id=model_id).select_related("dimension")]
+        if relationship_name_issues(rows):
+          raise ValidationError({"name": "This name would conflict with an analytical Relationship name."})
 
 
 # -------------------------------------------------------------------
@@ -2933,8 +3006,8 @@ class SemanticRelationship(AuditFields):
     SemanticDimension, on_delete=models.PROTECT, related_name="relationships",
     help_text="Reusable Dimension being joined to the Fact Dataset.",
   )
-  role = models.CharField(max_length=100,
-    help_text="Business role of this Dimension within the Model (for example, Order Date).",
+  role = models.CharField(max_length=100, blank=True, default="",
+    help_text="Specify a business role when the Dimension is used in different contexts within the same Semantic Model, for example Order Date or Delivery Date.",
   )
   cardinality = models.CharField(max_length=20, choices=RELATIONSHIP_TYPE_CHOICES,
     help_text="Multiplicity from Fact Dataset (source) to Dimension (target).",
@@ -2945,11 +3018,17 @@ class SemanticRelationship(AuditFields):
     ordering = ["semantic_model", "role", "id"]
     constraints = [
       models.UniqueConstraint(fields=["semantic_model", "role"],
-        name="unique_sem_relationship_model_role"),
+        condition=~models.Q(role=""), name="unique_sem_relationship_model_role"),
+      models.UniqueConstraint(fields=["semantic_model", "dimension"],
+        condition=models.Q(role=""), name="unique_sem_relationship_unroled_dimension"),
     ]
 
+  @property
+  def analytical_name(self):
+    return self.role or self.dimension.name
+
   def __str__(self):
-    return f"{self.semantic_model.name} · {self.role}"
+    return f"{self.semantic_model.name} · {self.analytical_name}"
 
   def clean(self):
     super().clean()
@@ -2957,6 +3036,15 @@ class SemanticRelationship(AuditFields):
       raise ValidationError({"semantic_model": "The Semantic Model must publish a Serving Fact Dataset."})
     if self.dimension_id and self.dimension.source_dataset.target_schema.short_name != "serving":
       raise ValidationError({"dimension": "A Semantic Relationship must target a Serving Dimension."})
+    self.role = (self.role or "").strip()
+    if self.semantic_model_id and self.dimension_id:
+      from metadata.services.semantic_relationships import relationship_name_issues
+      peers = SemanticRelationship.objects.filter(semantic_model_id=self.semantic_model_id).exclude(pk=self.pk).select_related("dimension")
+      rows = [(r.dimension_id, r.dimension.name, r.role) for r in peers]
+      rows.append((self.dimension_id, self.dimension.name, self.role))
+      issues = relationship_name_issues(rows)
+      if issues:
+        raise ValidationError({"role": issues})
 
 
 # -------------------------------------------------------------------
@@ -3099,7 +3187,7 @@ class SemanticMetricRollupBehavior(AuditFields):
     ]
 
   def __str__(self):
-    return f"{self.metric} · {self.relationship.role}: {self.strategy}"
+    return f"{self.metric} · {self.relationship.analytical_name}: {self.strategy}"
 
   def clean(self):
     super().clean()
