@@ -468,7 +468,7 @@ MODEL_CONTRACTS = {
   "SemanticDimension": _contract(
     "SemanticDimension",
     identity=_identity("logical_key"),
-    fields=("logical_key", "name", "description", "source_dataset", "label_column", "calendar_definition", "active"),
+    fields=("logical_key", "name", "description", "source_dataset", "label_column", "active"),
     excluded=("retired_at",),
     phase=Phase.SEMANTIC_DIMENSION,
     lifecycle=Lifecycle.RETIRE,

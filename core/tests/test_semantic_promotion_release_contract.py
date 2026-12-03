@@ -62,7 +62,7 @@ def test_semantic_release_rejects_missing_dimension_column():
     _item('SemanticDimensionAttribute', 'attribute-key',
       dimension='dimension-key', target_column='missing-column'),
     _item('SemanticDimension', 'dimension-key', source_dataset=None,
-      calendar_definition=None, label_column=None),
+      label_column=None),
   )
   errors = _validate_semantic_transport_graph(bundle)
   assert any(item.code == 'semantic_reference_missing'
@@ -79,8 +79,7 @@ def test_semantic_release_accepts_consistent_serving_links():
     _item('SemanticModel', 'model-sales',
       domain='domain-sales', fact_dataset='dataset-fact'),
     _item('SemanticDimension', 'dimension-customer',
-      source_dataset='dataset-customer', label_column=None,
-      calendar_definition=None),
+      source_dataset='dataset-customer', label_column=None),
   )
   assert _validate_semantic_transport_graph(bundle) == []
 
@@ -131,3 +130,26 @@ def test_semantic_release_rejects_colliding_analytical_relationship_names():
     _item('SemanticRelationship', 'r2', semantic_model='model', dimension='product', role='Customer'),
   )
   assert any(item.code == 'semantic_relationship_name_conflict' for item in _validate_semantic_transport_graph(bundle))
+
+
+def test_calendar_ownership_is_not_a_separate_promotion_field():
+  from metadata.promotion.model_contracts import MODEL_CONTRACTS
+
+  assert "calendar_definition" not in MODEL_CONTRACTS["SemanticDimension"].transport_fields
+  assert "source_dataset" in MODEL_CONTRACTS["SemanticDimension"].transport_fields
+  assert "generated_dataset" in MODEL_CONTRACTS["CalendarDefinition"].transport_fields
+  assert "upstream_target_dataset" in MODEL_CONTRACTS["TargetDatasetInput"].transport_fields
+
+
+def test_calendar_publication_uses_existing_transport_relationships():
+  bundle = _bundle(
+    _item('TargetSchema', 'bizcore', short_name='bizcore'),
+    _item('TargetSchema', 'serving', short_name='serving'),
+    _item('TargetDataset', 'calendar-source', target_schema='bizcore'),
+    _item('TargetDataset', 'calendar-serving', target_schema='serving'),
+    _item('CalendarDefinition', 'calendar', generated_dataset='calendar-source'),
+    _item('TargetDatasetInput', 'calendar-input', target_dataset='calendar-serving',
+      upstream_target_dataset='calendar-source', active=True),
+    _item('SemanticDimension', 'calendar-dimension', source_dataset='calendar-serving'),
+  )
+  assert _validate_semantic_transport_graph(bundle) == []

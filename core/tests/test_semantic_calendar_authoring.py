@@ -21,7 +21,9 @@ Contact: <https://github.com/elevata-labs/elevata>.
 """
 
 from django.contrib.auth import get_user_model
-from django.core.exceptions import ValidationError
+from django.core.exceptions import FieldDoesNotExist, ValidationError
+from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.template.loader import render_to_string
@@ -416,12 +418,15 @@ class CalendarAuthoringTests(TestCase):
     self.client.post(reverse("semantic_calendar_create"), self._payload())
     definition = CalendarDefinition.objects.get(name="Calendar")
     serving = TargetDataset.objects.get(target_schema=self.serving, target_dataset_name="Calendar")
-    SemanticDimension.objects.create(name="Calendar Dimension", source_dataset=serving, calendar_definition=definition)
+    SemanticDimension.objects.create(name="Calendar Dimension", source_dataset=serving)
     detail = self.client.get(reverse("semantic_calendar_detail", args=[definition.pk]))
     self.assertContains(detail, "cannot be deleted")
     self.client.post(reverse("semantic_calendar_delete", args=[definition.pk]))
     self.assertTrue(CalendarDefinition.objects.filter(pk=definition.pk).exists())
     self.assertTrue(TargetDataset.objects.filter(pk=serving.pk).exists())
+    with self.assertRaises(ProtectedError), transaction.atomic():
+      CalendarDefinition.objects.filter(pk=definition.pk).delete()
+    self.assertTrue(CalendarDefinition.objects.filter(pk=definition.pk).exists())
 
   def test_downstream_dataset_blocks_calendar_delete(self):
     self.client.post(reverse("semantic_calendar_create"), self._payload())
@@ -448,3 +453,201 @@ class CalendarAuthoringTests(TestCase):
     self.client.post(reverse("semantic_calendar_delete", args=[definition.pk]))
     self.assertTrue(CalendarDefinition.objects.filter(pk=definition.pk).exists())
     self.assertTrue(TargetDataset.objects.filter(pk=publication.pk).exists())
+
+
+  def _calendar_dimension(self):
+    from metadata.models import SemanticDimension
+    self.client.post(reverse("semantic_calendar_create"), self._payload())
+    definition = CalendarDefinition.objects.get(name="Calendar")
+    publication = TargetDataset.objects.get(target_schema=self.serving, target_dataset_name="Calendar")
+    date = publication.target_columns.get(target_column_name="Date")
+    year = publication.target_columns.get(target_column_name="Year")
+    response = self.client.post(reverse("semantic_dimension_create"), {
+      "source_dataset": publication.pk, "name": "Calendar", "active": "on",
+      "key_columns": [date.pk], "attribute_columns": [date.pk, year.pk],
+    })
+    dimension = SemanticDimension.objects.get(source_dataset=publication)
+    self.assertRedirects(response, reverse("semantic_dimension_detail", args=[dimension.pk]))
+    return definition, publication, dimension
+
+  def test_calendar_dimension_uses_existing_source_without_binding(self):
+    from metadata.models import SemanticDimension
+    from metadata.services.calendar_contracts import resolve_calendar_source, validate_calendar_dimension
+    from metadata.architecture.semantic_contract_state import build_semantic_contract_state
+
+    self.client.post(reverse("semantic_calendar_create"), self._payload())
+    definition = CalendarDefinition.objects.get(name="Calendar")
+    publication = TargetDataset.objects.get(target_schema=self.serving, target_dataset_name="Calendar")
+    date = publication.target_columns.get(target_column_name="Date")
+    year = publication.target_columns.get(target_column_name="Year")
+    url = reverse("semantic_dimension_create")
+    response = self.client.get(url, {"source_dataset": publication.pk}, HTTP_HX_REQUEST="true")
+    self.assertNotIn("calendar_binding", response.context["form"].fields)
+    self.assertContains(response, "Calendar Definition: Calendar")
+    response = self.client.post(url, {
+      "source_dataset": publication.pk, "name": "Calendar", "active": "on",
+      "key_columns": [date.pk], "attribute_columns": [date.pk, year.pk],
+    })
+    dimension = SemanticDimension.objects.get(source_dataset=publication)
+    self.assertRedirects(response, reverse("semantic_dimension_detail", args=[dimension.pk]))
+    detail = self.client.get(reverse("semantic_dimension_detail", args=[dimension.pk]))
+    self.assertContains(detail, reverse("semantic_calendar_detail", args=[definition.pk]))
+    self.assertNotContains(detail, "Calendar contract needs review")
+    self.assertEqual(resolve_calendar_source(dimension.source_dataset).definition, definition)
+    self.assertEqual(validate_calendar_dimension(dimension), ())
+    with self.assertRaises(FieldDoesNotExist):
+      SemanticDimension._meta.get_field("calendar_definition")
+    logical_key = dimension.logical_key
+    edit = reverse("semantic_dimension_edit", args=[dimension.pk])
+    self.assertNotIn("calendar_binding", self.client.get(edit).context["form"].fields)
+    self.assertRedirects(self.client.post(edit, {
+      "name": "Calendar Reporting", "active": "on", "key_columns": [date.pk],
+      "attribute_columns": [date.pk, year.pk],
+    }), reverse("semantic_dimension_detail", args=[dimension.pk]))
+    dimension.refresh_from_db()
+    self.assertEqual(dimension.logical_key, logical_key)
+    self.assertEqual(set(dimension.attributes.values_list("target_column_id", flat=True)), {date.pk, year.pk})
+    self.assertEqual(resolve_calendar_source(dimension.source_dataset).definition, definition)
+    # Serving names are presentation, not Calendar identity.
+    TargetColumn.objects.filter(pk=date.pk).update(target_column_name="Reporting Date")
+    TargetDataset.objects.filter(pk=publication.pk).update(target_dataset_name="Reporting Calendar")
+    dimension.refresh_from_db()
+    self.assertEqual(validate_calendar_dimension(dimension), ())
+    snapshot_row = next(row for row in build_semantic_contract_state()
+      if row["kind"] == "dimension" and row["key"] == str(logical_key))
+    self.assertEqual(snapshot_row["calendar"], str(definition.logical_key))
+    self.assertEqual(snapshot_row["dataset"], "serving.Reporting Calendar")
+
+  def test_date_column_or_calendar_name_does_not_establish_calendar_ownership(self):
+    from metadata.models import SemanticDimension
+    from metadata.services.calendar_contracts import resolve_calendar_source, validate_calendar_dimension
+
+    create_calendar_architecture(
+      definition=CalendarDefinition(name="Calendar"),
+      bizcore_name="bc_calendar", serving_name="Generated Calendar",
+    )
+    unrelated = TargetDataset.objects.create(target_schema=self.serving, target_dataset_name="Calendar")
+    column = TargetColumn.objects.create(target_dataset=unrelated, target_column_name="Date", datatype="DATE", ordinal_position=1)
+    response = self.client.get(reverse("semantic_dimension_create"), {"source_dataset": unrelated.pk})
+    self.assertNotContains(response, "Calendar Definition:")
+    self.assertNotIn("calendar_binding", response.context["form"].fields)
+    response = self.client.post(reverse("semantic_dimension_create"), {
+      "source_dataset": unrelated.pk, "name": "Calendar", "active": "on",
+      "key_columns": [column.pk],
+    })
+    dimension = SemanticDimension.objects.get(source_dataset=unrelated)
+    self.assertRedirects(response, reverse("semantic_dimension_detail", args=[dimension.pk]))
+    self.assertEqual(resolve_calendar_source(dimension.source_dataset).definitions, ())
+    self.assertEqual({issue.code for issue in validate_calendar_dimension(dimension)}, {"NO_CALENDAR"})
+    self.assertNotContains(self.client.get(reverse("semantic_dimension_detail", args=[dimension.pk])), "Calendar Definition:")
+
+  def test_calendar_contract_rejects_non_daily_key_and_grain(self):
+    from metadata.services.calendar_contracts import validate_calendar_dimension
+    from metadata.services.semantic_dimensions import set_dimension_key
+
+    definition, publication, dimension = self._calendar_dimension()
+    year = publication.target_columns.get(target_column_name="Year")
+    set_dimension_key(dimension, key_column_ids=[year.pk])
+    self.assertIn("CALENDAR_DIMENSION_KEY", {issue.code for issue in validate_calendar_dimension(dimension)})
+    code = publication.target_columns.get(target_column_name="Calendar Code")
+    set_dimension_key(dimension, key_column_ids=[code.pk])
+    self.assertEqual(validate_calendar_dimension(dimension), ())
+    DatasetGrain.objects.filter(target_dataset=publication).update(status="needs_review")
+    dimension.refresh_from_db()
+    self.assertIn("CALENDAR_GRAIN", {issue.code for issue in validate_calendar_dimension(dimension)})
+
+  def test_calendar_contract_rejects_inactive_lineage_without_losing_ownership(self):
+    from metadata.services.calendar_contracts import resolve_calendar_source, validate_calendar_dimension
+
+    from metadata.architecture.semantic_contract_state import build_semantic_contract_state
+
+    definition, publication, dimension = self._calendar_dimension()
+    before = build_semantic_contract_state()
+    TargetDatasetInput.objects.filter(target_dataset=publication).update(active=False)
+    self.assertNotEqual(before, build_semantic_contract_state())
+    self.assertEqual(resolve_calendar_source(dimension.source_dataset).definition, definition)
+    self.assertIn("SERVING_LINEAGE", {issue.code for issue in validate_calendar_dimension(dimension)})
+    with self.assertRaises(ProtectedError), transaction.atomic():
+      definition.delete()
+    self.assertTrue(CalendarDefinition.objects.filter(pk=definition.pk).exists())
+
+  def test_calendar_contract_rejects_inactive_or_transformed_date_column(self):
+    from metadata.services.calendar_contracts import validate_calendar_dimension
+
+    _, publication, dimension = self._calendar_dimension()
+    date = publication.target_columns.get(target_column_name="Date")
+    TargetColumnInput.objects.filter(target_column=date).update(active=False)
+    self.assertIn("CALENDAR_DIMENSION_KEY", {issue.code for issue in validate_calendar_dimension(dimension)})
+    TargetColumnInput.objects.filter(target_column=date).update(active=True, portable_expression={
+      "version": 1, "expression": {"type": "cast", "expression": {
+        "type": "column", "name": "calendar_date",
+      }, "target_type": "DATE"},
+    })
+    self.assertIn("CALENDAR_DIMENSION_KEY", {issue.code for issue in validate_calendar_dimension(dimension)})
+
+  def test_ambiguous_calendar_sources_are_never_selected(self):
+    from metadata.services.calendar_contracts import resolve_calendar_source, validate_calendar_dimension
+    from metadata.architecture.semantic_contract_state import build_semantic_contract_state
+
+    definition, publication, dimension = self._calendar_dimension()
+    second, second_source, _ = create_calendar_architecture(
+      definition=CalendarDefinition(name="Second Calendar"),
+      bizcore_name="bc_calendar_second", serving_name="Second Calendar",
+    )
+    TargetDatasetInput.objects.create(target_dataset=publication, upstream_target_dataset=second_source, role="enrichment")
+    resolved = resolve_calendar_source(dimension.source_dataset)
+    self.assertIsNone(resolved.definition)
+    self.assertEqual(set(resolved.definitions), {definition, second})
+    self.assertIn("CALENDAR_SOURCE_AMBIGUOUS", {issue.code for issue in validate_calendar_dimension(dimension)})
+    state = next(row for row in build_semantic_contract_state()
+      if row["kind"] == "dimension" and row["key"] == str(dimension.logical_key))
+    self.assertIsNone(state["calendar"])
+    self.assertEqual(set(state["calendar_candidates"]), {str(definition.logical_key), str(second.logical_key)})
+
+  def test_calendar_hierarchy_and_time_context_follow_existing_ownership(self):
+    from metadata.models import (
+      SemanticDimension, SemanticHierarchy, SemanticHierarchyLevel,
+      SemanticHierarchyLevelKeyComponent, SemanticModel, SemanticRelationship,
+      SemanticRelationshipComponent, SemanticMetric, SemanticMetricExpressionNode,
+      SemanticMetricTimeContext,
+    )
+    from metadata.services.calendar_contracts import validate_calendar_hierarchy, validate_calendar_relationship
+    from metadata.services.semantic_time import validate_time_context, set_metric_time_context
+    from metadata.views_semantic import MetricTimeForm
+
+    definition, publication, dimension = self._calendar_dimension()
+    hierarchy = SemanticHierarchy.objects.create(dimension=dimension, name="Gregorian", calendar_kind="gregorian")
+    for ordinal, (period, name) in enumerate((
+      ("date", "Date"), ("month", "Year Month"), ("quarter", "Year Quarter"), ("year", "Year"),
+    ), 1):
+      level = SemanticHierarchyLevel.objects.create(hierarchy=hierarchy, name=name, ordinal_position=ordinal, calendar_period=period)
+      SemanticHierarchyLevelKeyComponent.objects.create(hierarchy_level=level,
+        target_column=publication.target_columns.get(target_column_name=name))
+    self.assertEqual(validate_calendar_hierarchy(hierarchy), ())
+    fact = TargetDataset.objects.create(target_schema=self.serving, target_dataset_name="Sales")
+    fact_date = TargetColumn.objects.create(target_dataset=fact, target_column_name="Order Date", datatype="DATE", ordinal_position=1)
+    fact_value = TargetColumn.objects.create(target_dataset=fact, target_column_name="Amount", datatype="INTEGER", ordinal_position=2)
+    model = SemanticModel.objects.create(name="Sales", fact_dataset=fact)
+    relationship = SemanticRelationship.objects.create(semantic_model=model, dimension=dimension, role="Order Date", cardinality="n_to_1")
+    SemanticRelationshipComponent.objects.create(relationship=relationship, source_column=fact_date,
+      target_column=publication.target_columns.get(target_column_name="Date"))
+    self.assertEqual(validate_calendar_relationship(relationship), ())
+    ordinary_source = TargetDataset.objects.create(target_schema=self.serving, target_dataset_name="Ordinary Date")
+    ordinary = SemanticDimension.objects.create(name="Ordinary Date", source_dataset=ordinary_source)
+    SemanticRelationship.objects.create(semantic_model=model, dimension=ordinary, role="Ordinary Date", cardinality="n_to_1")
+    base = SemanticMetric.objects.create(semantic_model=model, name="Amount", metric_type="base", source_column=fact_value, base_aggregation="sum")
+    derived = SemanticMetric.objects.create(semantic_model=model, name="Amount YTD", metric_type="derived")
+    node = SemanticMetricExpressionNode.objects.create(metric=derived, node_type="metric_reference", referenced_metric=base)
+    form = MetricTimeForm(node=node)
+    self.assertEqual(list(form.fields["relationship"].queryset), [relationship])
+    self.assertEqual(list(form.fields["hierarchy"].queryset), [hierarchy])
+    context = set_metric_time_context(metric_reference=node, relationship=relationship,
+      hierarchy=hierarchy, range_strategy="year_to_date")
+    self.assertTrue(validate_time_context(context).valid)
+    self.assertTrue(SemanticMetricTimeContext.objects.filter(pk=context.pk).exists())
+    relationship.components.update(target_column=publication.target_columns.get(target_column_name="Calendar Code"))
+    self.assertIn("CALENDAR_DATE_KEY", {issue.code for issue in validate_time_context(context).issues})
+    relationship.components.update(target_column=publication.target_columns.get(target_column_name="Date"))
+    definition.active = False
+    definition.save(update_fields=["active", "retired_at"])
+    self.assertIn("CALENDAR_NOT_READY", {issue.code for issue in validate_time_context(context).issues})

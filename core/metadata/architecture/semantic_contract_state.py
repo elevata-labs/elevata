@@ -26,6 +26,7 @@ from metadata.models import (
   CalendarDefinition, DatasetGrain, SemanticDimension, SemanticDomain,
   SemanticModel,
 )
+from metadata.services.calendar_contracts import resolve_calendar_source
 
 
 def _key(obj):
@@ -92,7 +93,17 @@ def build_semantic_contract_state() -> tuple[dict, ...]:
     })
 
   for dimension in SemanticDimension.objects.select_related(
-      "source_dataset__target_schema", "calendar_definition").all():
+      "source_dataset__target_schema").all():
+    calendar_source = resolve_calendar_source(dimension.source_dataset)
+    calendar_input_state = None
+    if calendar_source.definitions:
+      active_inputs = list(dimension.source_dataset.input_links.filter(active=True)
+        .values_list("upstream_target_dataset_id", flat=True))
+      calendar_input_state = {
+        "active_input_count": len(active_inputs),
+        "active_calendars": sorted(_key(item) for item in calendar_source.definitions
+          if item.generated_dataset_id in active_inputs),
+      }
     hierarchies = []
     for hierarchy in dimension.hierarchies.all():
       levels = []
@@ -115,7 +126,11 @@ def build_semantic_contract_state() -> tuple[dict, ...]:
       "kind": "dimension", "key": _key(dimension),
       "name": dimension.name, "description": dimension.description,
       "dataset": _dataset(dimension.source_dataset), "active": dimension.active,
-      "calendar": _key(dimension.calendar_definition),
+      # Snapshot evidence for scoped reports, derived from authoritative lineage.
+      "calendar": _key(calendar_source.definition),
+      **({"calendar_input_state": calendar_input_state} if calendar_input_state is not None else {}),
+      **({"calendar_candidates": sorted(_key(item) for item in calendar_source.definitions)}
+         if len(calendar_source.definitions) > 1 else {}),
       "label": _column(dimension.label_column),
       "keys": _sorted(_column(item.target_column) for item in
         dimension.key_components.select_related("target_column__target_dataset__target_schema")),

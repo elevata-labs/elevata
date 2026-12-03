@@ -39,6 +39,7 @@ from metadata.models import (
 from metadata.services.calendar_authoring import (
   create_calendar_architecture, calendar_delete_blockers, delete_calendar_architecture,
 )
+from metadata.services.calendar_contracts import resolve_calendar_source, validate_calendar_dimension
 import calendar as calendar_months
 from metadata.services.semantic_dimensions import (
   suggest_dimension_initialization, initialize_semantic_dimension,
@@ -438,6 +439,7 @@ class SemanticDimensionEditorForm(forms.ModelForm):
       candidate = _requested_serving_dataset(value)
       if candidate and self.fields["source_dataset"].queryset.filter(pk=candidate.pk).exists():
         dataset = candidate
+    self.calendar_source = resolve_calendar_source(dataset)
     columns = _published_columns(dataset)
     self.fields["key_columns"].choices = _column_choices(dataset)
     suggestion = suggest_dimension_initialization(dataset) if dataset and dataset.target_schema.short_name == "serving" else None
@@ -520,22 +522,22 @@ def semantic_dimension_editor(request, pk=None):
   if request.method == "POST" and form.is_valid():
     data = form.cleaned_data
     try:
-      if instance:
-        with transaction.atomic():
+      with transaction.atomic():
+        if instance:
           obj = form.save()
           set_dimension_key(obj, key_column_ids=data["key_columns"])
           set_dimension_attributes(obj, attribute_column_ids=data["attribute_columns"])
-      else:
-        obj = initialize_semantic_dimension(
-          name=data["name"], description=data["description"],
-          source_dataset=data["source_dataset"],
-          key_column_ids=data["key_columns"],
-          attribute_column_ids=data["attribute_columns"],
-          label_column_id=data["label_column"].pk if data["label_column"] else None,
-        )
-        if not data["active"]:
-          obj.active = False
-          obj.save(update_fields=["active", "retired_at"])
+        else:
+          obj = initialize_semantic_dimension(
+            name=data["name"], description=data["description"],
+            source_dataset=data["source_dataset"],
+            key_column_ids=data["key_columns"],
+            attribute_column_ids=data["attribute_columns"],
+            label_column_id=data["label_column"].pk if data["label_column"] else None,
+          )
+          if not data["active"]:
+            obj.active = False
+            obj.save(update_fields=["active", "retired_at"])
       return redirect("semantic_dimension_detail", pk=obj.pk)
     except ValidationError as exc:
       form.add_error(None, exc)
@@ -590,8 +592,11 @@ def semantic_dimension_detail(request, pk):
   dimension = get_object_or_404(SemanticDimension.objects.select_related(
     "source_dataset", "label_column",
   ), pk=pk)
+  calendar_source = resolve_calendar_source(dimension.source_dataset)
   return render(request, "metadata/semantic/dimension_detail.html", {
     "dimension": dimension,
+    "calendar_source": calendar_source,
+    "calendar_issues": validate_calendar_dimension(dimension) if calendar_source.definitions else (),
     "key_components": dimension.key_components.select_related("target_column"),
     "attributes": dimension.attributes.select_related("target_column"),
     "hierarchies": dimension.hierarchies.prefetch_related("levels").order_by("name"),
@@ -1199,9 +1204,17 @@ class MetricTimeForm(forms.Form):
   def __init__(self, *args, node, **kwargs):
     super().__init__(*args, **kwargs)
     model = node.metric.semantic_model
-    relationships = model.relationships.filter(
-      dimension__calendar_definition__isnull=False,
-    ).order_by("role")
+    # The role's source already identifies its Calendar. Do not select by name,
+    # datatype, or a separately maintained association. Leave incomplete roles
+    # editable; the canonical time-context validator controls publication.
+    source_by_dimension = {}
+    role_ids = []
+    for relationship in model.relationships.select_related("dimension__source_dataset__target_schema"):
+      if relationship.dimension_id not in source_by_dimension:
+        source_by_dimension[relationship.dimension_id] = resolve_calendar_source(relationship.dimension.source_dataset)
+      if source_by_dimension[relationship.dimension_id].definition is not None:
+        role_ids.append(relationship.pk)
+    relationships = model.relationships.filter(pk__in=role_ids).order_by("role")
     self.fields["relationship"].queryset = relationships
     self.fields["hierarchy"].queryset = SemanticHierarchy.objects.filter(
       dimension__relationships__in=relationships,

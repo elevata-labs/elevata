@@ -38,7 +38,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
         <div class="form-check">{{ field }} <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label></div>
       {% else %}
         <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
-        {% if field.name == 'source_dataset' and not dimension %}<div class="form-text">Changing the dataset resets the key, label and attribute selections.</div>{% endif %}
+        {% if field.name == 'source_dataset' %}
+          {% if not dimension %}<div class="form-text">Changing the dataset resets the key, label and attribute selections.</div>{% endif %}
+          {% if form.calendar_source.definition %}<div class="form-text">Calendar Definition: {{ form.calendar_source.definition.name }}</div>
+          {% elif form.calendar_source.definitions %}<div class="text-warning small">This dataset has multiple Calendar sources. Calendar hierarchies and time intelligence require a single generated Calendar.</div>{% endif %}
+        {% endif %}
       {% endif %}
       {% if field.help_text and field.name != 'key_columns' and field.name != 'attribute_columns' %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
       {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}

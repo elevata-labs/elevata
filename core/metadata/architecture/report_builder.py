@@ -206,6 +206,7 @@ def _scoped_semantic_contract(
     row["key"] in dimension_keys or row["dataset"] in scope
   )]
   calendars = {row["calendar"] for row in dimensions if row.get("calendar")}
+  calendars.update(key for row in dimensions for key in row.get("calendar_candidates", ()))
   return tuple(row for row in rows if (
     row["kind"] == "grain" and row["dataset"] in scope
     or row["kind"] == "calendar" and (row["key"] in calendars or row["dataset"] in scope)

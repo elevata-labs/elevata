@@ -28,7 +28,7 @@ from metadata.models import (
   CalendarDefinition, DatasetGrain, DatasetGrainComponent,
   TargetColumn, TargetColumnInput, TargetDataset, TargetDatasetInput, TargetSchema,
 )
-from metadata.services.calendar_contracts import bind_calendar_dataset
+from metadata.services.calendar_contracts import bind_calendar_dataset, calendar_sources_queryset
 from metadata.generation.validators import (
   validate_or_raise, serving_clean_identifier, serving_normalize_identifier,
 )
@@ -50,9 +50,7 @@ def calendar_managed_layer(instance):
   if CalendarDefinition.objects.filter(generated_dataset_id=dataset.pk).exists():
     return "bizcore"
   if (dataset.target_schema.short_name == "serving" and
-      CalendarDefinition.objects.filter(
-        generated_dataset__downstream_input_links__target_dataset_id=dataset.pk,
-      ).exists()):
+      calendar_sources_queryset(dataset.pk).exists()):
     return "serving"
   return None
 
@@ -211,8 +209,6 @@ def calendar_delete_blockers(definition):
       blockers.append(f"{dataset.target_dataset_name} has additional modeling or ownership metadata.")
     if dataset != source and dataset.downstream_input_links.exists():
       blockers.append(f"{dataset.target_dataset_name} has downstream datasets.")
-  if definition.semantic_dimensions.exists():
-    blockers.append("This Calendar is referenced by a Semantic Dimension.")
   # Only automatically generated direct column projections can be removed here.
   source_columns = list(source.target_columns.order_by("ordinal_position", "pk"))
   publication_columns = list(publication.target_columns.order_by("ordinal_position", "pk"))

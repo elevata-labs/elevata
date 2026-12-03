@@ -23,7 +23,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% block title %}Calendars · elevata{% endblock %}
 {% block content %}
 <div class="d-flex justify-content-between align-items-start gap-3 mb-3">
-  <div><a class="small" href="{% url 'semantic_catalog' %}">Back to Semantic Catalog</a><h1 class="h4 mt-2">Calendars</h1><p class="text-muted small">Generated Calendar definitions and their datasets.</p></div>
+  <div><a class="small" href="{% url 'semantic_catalog' %}">Back to Semantic Catalog</a><h1 class="h4 mt-2">Calendar Definitions</h1><p class="text-muted small">Generated Calendar definitions and their datasets.</p></div>
   {% if can_create %}<a class="btn btn-sm btn-primary" href="{% url 'semantic_calendar_create' %}">New Calendar</a>{% endif %}
 </div>
 <div class="list-group">

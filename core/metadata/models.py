@@ -2799,11 +2799,6 @@ class SemanticDimension(AuditFields):
     related_name="semantic_dimension_labels",
     help_text="Optional field used to represent dimension members by a readable name or business identifier.",
   )
-  calendar_definition = models.ForeignKey(
-    "CalendarDefinition", on_delete=models.PROTECT, null=True, blank=True,
-    related_name="semantic_dimensions",
-    help_text="Explicit generated Calendar binding. A name or DATE type alone is not sufficient.",
-  )
   active = models.BooleanField(default=True)
   retired_at = models.DateTimeField(blank=True, null=True)
 

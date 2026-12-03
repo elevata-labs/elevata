@@ -136,13 +136,14 @@ def describe_time_context(context: SemanticMetricTimeContext) -> TimeContextPlan
 
 
 def validate_time_context_structure(context: SemanticMetricTimeContext) -> tuple[TimeContextIssue, ...]:
-  """Use for editing before Calendar binding is available; not a publication gate."""
+  """Use for editing before Calendar publication is complete; not a publication gate."""
   result = validate_time_context(context)
   # Draft editing may proceed while Calendar publication is incomplete.
   # Publication uses validate_time_context() without exclusions.
   calendar_codes = {
     'NO_CALENDAR', 'CALENDAR_NOT_READY', 'NOT_SERVING', 'INVALID_BIZCORE',
-    'SERVING_LINEAGE', 'CALENDAR_INACTIVE', 'CALENDAR_KIND', 'FISCAL_DISABLED',
+    'SERVING_LINEAGE', 'CALENDAR_INACTIVE', 'CALENDAR_GRAIN', 'CALENDAR_DIMENSION_KEY',
+    'CALENDAR_KIND', 'FISCAL_DISABLED',
     'CALENDAR_LEVELS', 'CALENDAR_LEVEL_KEY', 'CALENDAR_CARDINALITY',
     'CALENDAR_KEYS', 'TIME_PERIOD_UNSUPPORTED', 'ROLLING_PERIOD_INVALID',
   }

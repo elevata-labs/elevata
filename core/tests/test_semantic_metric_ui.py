@@ -31,3 +31,17 @@ class SemanticMetricUrlTests(SimpleTestCase):
     self.assertEqual(resolve(reverse("semantic_metric_detail", args=[2, 3])).url_name, 'semantic_metric_detail')
     self.assertEqual(resolve(reverse("semantic_metric_context_edit", args=[2, 3, 4])).url_name, 'semantic_metric_context_edit')
     self.assertEqual(resolve(reverse("semantic_metric_time_edit", args=[2, 3, 4])).url_name, 'semantic_metric_time_edit')
+
+
+class TimeContextPublicationTests(SimpleTestCase):
+  def test_incomplete_time_context_reports_issues_without_raising_type_error(self):
+    from metadata.models import SemanticMetricTimeContext
+    from metadata.services.semantic_validation import _ReportBuilder, _check_time_context
+
+    builder = _ReportBuilder()
+    _check_time_context(builder, SemanticMetricTimeContext())
+    report = builder.result()
+    self.assertFalse(report.valid)
+    self.assertEqual({issue.code for issue in report.issues}, {
+      "TIME_METRIC_REFERENCE_REQUIRED", "TIME_RELATIONSHIP_REQUIRED", "TIME_HIERARCHY_REQUIRED",
+    })

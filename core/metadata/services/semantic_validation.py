@@ -34,7 +34,7 @@ from metadata.services.semantic_derived_metrics import validate_derived_metric
 from metadata.services.semantic_context import validate_context_override
 from metadata.services.semantic_time import validate_time_context
 from metadata.services.calendar_contracts import (
-  validate_calendar_dimension, validate_calendar_hierarchy,
+  resolve_calendar_source, validate_calendar_dimension, validate_calendar_hierarchy,
   validate_calendar_relationship,
 )
 
@@ -114,7 +114,7 @@ def _check_dimension(builder, dimension):
       builder.add('DIMENSION_ATTRIBUTE_SOURCE', dimension,
         'A selected Dimension attribute is not an active source column.',
         'Remove or replace the affected attribute.')
-  if dimension.calendar_definition_id:
+  if resolve_calendar_source(dimension.source_dataset).definitions:
     builder.from_messages('CALENDAR_DIMENSION', dimension,
       (item.message for item in validate_calendar_dimension(dimension)),
       'Repair the Calendar definition or Serving lineage.')
@@ -178,18 +178,11 @@ def _check_metric(builder, metric):
   for behavior in metric.rollup_behaviors.all():
     builder.from_messages('METRIC_ROLLUP', behavior,
       validate_metric_rollup(behavior).issues,
-      'Choose a compatible Role or repair its Calendar binding.')
+      'Choose a compatible Role or repair its Calendar source contract.')
 
 
 def _check_time_context(builder, context):
-  from metadata.services.calendar_contracts import validate_calendar_hierarchy
-  binding_valid = (context.relationship_id is not None and
-    not validate_calendar_relationship(context.relationship))
-  hierarchy_valid = (context.hierarchy_id is not None and
-    not validate_calendar_hierarchy(context.hierarchy))
-  result = validate_time_context(context,
-    calendar_binding_verified=binding_valid,
-    calendar_hierarchy_verified=hierarchy_valid)
+  result = validate_time_context(context)
   for issue in result.issues:
     builder.add(f'TIME_{issue.code}', context, issue.message,
       'Choose a verified Calendar Role, hierarchy and compatible period strategy.')
@@ -222,7 +215,7 @@ def validate_semantic_model_contract(model: SemanticModel) -> SemanticValidation
       'Repair Relationship cardinality or the complete Fact-to-Dimension key mapping.')
     if relationship.dimension_id not in dimensions:
       dimensions[relationship.dimension_id] = relationship.dimension
-    if relationship.dimension.calendar_definition_id:
+    if resolve_calendar_source(relationship.dimension.source_dataset).definitions:
       builder.from_messages('CALENDAR_ROLE', relationship,
         (item.message for item in validate_calendar_relationship(relationship)),
         'Repair the Calendar relationship key and cardinality.')

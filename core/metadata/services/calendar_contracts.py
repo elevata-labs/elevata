@@ -55,36 +55,131 @@ class CalendarIssue:
   message: str
 
 
-def validate_calendar_dimension(dimension: SemanticDimension) -> tuple[CalendarIssue, ...]:
+@dataclass(frozen=True)
+class CalendarSource:
+  """Existing Calendar ownership, not a second persisted association."""
+  definitions: tuple[CalendarDefinition, ...] = ()
+
+  @property
+  def definition(self) -> CalendarDefinition | None:
+    return self.definitions[0] if len(self.definitions) == 1 else None
+
+
+def calendar_sources_queryset(dataset_id):
+  """The existing direct Calendar ownership relation, also used by CRUD guards."""
+  return CalendarDefinition.objects.filter(
+    generated_dataset__downstream_input_links__target_dataset_id=dataset_id,
+  )
+
+
+def resolve_calendar_source(dataset: TargetDataset | None) -> CalendarSource:
+  """Follow existing direct inputs, including retained inactive lineage.
+
+  Ownership is independent of readiness. Inactive or ambiguous sources must
+  remain visible to validation, rather than silently becoming ordinary Dimensions.
+  """
+  if dataset is None or not dataset.pk or dataset.target_schema.short_name != 'serving':
+    return CalendarSource()
+  definitions = calendar_sources_queryset(dataset.pk).using(dataset._state.db).select_related(
+    'generated_dataset__target_schema',
+  ).distinct().order_by('pk')
+  return CalendarSource(tuple(definitions))
+
+
+def calendar_dependent_dimensions(definition: CalendarDefinition, *, using=None):
+  """Follow retained ownership links in the reverse direction for deletion safety."""
+  dimensions = SemanticDimension.objects.using(using or definition._state.db)
+  if not definition.generated_dataset_id:
+    return dimensions.none()
+  return dimensions.filter(
+    source_dataset__input_links__upstream_target_dataset_id=definition.generated_dataset_id,
+  ).distinct()
+
+
+def _is_calendar_field(dimension: SemanticDimension, definition: CalendarDefinition,
+    column, source_names: tuple[str, ...]) -> bool:
+  """Require one unchanged active projection of an owned generated field."""
+  if (not source_names or column.target_dataset_id != dimension.source_dataset_id
+      or not column.active or column.nullable or column.portable_expression is not None
+      or column.surrogate_expression):
+    return False
+  links = list(column.input_links.filter(active=True).select_related('upstream_target_column')[:2])
+  if len(links) != 1 or links[0].portable_expression is not None:
+    return False
+  upstream = links[0].upstream_target_column
+  if upstream is None:
+    return False
+  expected_types = dict(CALENDAR_COLUMNS + (FISCAL_COLUMNS if definition.fiscal_enabled else ()))
+  return (
+    upstream.target_dataset_id == definition.generated_dataset_id
+    and upstream.target_column_name in source_names
+    and upstream.active and not upstream.nullable
+    and upstream.portable_expression is None and not upstream.surrogate_expression
+    and column.datatype == upstream.datatype == expected_types.get(upstream.target_column_name)
+  )
+
+
+def _confirmed_grain_columns(dataset: TargetDataset):
+  grain = getattr(dataset, 'grain_contract', None)
+  if grain is None or grain.status != 'confirmed':
+    return ()
+  return tuple(component.target_column for component in grain.components.select_related('target_column'))
+
+
+def _validate_calendar_dimension(dimension: SemanticDimension, source: CalendarSource) -> tuple[CalendarIssue, ...]:
   issues = []
-  if not dimension.calendar_definition_id:
-    return (CalendarIssue('NO_CALENDAR', 'Bind the Dimension to a generated Calendar definition.'),)
-  definition = dimension.calendar_definition
-  if not definition.active or not definition.generated_dataset_id:
-    issues.append(CalendarIssue('CALENDAR_NOT_READY', 'Activate the Calendar and bind its Bizcore Dimension dataset.'))
-  if dimension.source_dataset.target_schema.short_name != 'serving':
-    issues.append(CalendarIssue('NOT_SERVING', 'Calendar Dimension must publish a Serving dataset.'))
-  if definition.generated_dataset_id:
-    dataset = definition.generated_dataset
-    if dataset.target_schema.short_name != 'bizcore' or dataset.biz_entity_role != 'dimension':
-      issues.append(CalendarIssue('INVALID_BIZCORE', 'The Calendar source must be a Bizcore Dimension.'))
-    elif not TargetDatasetInput.objects.filter(
-        target_dataset_id=dimension.source_dataset_id,
-        upstream_target_dataset_id=dataset.pk, active=True,
-      ).exists():
-      issues.append(CalendarIssue('SERVING_LINEAGE', 'Publish the generated Bizcore Calendar through a direct active Serving input.'))
-  if not dimension.active or not dimension.source_dataset.active:
+  dataset = dimension.source_dataset
+  if dataset.target_schema.short_name != 'serving':
+    return (CalendarIssue('NOT_SERVING', 'Calendar Dimension must publish a Serving dataset.'),)
+  if not source.definitions:
+    return (CalendarIssue('NO_CALENDAR', 'Choose a Serving dataset published from a generated Calendar.'),)
+  definition = source.definition
+  if definition is None:
+    return (CalendarIssue('CALENDAR_SOURCE_AMBIGUOUS', 'The Serving dataset has multiple Calendar sources; use one generated Calendar.'),)
+  generated = definition.generated_dataset
+  if not definition.active or not generated.active:
+    issues.append(CalendarIssue('CALENDAR_NOT_READY', 'Activate the Calendar Definition and its generated Bizcore dataset.'))
+  if not dimension.active or not dataset.active:
     issues.append(CalendarIssue('CALENDAR_INACTIVE', 'Reactivate the Calendar Dimension and Serving dataset.'))
+  if generated.target_schema.short_name != 'bizcore' or generated.biz_entity_role != 'dimension':
+    issues.append(CalendarIssue('INVALID_BIZCORE', 'The Calendar source must be a Bizcore Dimension.'))
+  inputs = list(TargetDatasetInput.objects.filter(
+    target_dataset_id=dataset.pk, active=True,
+  ).values_list('upstream_target_dataset_id', flat=True)[:2])
+  if (inputs != [generated.pk] or dataset.combination_mode != 'single'
+      or dataset.query_root_id or dataset.query_head_id or dataset.joins.exists()):
+    issues.append(CalendarIssue('SERVING_LINEAGE', 'Publish the generated Bizcore Calendar through one direct active Serving input without additional query transformations.'))
+  source_grain = _confirmed_grain_columns(generated)
+  if (len(source_grain) != 1 or source_grain[0].target_dataset_id != generated.pk
+      or source_grain[0].target_column_name != 'calendar_date'
+      or not source_grain[0].active or source_grain[0].nullable
+      or source_grain[0].datatype != 'DATE' or source_grain[0].system_role != 'business_key'):
+    issues.append(CalendarIssue('CALENDAR_GRAIN', 'Confirm the generated Bizcore Calendar at daily Grain.'))
+  serving_grain = _confirmed_grain_columns(dataset)
+  date_keys = CALENDAR_PERIOD_SOURCE_KEYS['date']
+  if len(serving_grain) != 1 or not _is_calendar_field(dimension, definition, serving_grain[0], date_keys):
+    issues.append(CalendarIssue('CALENDAR_GRAIN', 'Confirm the Serving Calendar at daily Grain using its published Date or Calendar Code.'))
+  keys = list(dimension.key_components.select_related('target_column'))
+  if len(keys) != 1 or not _is_calendar_field(dimension, definition, keys[0].target_column, date_keys):
+    issues.append(CalendarIssue('CALENDAR_DIMENSION_KEY', 'Use the published Calendar Date or Calendar Code as the single Dimension key.'))
   return tuple(issues)
 
 
+def validate_calendar_dimension(dimension: SemanticDimension) -> tuple[CalendarIssue, ...]:
+  if not dimension.source_dataset_id:
+    return (CalendarIssue('NO_CALENDAR', 'Choose a Serving dataset published from a generated Calendar.'),)
+  return _validate_calendar_dimension(dimension, resolve_calendar_source(dimension.source_dataset))
+
+
 def validate_calendar_hierarchy(hierarchy: SemanticHierarchy) -> tuple[CalendarIssue, ...]:
-  issues = list(validate_calendar_dimension(hierarchy.dimension))
+  source = resolve_calendar_source(hierarchy.dimension.source_dataset)
+  definition = source.definition
+  issues = list(_validate_calendar_dimension(hierarchy.dimension, source))
   kind = hierarchy.calendar_kind
   if kind not in CALENDAR_PATHS:
     issues.append(CalendarIssue('CALENDAR_KIND', 'Select Gregorian, ISO Week or Fiscal as Calendar hierarchy kind.'))
     return tuple(issues)
-  if kind == 'fiscal' and hierarchy.dimension.calendar_definition_id and not hierarchy.dimension.calendar_definition.fiscal_enabled:
+  if kind == 'fiscal' and definition is not None and not definition.fiscal_enabled:
     issues.append(CalendarIssue('FISCAL_DISABLED', 'Enable Fiscal Calendar before using its hierarchy.'))
   levels = list(hierarchy.levels.order_by('ordinal_position', 'id'))
   expected = CALENDAR_PATHS[kind]
@@ -94,8 +189,8 @@ def validate_calendar_hierarchy(hierarchy: SemanticHierarchy) -> tuple[CalendarI
     keys = list(level.key_components.select_related('target_column'))
     if len(keys) != 1:
       issues.append(CalendarIssue('CALENDAR_LEVEL_KEY', f'Assign exactly one unique period key to Calendar level {level.name}.'))
-    elif hierarchy.dimension.calendar_definition_id and hierarchy.dimension.calendar_definition.generated_dataset_id:
-      if not _is_calendar_field(hierarchy.dimension, keys[0].target_column,
+    elif definition is not None:
+      if not _is_calendar_field(hierarchy.dimension, definition, keys[0].target_column,
           CALENDAR_PERIOD_SOURCE_KEYS.get(level.calendar_period, ())):
         issues.append(CalendarIssue(
           'CALENDAR_LEVEL_LINEAGE',
@@ -105,50 +200,28 @@ def validate_calendar_hierarchy(hierarchy: SemanticHierarchy) -> tuple[CalendarI
 
 
 def validate_calendar_relationship(relationship: SemanticRelationship) -> tuple[CalendarIssue, ...]:
-  issues = list(validate_calendar_dimension(relationship.dimension))
+  source = resolve_calendar_source(relationship.dimension.source_dataset)
+  definition = source.definition
+  issues = list(_validate_calendar_dimension(relationship.dimension, source))
   if relationship.cardinality not in {'n_to_1', '1_to_1'}:
     issues.append(CalendarIssue('CALENDAR_CARDINALITY', 'Calendar role requires a many-to-one or one-to-one Relationship.'))
   components = list(relationship.components.select_related('target_column'))
   if len(components) != 1:
     issues.append(CalendarIssue('CALENDAR_KEYS', 'Calendar Relationship requires one mapped Calendar date identifier.'))
-  elif relationship.dimension.calendar_definition_id and relationship.dimension.calendar_definition.generated_dataset_id:
-    if not _is_calendar_field(relationship.dimension, components[0].target_column, ('calendar_date', 'calendar_code')):
-      issues.append(CalendarIssue('CALENDAR_DATE_KEY', 'Map the Relationship to the published Calendar Date or Calendar Code.'))
+  elif definition is not None:
+    if (not _is_calendar_field(relationship.dimension, definition, components[0].target_column, CALENDAR_PERIOD_SOURCE_KEYS['date'])
+        or not relationship.dimension.key_components.filter(target_column_id=components[0].target_column_id).exists()):
+      issues.append(CalendarIssue('CALENDAR_DATE_KEY', 'Map the Relationship to the declared Calendar Dimension key (Date or Calendar Code).'))
   return tuple(issues)
-
-
-def _is_calendar_field(dimension: SemanticDimension, column, source_names: tuple[str, ...]) -> bool:
-  """Require direct architectural column lineage, never field-name inference."""
-  if not source_names or column.target_dataset_id != dimension.source_dataset_id:
-    return False
-  from metadata.models import TargetColumnInput
-  return TargetColumnInput.objects.filter(
-    target_column=column, active=True, portable_expression__isnull=True,
-    upstream_target_column__target_dataset_id=dimension.calendar_definition.generated_dataset_id,
-    upstream_target_column__target_column_name__in=source_names,
-  ).exists()
-
-
-@transaction.atomic
-def bind_calendar_dimension(*, dimension: SemanticDimension,
-    definition: CalendarDefinition) -> SemanticDimension:
-  """Bind to a verified existing Serving publication; never invent physical lineage."""
-  dimension = SemanticDimension.objects.select_for_update().get(pk=dimension.pk)
-  previous = dimension.calendar_definition
-  dimension.calendar_definition = definition
-  problems = validate_calendar_dimension(dimension)
-  if problems:
-    dimension.calendar_definition = previous
-    raise ValidationError([problem.message for problem in problems])
-  dimension.full_clean()
-  dimension.save(update_fields=['calendar_definition', 'updated_at'])
-  return dimension
 
 
 @transaction.atomic
 def bind_calendar_dataset(*, definition: CalendarDefinition,
     dataset: TargetDataset) -> CalendarDefinition:
   definition = CalendarDefinition.objects.select_for_update().get(pk=definition.pk)
+  if (definition.generated_dataset_id and definition.generated_dataset_id != dataset.pk
+      and calendar_dependent_dimensions(definition).exists()):
+    raise ValidationError('The generated Calendar dataset cannot be replaced while Semantic Dimensions depend on it.')
   definition.generated_dataset = dataset
   definition.full_clean()
   definition.save(update_fields=['generated_dataset', 'updated_at'])

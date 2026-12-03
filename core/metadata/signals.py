@@ -21,12 +21,14 @@ Contact: <https://github.com/elevata-labs/elevata>.
 """
 
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.db.models.signals import post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from crum import get_current_user
 from typing import Iterable
 
 from metadata.models import (
+  CalendarDefinition,
   TargetDataset,
   TargetColumn,
   QueryNode,
@@ -50,6 +52,14 @@ from metadata.services.query_contract_sync_trigger import (
 from metadata.transport_context import (
   metadata_artifact_reconstruction_active,
 )
+
+
+@receiver(pre_delete, sender=CalendarDefinition)
+def protect_calendar_semantic_dependents(sender, instance, using, **kwargs):
+  from metadata.services.calendar_contracts import calendar_dependent_dimensions
+  dependents = tuple(calendar_dependent_dimensions(instance, using=using))
+  if dependents:
+    raise ProtectedError('Cannot delete a Calendar Definition used by Semantic Dimensions.', dependents)
 
 
 def _merge_former_names(a, b):
