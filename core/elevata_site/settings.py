@@ -502,6 +502,8 @@ ELEVATA_CRUD = {
       "create_hidden": {
         "TargetDataset": ["handle_deletes", "historize", "manual_model"],
       },
+      # TargetDataset.handle_deletes is additionally gated by the configured
+      # merge context (can_author_merge_delete_policy); hiding it does not reset it.
       "schema_hidden": {
         "raw": {
           "TargetDataset": ["handle_deletes", "historize"],
@@ -510,7 +512,7 @@ ELEVATA_CRUD = {
           "TargetDataset": ["handle_deletes", "historize"],
         },
         "bizcore": {
-          "TargetDataset": ["handle_deletes", "historize", "manual_model"],
+          "TargetDataset": ["historize", "manual_model"],
         },
         "serving": {
           "TargetDataset": ["handle_deletes", "historize", "manual_model"],
@@ -906,7 +908,7 @@ ELEVATA_CRUD = {
             "default": "",
           },
           "label_map": {
-            "True": "Missing joins",
+            "True": "Incomplete or invalid joins",
             "False": "",
             "default": "",
           },

@@ -43,7 +43,10 @@ from metadata.models import (
 )
 
 from metadata.generation.target_generation_service import TargetGenerationService
-from metadata.services.query_contract_sync_trigger import trigger_query_contract_column_sync
+from metadata.services.query_contract_sync_trigger import (
+  deferred_query_contract_sync_suspended,
+  trigger_query_contract_column_sync,
+)
 from metadata.transport_context import (
   metadata_artifact_reconstruction_active,
 )
@@ -364,6 +367,13 @@ def _preserve_renamed_query_output_column(sender, instance, **kwargs):
   td = _td_from_instance(instance)
   if td is None:
     return
+  if isinstance(instance, QueryWindowColumn):
+    head = td.query_head or td.query_root
+    union = getattr(head, "union", None) if head and head.node_type == "union" else None
+    if union is not None and union.output_columns.filter(output_name__iexact=before).exists():
+      # A branch alias is not the identity of a separately declared UNION
+      # output. Reconciliation protects its mapping instead.
+      return
   from metadata.services.query_contract_column_sync import QueryContractColumnSyncService
   svc = QueryContractColumnSyncService()
   existing = list(TargetColumn.objects.filter(target_dataset=td))
@@ -418,7 +428,7 @@ def _trigger_query_sync(sender, instance, **kwargs):  # type: ignore
     return
 
   td = _td_from_instance(instance)
-  if td is None:
+  if td is None or deferred_query_contract_sync_suspended(td):
     return
   
   # Only datasets that allow query trees should sync query-derived TargetColumns.

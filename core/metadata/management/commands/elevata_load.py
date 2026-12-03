@@ -78,7 +78,11 @@ from metadata.rendering.load_sql import (
   format_load_run_summary,
   render_controlled_reference_member_sql_for_target,
 )
-from metadata.rendering.load_planner import LoadPlan, build_load_plan
+from metadata.rendering.load_planner import (
+  LoadPlan, build_load_plan, effective_merge_delete_enabled,
+)
+from metadata.services.bizcore_merge_runtime import prepare_bizcore_merge, resolve_bizcore_load_contract
+from metadata.services.atomic_merge import execute_atomic_merge, render_atomic_merge_preview
 from metadata.rendering.placeholders import resolve_delta_cutoff_for_source_dataset
 from metadata.intent.ingestion import resolve_ingest_mode
 from metadata.ingestion.connectors import ingest_raw_for_source_dataset
@@ -986,6 +990,23 @@ def _dataset_key_for_target_dataset(td) -> str:
     f"{getattr(getattr(td, 'target_schema', None), 'short_name', '?')}."
     f"{getattr(td, 'target_dataset_name', '?')}"
   )
+
+
+def _validate_controlled_merge_delete_policy(
+  *, execution_order, impact_decisions, expected_keys,
+) -> None:
+  """Reject a load whose effective merge delete scope differs from its preview."""
+  actual_keys = frozenset(
+    _dataset_key_for_target_dataset(td) for td in execution_order
+    if effective_merge_delete_enabled(
+      td,
+      impact_decision=(impact_decisions or {}).get(_dataset_key_for_target_dataset(td)),
+    )
+  )
+  if actual_keys != frozenset(expected_keys):
+    raise CommandError(
+      "Merge delete policy changed after execution preview. Refresh Architecture Control."
+    )
 
 
 def _resolve_execution_impact_decisions(
@@ -2097,6 +2118,25 @@ def run_single_target_dataset(
     load_plan=load_plan,
     impact_decision=impact_decision,
   )
+  atomic_merge_plan = None
+  atomic_source_sql = None
+  if td.target_schema.short_name == "bizcore" and getattr(td, "incremental_strategy", None) == "merge":
+    if load_plan.mode == "merge":
+      atomic_source_sql, atomic_merge_plan = prepare_bizcore_merge(td, dialect)
+      if bool(load_plan.handle_deletes) != atomic_merge_plan.delete_missing:
+        raise CommandError("Bizcore merge plan is inconsistent with the configured delete contract.")
+      if execute and (getattr(target_system_engine, "dialect_name", None) != atomic_merge_plan.dialect_name or
+          not any(getattr(target_system_engine, capability, False) is True for capability in
+                  ("supports_atomic_merge", "supports_native_merge", "supports_scripted_merge"))):
+        raise CommandError("Bizcore merge requires a matching supported execution engine.")
+      if execute and _looks_like_cross_system_sql(atomic_source_sql, td.target_schema.schema_name):
+        raise CommandError("Bizcore merge source references objects outside the allowed target schemas.")
+      if re.search(r"\{\{?\s*DELTA_CUTOFF\s*\}?\}", atomic_source_sql):
+        raise CommandError("Bizcore full-source merge does not support DELTA_CUTOFF.")
+    elif _execution_impact_forces_full_rebuild(td=td, impact_decision=impact_decision):
+      resolve_bizcore_load_contract(td)
+    else:
+      raise CommandError("Configured Bizcore merge cannot be replaced without an authorized full rebuild.")
   calendar_rebuild = bool(initialize_calendar or impact_decision == 'FULL_REBUILD')
   is_full_refresh = False if calendar_definition is not None else should_truncate_before_load(td, load_plan)
   did_materialization_provision = False
@@ -2550,6 +2590,8 @@ def run_single_target_dataset(
       f"-- Operation: {'Initialize/Rebuild' if calendar_rebuild else 'Extend/Retain'}\n"
       "-- DML is rendered by the target dialect at execution time."
     )
+  elif atomic_merge_plan is not None:
+    sql = render_atomic_merge_preview(dialect=dialect, plan=atomic_merge_plan)
   elif _execution_impact_forces_full_rebuild(
     td=td,
     impact_decision=impact_decision,
@@ -2660,7 +2702,7 @@ def run_single_target_dataset(
   # Guardrail: warn for stage that is fed directly from sources (no RAW)
   warn_if_stage_exec_without_raw(td)
 
-  if _looks_like_cross_system_sql(sql, td.target_schema.schema_name):
+  if _looks_like_cross_system_sql(atomic_source_sql if atomic_merge_plan is not None else sql, td.target_schema.schema_name):
     raise CommandError(
       "Execute mode currently supports target-only SQL. "
       "This dataset SQL appears to reference objects outside the allowed target schemas. "
@@ -2770,6 +2812,23 @@ def run_single_target_dataset(
       rows_affected = result.rows_inserted
       # Report physical DML length rather than the descriptive dry-run preview.
       sql_length = result.sql_length
+    elif atomic_merge_plan is not None:
+      bound_plan = replace(atomic_merge_plan, setup_sql=tuple(
+        apply_runtime_placeholders(stmt, dialect=dialect, load_run_id=load_run_id,
+          load_timestamp=exec_ts, delta_cutoff=delta_cutoff)
+        for stmt in atomic_merge_plan.setup_sql
+      ))
+      merge_timings = []
+      try:
+        rows_affected = execute_atomic_merge(
+          dialect=dialect, engine=target_system_engine, plan=bound_plan, timings=merge_timings,
+        )
+      finally:
+        if not no_print:
+          stdout.write("-- Atomic Merge Execution Timings (wall clock)")
+          for timing in merge_timings:
+            status = "ok" if timing.succeeded else "failed"
+            stdout.write(f"-- {timing.phase}: {timing.elapsed_ms:.1f} ms [{status}]")
     else:
       sql_exec = apply_runtime_placeholders(
         sql,
@@ -3090,6 +3149,7 @@ class Command(BaseCommand):
     "execution_impact_selection",
     "execution_outcome_collector",
     "expected_partial_load_root_keys",
+    "expected_merge_delete_dataset_keys",
   )
 
   help = (
@@ -3532,6 +3592,9 @@ class Command(BaseCommand):
       str(options.get("run_plan_path") or "").strip()
       or None
     )
+    expected_merge_delete_keys = options.get("expected_merge_delete_dataset_keys")
+    if expected_merge_delete_keys is not None:
+      expected_merge_delete_keys = frozenset(expected_merge_delete_keys)
     execution_impact_selection = options.get(
       "execution_impact_selection"
     )
@@ -3712,6 +3775,13 @@ class Command(BaseCommand):
         else internal_impact_decisions
       )
 
+      if expected_merge_delete_keys is not None:
+        _validate_controlled_merge_delete_policy(
+          execution_order=execution_order,
+          impact_decisions=impact_decisions,
+          expected_keys=expected_merge_delete_keys,
+        )
+
       # A rolling Calendar has a clock-derived required range. Architecture
       # identity alone cannot prove that its physical rows can be reused.
       # Respect immutable impact decisions; require re-planning, never silently
@@ -3812,7 +3882,7 @@ class Command(BaseCommand):
         delete_detection_enabled = (
           mode == "merge"
           and handle_deletes
-          and schema_short_local == "rawcore"
+          and schema_short_local in ("rawcore", "bizcore")
         )
 
         self.stdout.write(f"  mode           = {mode}")
@@ -3868,6 +3938,31 @@ class Command(BaseCommand):
             raise CommandError(
               "Execution plan is stale: metadata/contract changed after plan creation. "
               f"dataset={ds} expected_fingerprint={plan_fingerprint} current_fingerprint={current_fingerprint}"
+            )
+
+        if expected_merge_delete_keys is not None:
+          key = _dataset_key_for_target_dataset(target_dataset)
+          expected = key in expected_merge_delete_keys
+          effective = effective_merge_delete_enabled(
+            target_dataset, impact_decision=impact_decision,
+          )
+          if (use_db_fingerprint and target_dataset.target_schema.short_name in {"rawcore", "bizcore"}
+              and getattr(target_dataset, "incremental_strategy", None) == "merge"
+              and impact_decision != "FULL_REBUILD"):
+            current = TargetDataset.objects.select_related("target_schema").get(pk=target_dataset.pk)
+            current_effective = effective_merge_delete_enabled(current, impact_decision=impact_decision)
+          else:
+            current_effective = effective
+          planned_effective = effective
+          if load_plan_override is not None:
+            effective_plan = _apply_execution_impact_to_load_plan(
+              td=target_dataset, load_plan=load_plan_override,
+              impact_decision=impact_decision,
+            )
+            planned_effective = effective_plan.mode == "merge" and effective_plan.handle_deletes
+          if any(value != expected for value in (effective, current_effective, planned_effective)):
+            raise CommandError(
+              f"Merge delete policy changed for {key}. Refresh Architecture Control."
             )
 
         return run_single_target_dataset(

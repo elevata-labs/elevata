@@ -40,6 +40,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
     </div>
   {% endif %}
 
+  {% if scoped_query_owner_label %}
+    <div class="small text-muted mb-2">
+      Editing a shared query node owned by <strong>{{ scoped_query_owner_label }}</strong>.
+      Current modelling context: {{ scoped_parent_label }}.
+    </div>
+  {% endif %}
+
   <div class="d-flex align-items-center justify-content-between mb-3">
     <div class="d-flex align-items-center gap-2">
       <h1 class="h4 mb-0">{{ title }}</h1>
@@ -107,7 +114,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
       {% endif %}
       {% if scoped_parent_is_query_builder and scoped_query_dataset_pk %}
         <a
-          href="{% url 'targetdataset_query_builder' scoped_query_dataset_pk %}"
+          href="{{ scoped_parent_url }}"
           class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
           title="Back to Query Builder"
         >
@@ -139,7 +146,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
       <button
         class="btn btn-primary btn-sm d-flex align-items-center gap-1"
-        hx-get="{{ new_url }}"
+        hx-get="{{ new_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}"
         hx-target="#grid-body"
         hx-swap="afterbegin">
         <i class="bi bi-plus"></i>
@@ -169,6 +176,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
     <form method="get"
           class="row g-2 align-items-end mb-3 border rounded p-2 bg-light">
 
+      {% if request.query_builder_origin %}<input type="hidden" name="origin_dataset" value="{{ request.query_builder_origin.pk }}">{% endif %}
       {% for fcfg in auto_filter_cfgs %}
         {% with field_path=fcfg.field_path %}
         {% with param_name="filter__"|add:field_path %}
@@ -231,7 +239,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
       <div class="col-auto">
         <button class="btn btn-primary btn-sm" type="submit">Apply</button>
-        <a class="btn btn-outline-secondary btn-sm" href=".">Clear</a>
+        <a class="btn btn-outline-secondary btn-sm" href=".{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}">Clear</a>
       </div>
 
     </form>

@@ -21,6 +21,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 -->
 
 {% if ok %}
+  {% if notice %}<div class="alert alert-warning py-1 px-2 mb-2 small">{{ notice }}</div>{% endif %}
   <div class="alert alert-sql py-1 px-2 mb-0 small">
     <pre class="mb-0" style="white-space: pre-wrap;">{{ sql }}</pre>
   </div>

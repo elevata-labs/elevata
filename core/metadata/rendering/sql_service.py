@@ -354,8 +354,13 @@ def _format_sql_tokens(tokens: list[str], *, indent: int = 0) -> list[str]:
       continue
 
     if inline_depth == 0 and upper in {"AND", "OR"} and clause in {"WHERE", "HAVING", "ON"}:
-      flush()
-      current = prefix(2 if clause == "ON" else 1) + upper
+      if clause == "ON" and upper == "AND" and current.strip():
+        append(upper)
+        flush()
+        current = prefix(2)
+      else:
+        flush()
+        current = prefix(2 if clause == "ON" else 1) + upper
       i += 1
       continue
 
@@ -431,6 +436,14 @@ def render_merge_sql(
   *,
   presentation: bool = True,
 ) -> str:
+  if presentation and getattr(getattr(dataset, "target_schema", None), "short_name", None) == "bizcore":
+    from metadata.services.bizcore_merge_runtime import prepare_bizcore_merge
+    _source, plan = prepare_bizcore_merge(dataset, dialect)
+    note = ("-- Design preview only; runtime uses a typed source snapshot and identity validation."
+            "\n-- Do not execute this preview as a load script.")
+    if plan.delete_missing:
+      note += "\n-- Runtime also enforces delete safety validation."
+    return note + "\n\n" + plan.design_sql
   canonical = _render_merge_sql(dataset, dialect)
   if not presentation:
     return canonical
@@ -445,7 +458,7 @@ def render_delete_detection_sql(
   presentation: bool = True,
 ) -> str:
   canonical = _render_delete_missing_rows_sql(dataset, dialect)
-  if not presentation:
+  if not presentation or getattr(getattr(dataset, "target_schema", None), "short_name", None) == "bizcore":
     return canonical
   presented = _to_presentation(canonical, policy=DEFAULT_PRESENTATION_POLICY)
   return beautify_sql(presented)
@@ -469,7 +482,9 @@ def render_preview_sql(
   """Render SQL for UI preview after validating the active query contract."""
   query_head = getattr(dataset, "query_head", None) or getattr(dataset, "query_root", None)
   if query_head is not None:
-    from metadata.generation.query_contract import infer_query_node_contract
+    from metadata.generation.query_contract import (
+      infer_query_node_contract, is_missing_union_mapping_issue, IncompleteUnionConfiguration,
+    )
     contract = infer_query_node_contract(query_head)
     errors = [
       str(issue)
@@ -477,6 +492,8 @@ def render_preview_sql(
       if str(issue or "").startswith("ERROR:")
     ]
     if errors:
+      if all(is_missing_union_mapping_issue(issue) for issue in errors):
+        raise IncompleteUnionConfiguration("; ".join(issue.removeprefix("ERROR: ") for issue in errors))
       raise ValueError("Query contract is invalid: " + "; ".join(errors))
   schema_short = getattr(getattr(dataset, "target_schema", None), "schema_short", None)
   name = getattr(dataset, "target_dataset_name", None)

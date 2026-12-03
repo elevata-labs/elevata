@@ -23,6 +23,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 import datetime
+from contextlib import contextmanager, suppress
 import re
 from decimal import Decimal
 from typing import Sequence, Any, Dict, Optional
@@ -61,6 +62,32 @@ class FabricWarehouseExecutionEngine(BaseExecutionEngine):
         f"Fabric Warehouse system '{system.short_name}' has no usable connection string in security."
       )
     self.conn_str = conn_str
+
+  supports_atomic_merge = True
+
+  @contextmanager
+  def atomic_merge_transaction(self, *, target_sql: str | None = None):
+    """Use one Fabric snapshot transaction for validation and target DML.
+
+    Fabric detects write conflicts at table level; this does not guarantee
+    exclusion of independent append-only writers.
+    """
+    conn = self._pyodbc.connect(self.conn_str, autocommit=False)
+    cursor = None
+    try:
+      cursor = conn.cursor()
+      yield cursor
+      conn.commit()
+    except BaseException:
+      with suppress(Exception):
+        conn.rollback()
+      raise
+    finally:
+      if cursor is not None:
+        with suppress(Exception):
+          cursor.close()
+      with suppress(Exception):
+        conn.close()
 
   def execute(self, sql: str) -> int | None:
     conn = self._pyodbc.connect(self.conn_str, autocommit=False)
@@ -182,7 +209,7 @@ class FabricWarehouseDialect(SqlDialect):
     return True
 
   def get_execution_engine(self, system) -> BaseExecutionEngine:
-    return FabricWarehouseExecutionEngine(system)
+    return self._bind_execution_engine(FabricWarehouseExecutionEngine(system))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier rendering
@@ -859,6 +886,29 @@ CREATE TABLE {target} (
       table_alias=table_alias,
       limit_style="top",
     )
+
+
+  def render_atomic_merge_snapshot(
+    self, *, target_sql, snapshot_name, source_select_sql, columns, snapshot_guard_column=None,
+  ):
+    """Create a session-local snapshot from the physical target column types."""
+    q = self.render_identifier
+    snapshot = q("#" + snapshot_name)
+    names, target_cols, source_cols = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column,
+      target_alias="t", source_alias="s",
+    )
+    # Avoid SQL Server lock hints: Fabric uses native snapshot isolation.
+    # A join prevents SELECT INTO from inheriting an identity property.
+    create = (
+      f"SELECT TOP (0) {target_cols} INTO {snapshot} FROM {target_sql} AS t "
+      "CROSS JOIN (SELECT 1 AS marker) AS x"
+    )
+    populate = (
+      f"INSERT INTO {snapshot} ({names})\n"
+      f"SELECT {source_cols} FROM (\n{source_select_sql}\n) AS s"
+    )
+    return snapshot, (create, populate), f"DROP TABLE {snapshot}"
 
 
   def render_merge_statement(

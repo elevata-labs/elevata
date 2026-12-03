@@ -184,8 +184,14 @@ class QueryContractColumnSyncService:
   def sync_for_dataset(self, td: TargetDataset) -> None:
     if td is None:
       return
+    # JOIN authoring can persist an incomplete definition. Never infer or
+    # reconcile the published columns from an incomplete JOIN structure.
+    if td.query_root_id and td.has_incomplete_joins:
+      return
 
-    contract_cols = self._infer_contract_cols(td)
+    from metadata.generation.window_fn_registry import window_authoring_projection
+    with window_authoring_projection():
+      contract_cols = self._infer_contract_cols(td)
     desired = [c for c in contract_cols if c.name]
 
     # Query authoring is multi-step. Operators such as AGGREGATE and UNION can

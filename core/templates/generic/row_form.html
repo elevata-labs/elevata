@@ -69,14 +69,11 @@ temporary <tr> in JS. -->
   <div data-elevata-form-wrapper>
     <form method="post"
           class="elevata-form elevata-form-inline"
-          data-elevata-refresh-url="{{ refresh_url }}"
-          hx-post="{{ form_post_url }}"
+          data-elevata-refresh-url="{{ refresh_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}"
+          hx-post="{{ form_post_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}"
           hx-target="{% if is_new %}#row-new{% else %}#row-{{ object.pk }}{% endif %}"
           hx-swap="outerHTML"
           hx-disabled-elt="button[type=submit]"
-          hx-on::after-swap="
-            document.getElementById('grid-feedback-inline')?.replaceChildren();
-          "
     >
       {% csrf_token %}
 
@@ -102,7 +99,7 @@ temporary <tr> in JS. -->
           We want to re-fetch the static row HTML via HTMX,
           not navigate away and not reload the page. -->
           <a class="btn btn-secondary btn-sm"
-            hx-get="{{ cancel_url }}"
+            hx-get="{{ cancel_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}"
             hx-target="#row-{{ object.pk }}"
             hx-swap="outerHTML"
             onclick="document.getElementById('grid-feedback-inline')?.replaceChildren();"

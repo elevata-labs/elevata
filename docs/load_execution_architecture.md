@@ -496,7 +496,13 @@ Schema review may include a previous-state dataset that has just been retired so
 
 Target-only execution is restricted to TargetDataset scopes. It supports focused iteration while keeping the default execution path lineage-aware.
 
-### 🧩 13.1 Architecture Execution Record
+### 🧩 13.1 Atomic Merge Execution Timings
+
+Bizcore merge execution reports wall-clock durations in the load output, including individual snapshot setup statements, identity and applicable delete safety checks, target DML, cleanup and total execution. Each measured phase reports its outcome; a failed validation still prevents target DML. The total includes connection/session and transaction overhead and is not an additional phase to sum with the individual durations.
+
+BigQuery runs the operation as a single server-side script and reports its elapsed time as a whole. These timings are client-observed durations, not warehouse CPU time or query-plan cost estimates. Controlled execution captures the same load output; timings are not a separate persistent metrics schema.
+
+### 🧩 13.2 Architecture Execution Record
 
 An Architecture Execution Record captures the audit context of a controlled UI execution.
 

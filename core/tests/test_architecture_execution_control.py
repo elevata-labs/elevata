@@ -547,3 +547,30 @@ def test_controlled_execution_passes_impact_selection_and_records_outcomes(
   assert store.saved_record.execution_outcomes == result.execution_outcomes
   assert "execution_impact_selection" not in result.command_options
   assert "execution_outcome_collector" not in result.command_options
+
+
+def test_controlled_execution_rejects_stale_displayed_preview(monkeypatch):
+  _patch_control_dependencies(monkeypatch)
+  def forbidden_runner(*args, **kwargs):
+    pytest.fail("A stale preview must not reach the load command")
+  with pytest.raises(execution_control.ArchitectureControlledExecutionError, match="Execution preview changed"):
+    execution_control.execute_architecture_control_scope(
+      ArchitectureControlScope.for_all(), expected_preview_fingerprint="stale-preview",
+      command_runner=forbidden_runner, record_store=FakeExecutionRecordStore(),
+    )
+
+
+def test_controlled_execution_passes_effective_delete_policy_to_runner(monkeypatch):
+  _patch_control_dependencies(monkeypatch)
+  preview = _preview(root_dataset_keys=("bizcore.Customer",), execution_dataset_keys=("bizcore.Customer",))
+  preview.merge_delete_dataset_keys = ("bizcore.Customer",)
+  monkeypatch.setattr(execution_control, "build_architecture_execution_preview", lambda *args, **kwargs: preview)
+  calls = []
+  def runner(*args, **options):
+    calls.append(options["expected_merge_delete_dataset_keys"])
+  result = execution_control.execute_architecture_control_scope(
+    ArchitectureControlScope.for_all(), expected_preview_fingerprint=preview.preview_fingerprint,
+    command_runner=runner, record_store=FakeExecutionRecordStore(),
+  )
+  assert result.succeeded
+  assert calls == [["bizcore.Customer"]]

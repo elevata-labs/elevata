@@ -319,13 +319,14 @@ def test_beautify_sql_formats_join_predicate_and_where_conditions():
   raw = (
     "SELECT a.id AS id, b.name AS name FROM alpha AS a "
     "LEFT JOIN beta AS b ON a.id = b.alpha_id "
+    "AND a.company_id = b.company_id AND a.kind = b.kind "
     "WHERE a.active = 1 AND b.deleted_at IS NULL"
   )
 
   formatted = sql_service_mod.beautify_sql(raw)
 
   assert "\n  LEFT JOIN beta AS b ON\n" in formatted
-  assert "\n    a.id = b.alpha_id\n" in formatted
+  assert "\n    a.id = b.alpha_id AND\n    a.company_id = b.company_id AND\n    a.kind = b.kind\n" in formatted
   assert "WHERE\n  a.active = 1\n  AND b.deleted_at IS NULL" in formatted
 
 

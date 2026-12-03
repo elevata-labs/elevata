@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, suppress
+
 import pyodbc
 
 import re
@@ -38,6 +40,33 @@ from metadata.rendering.dialects.keywords.mssql import RESERVED_KEYWORDS as MSSQ
 
 
 class MssqlExecutionEngine(BaseExecutionEngine):
+  supports_atomic_merge = True
+
+  def atomic_merge_rowcount(self, cursor) -> int | None:
+    count = getattr(cursor, "rowcount", None)
+    return count if isinstance(count, int) and count >= 0 else None
+
+  @contextmanager
+  def atomic_merge_transaction(self, *, target_sql: str | None = None):
+    """One connection and cursor; commit only after the entire merge succeeds."""
+    conn = pyodbc.connect(self.conn_str, autocommit=False)
+    cursor = None
+    try:
+      cursor = conn.cursor()
+      cursor.execute("SET XACT_ABORT ON; SET ANSI_WARNINGS ON;")
+      yield cursor
+      conn.commit()
+    except BaseException:
+      with suppress(Exception):
+        conn.rollback()
+      raise
+    finally:
+      if cursor is not None:
+        with suppress(Exception):
+          cursor.close()
+      with suppress(Exception):
+        conn.close()
+
   def __init__(self, system):
     conn_str = None
     if system.security:
@@ -158,7 +187,7 @@ class MssqlDialect(SqlDialect):
     return True
 
   def get_execution_engine(self, system):
-    return MssqlExecutionEngine(system)
+    return self._bind_execution_engine(MssqlExecutionEngine(system))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier & quoting
@@ -599,6 +628,30 @@ class MssqlDialect(SqlDialect):
       table_alias=table_alias,
       limit_style="top",
     )
+
+
+  def render_atomic_merge_snapshot(
+    self, *, target_sql, snapshot_name, source_select_sql, columns, snapshot_guard_column=None,
+  ):
+    # A table-scoped X lock protects even an empty target from concurrent
+    # inserts; HOLDLOCK retains the lock through transaction completion.
+    # SELECT INTO with a join intentionally does not copy an IDENTITY property.
+    q = self.render_identifier
+    snapshot = q("#" + snapshot_name)
+    names, target_cols, source_cols = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column,
+      target_alias="t", source_alias="s",
+    )
+    lock = f"SELECT TOP (1) 1 FROM {target_sql} WITH (TABLOCKX, HOLDLOCK)"
+    create = (
+      f"SELECT TOP (0) {target_cols} INTO {snapshot} FROM {target_sql} AS t "
+      "CROSS JOIN (SELECT 1 AS marker) AS x"
+    )
+    populate = (
+      f"INSERT INTO {snapshot} ({names})\n"
+      f"SELECT {source_cols} FROM (\n{source_select_sql}\n) AS s"
+    )
+    return snapshot, (lock, create, populate), f"DROP TABLE {snapshot}"
 
 
   def render_merge_statement(

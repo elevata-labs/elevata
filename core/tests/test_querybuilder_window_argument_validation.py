@@ -97,3 +97,25 @@ def test_window_sum_with_column_argument_is_valid():
   assert items[0].expr.name == "SUM"
   assert len(items[0].expr.args) == 1
   assert items[0].expr.args[0].column_name == "product_id"
+
+
+def test_incomplete_active_window_is_only_omitted_during_authoring():
+  from metadata.generation.window_fn_registry import window_authoring_projection
+  column = _window_column("ROW_NUMBER", "row_number", [])
+  node = _window_node(column)
+  with pytest.raises(ValueError, match="requires ORDER BY"):
+    _build_window_select_items(node, "u")
+  with window_authoring_projection():
+    assert _build_window_select_items(node, "u") == []
+  assert column.active
+  with pytest.raises(ValueError, match="requires ORDER BY"):
+    _build_window_select_items(node, "u")
+
+
+def test_required_frame_and_argument_guidance_uses_portable_contract():
+  from metadata.generation.window_fn_registry import window_column_issues
+  column = _window_column("FIRST_VALUE", "first_value", [])
+  issues = window_column_issues(column)
+  assert any("expects 1..1 args" in issue for issue in issues)
+  assert any("requires ORDER BY" in issue for issue in issues)
+  assert any("requires an explicit frame" in issue for issue in issues)

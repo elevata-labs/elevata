@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from threading import Lock
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Sequence
@@ -37,6 +39,10 @@ from metadata.ingestion.types_map import (
 )
 from metadata.materialization.logging import LOAD_RUN_LOG_REGISTRY
 from metadata.rendering.dialects.keywords.databricks import RESERVED_KEYWORDS as DATABRICKS_RESERVED_KEYWORDS
+
+
+_merge_locks = {}
+_merge_locks_guard = Lock()
 
 
 class DatabricksExecutionEngine(BaseExecutionEngine):
@@ -140,6 +146,22 @@ class DatabricksExecutionEngine(BaseExecutionEngine):
     self._catalog_applied = False
      
      
+  supports_native_merge = True
+
+  @contextmanager
+  def native_merge_session(self, *, target_sql: str):
+    """Coordinate cooperating writers in this process; Delta owns DML atomicity."""
+    key = (self.server_hostname.lower(), (self.catalog or "").lower(), target_sql.lower())
+    with _merge_locks_guard:
+      lock = _merge_locks.setdefault(key, Lock())
+    with lock:
+      try:
+        yield self._ensure_cursor()
+      except BaseException:
+        self.close()
+        raise
+
+
   def _load_connector(self):
     try:
       from databricks import sql as dbsql
@@ -432,7 +454,7 @@ class DatabricksDialect(SqlDialect):
     return True
 
   def get_execution_engine(self, system) -> BaseExecutionEngine:
-    return DatabricksExecutionEngine(system)
+    return self._bind_execution_engine(DatabricksExecutionEngine(system))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier rendering
@@ -742,6 +764,25 @@ class DatabricksDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 5. DML / load SQL primitives
   # ---------------------------------------------------------------------------
+  def render_atomic_merge_snapshot(
+    self, *, target_sql: str, snapshot_name: str, source_select_sql: str,
+    columns: tuple[str, ...], snapshot_guard_column: str | None = None,
+  ) -> tuple[str, tuple[str, ...], str]:
+    # Managed Delta staging table works without session-local temporary table
+    # support or catalog-managed multi-statement transactions.
+    schema, sep, _ = target_sql.rpartition(".")
+    if not sep:
+      raise ValueError("Databricks merge requires a schema-qualified target.")
+    snapshot = f"{schema}.{self.render_identifier(snapshot_name)}"
+    projected, target_cols, _ = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column,
+    )
+    create = f"CREATE TABLE {snapshot} USING DELTA AS SELECT {target_cols} FROM {target_sql} WHERE 1 = 0"
+    populate = (f"INSERT INTO {snapshot} ({projected}) "
+                f"SELECT {projected} FROM ({source_select_sql}) AS merge_source")
+    return snapshot, (create, populate), f"DROP TABLE IF EXISTS {snapshot}"
+
+
   def render_merge_statement(
     self,
     *,

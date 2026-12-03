@@ -34,7 +34,7 @@ from django.utils.html import escape
 from django.utils.translation import gettext_lazy as _
 from crum import get_current_user
 from generic import (
-  GenericCRUDView, htmx_oob_warning, is_active_bizcore_bk,
+  GenericCRUDView, htmx_oob_warning, clear_grid_feedback_on_success, is_active_bizcore_bk,
   generated_sk_row_ids, append_deleted_key_rows,
 )
 from metadata.generation.policies import (
@@ -43,7 +43,16 @@ from metadata.generation.policies import (
   query_tree_mutation_block_reason,
 )
 from metadata.generation.query_contract import infer_query_node_contract
-from metadata.services.query_contract_sync_trigger import trigger_query_contract_column_sync
+from metadata.services.query_contract_sync_trigger import (
+  trigger_query_contract_column_sync, deferred_query_contract_sync_suspended,
+)
+from metadata.services.query_output_contract_guard import (
+  evolve_query_output_contract, evolve_window_output_contract, evolve_aggregate_measure_contract,
+  preserving_query_mutation_block_reason, evolve_union_branch_contract,
+)
+from metadata.services.query_graph_mutation import (
+  QueryGraphMutationError, remove_unary_node, prune_detached_unary_chain,
+)
 from metadata.forms import TargetColumnForm
 from metadata.models import (
   # Target-side
@@ -389,7 +398,7 @@ def _maybe_trigger_query_contract_sync(instance):
     return
 
   td = _td_from_query_instance(instance)
-  if td is None:
+  if td is None or deferred_query_contract_sync_suspended(td):
     return
 
   actor = get_current_user()
@@ -482,6 +491,75 @@ class _ScopedChildView(GenericCRUDView):
   page_title_singular = None
 
 
+  window_contract_authoring = False
+  aggregate_measure_authoring = False
+  union_contract_authoring = False
+
+  def dispatch(self, request, *args, **kwargs):
+    if not (self.window_contract_authoring or self.aggregate_measure_authoring or self.union_contract_authoring) or not request.user.is_authenticated:
+      return super().dispatch(request, *args, **kwargs)
+    action = kwargs.get("action", self.action)
+    if request.method not in ("POST", "DELETE") or action not in (
+      "row_create", "row_edit", "row_update", "row_delete", "row_toggle", "edit",
+    ):
+      return super().dispatch(request, *args, **kwargs)
+    td = _get_query_builder_dataset(self.get_parent_object())
+    if td is None or not TargetDatasetInput.objects.filter(
+      upstream_target_dataset=td, active=True,
+    ).exists():
+      return super().dispatch(request, *args, **kwargs)
+    pk = kwargs.get("pk")
+    if pk and not self.get_queryset().filter(pk=pk).exists():
+      raise Http404("Object not found in this query scope.")
+    if action == "edit":
+      messages.error(request, "Use the inline editor to change this published query output.")
+      return redirect(self.get_success_url())
+    try:
+      guard = evolve_aggregate_measure_contract if self.aggregate_measure_authoring else evolve_window_output_contract
+      if self.union_contract_authoring:
+        parent = self.get_parent_object()
+        union = parent.union if isinstance(parent, QueryNode) else parent.union_node if isinstance(parent, QueryUnionBranch) else parent
+        branch_removal = self.model is QueryUnionBranch and action == "row_delete"
+        guard = lambda dataset, actor: evolve_union_branch_contract(
+          dataset, union.pk, actor=actor, allow_branch_removal=branch_removal,
+        )
+      created_branch_id = None
+      with guard(td, actor=request.user):
+        branch_create = self.model is QueryUnionBranch and action == "row_create"
+        before_branch_ids = set(self.get_queryset().values_list("pk", flat=True)) if branch_create else set()
+        self._guarded_union_mutation = self.union_contract_authoring
+        self._guarded_window_mutation = self.window_contract_authoring
+        self._guarded_aggregate_measure_mutation = self.aggregate_measure_authoring
+        try:
+          response = super().dispatch(request, *args, **kwargs)
+          if branch_create:
+            created_branch_id = self.get_queryset().exclude(pk__in=before_branch_ids).values_list("pk", flat=True).first()
+        finally:
+          self._guarded_union_mutation = False
+          self._guarded_window_mutation = False
+          self._guarded_aggregate_measure_mutation = False
+      if created_branch_id is not None:
+        branch = QueryUnionBranch.objects.get(pk=created_branch_id)
+        from metadata.services.union_reconciliation import assess_union_branch_reconciliation
+        report = assess_union_branch_reconciliation(branch)
+        missing = [item.output_name for item in report.assessments if item.status != "valid"]
+        if missing:
+          messages.warning(request, f"Branch {branch.ordinal_position} added. Complete mappings for: {', '.join(missing)}. Extend its projection in the Query Builder or configure mappings.")
+        else:
+          messages.success(request, f"Branch {branch.ordinal_position} added with complete mappings.")
+        if _is_htmx(request):
+          response = HttpResponse(status=204)
+          response["HX-Redirect"] = str(self.get_success_url())
+          return response
+        return redirect(self.get_success_url())
+      return response
+    except QueryGraphMutationError as exc:
+      if _is_htmx(request):
+        return htmx_oob_warning(escape(str(exc)))
+      messages.error(request, str(exc))
+      return redirect(self.get_success_url())
+
+
   def _guard_query_mutation_or_redirect(self, request):
     """
     Block create/edit/delete/toggle for query-scoped models if:
@@ -532,9 +610,24 @@ class _ScopedChildView(GenericCRUDView):
       messages.error(request, reason)
       return redirect("targetdataset_query_builder", td.pk)
 
+    # Window inline operations are guarded by the enclosing metadata transaction.
+    if (self.window_contract_authoring and not preserving_query_mutation_block_reason(td)
+        and (request.method == "GET" or getattr(self, "_guarded_window_mutation", False))):
+      return None
+
+    if (self.aggregate_measure_authoring and not preserving_query_mutation_block_reason(td)
+        and (request.method == "GET" or getattr(self, "_guarded_aggregate_measure_mutation", False))):
+      return None
+
+    if (self.union_contract_authoring and not preserving_query_mutation_block_reason(td)
+        and (request.method == "GET" or getattr(self, "_guarded_union_mutation", False))):
+      return None
+
     # Downstream restriction (contract safety)
     if not query_tree_mutations_allowed_for_dataset(td):
       reason = query_tree_mutation_block_reason(td)
+      if self.model in (QueryAggregateGroupKey, QueryAggregateNode):
+        reason = "Aggregate grouping defines the dataset grain and cannot be changed while downstream datasets depend on it."
       if _is_htmx(request):
         return htmx_oob_warning(reason)
       messages.error(request, reason)
@@ -723,11 +816,13 @@ class _ScopedChildView(GenericCRUDView):
           pass
 
         instance.save()
-        messages.success(request, _("Saved successfully."))
+        self._saved_successfully(request)
         return redirect(self.get_success_url())
     else:
-      data = request.GET if request.GET else None
-      form = FormClass(data=data, instance=obj)
+      data = request.GET.copy()
+      if self.model is QuerySelectNode:
+        data.pop("origin_dataset", None)
+      form = FormClass(data=data or None, instance=obj)
       self.apply_system_managed_locking(form, obj)
       form = self.enhance_form(form)
 
@@ -975,7 +1070,9 @@ class _ScopedChildView(GenericCRUDView):
         "parent_pk": self.get_parent_pk(),
       }
       ctx.update(self.get_row_context_extra(instance))
-      return render(request, "generic/row.html", ctx, status=200)
+      return clear_grid_feedback_on_success(
+        render(request, "generic/row.html", ctx, status=200),
+      )
 
     # form invalid -> show row_form again with errors, keep inline editor open
     ctx = {
@@ -1125,9 +1222,9 @@ class _ScopedChildView(GenericCRUDView):
           "parent_pk": self.get_parent_pk(),
         }
         ctx.update(self.get_row_context_extra(updated))
-        return append_deleted_key_rows(
+        return clear_grid_feedback_on_success(append_deleted_key_rows(
           render(request, "generic/row.html", ctx, status=200), key_ids,
-        )
+        ))
 
       # invalid -> send edit form with errors
       form = self._apply_autofocus(form)
@@ -1277,7 +1374,9 @@ class _ScopedChildView(GenericCRUDView):
       "meta": self.model._meta,
       "parent_pk": self.get_parent_pk(),
     }
-    return render(request, "generic/row.html", ctx, status=200)
+    return clear_grid_feedback_on_success(
+      render(request, "generic/row.html", ctx, status=200),
+    )
   
   def get_row_context_extra(self, instance):
     """Return model-specific context required when rendering one static scoped row."""
@@ -1318,6 +1417,12 @@ class TargetDatasetInputScopedView(_ScopedChildView):
   parent_model = TargetDataset
   route_name = "targetdatasetinput_list"
 
+  def enhance_form(self, form):
+    form = super().enhance_form(form)
+    self._remove_parent_fk_from_form(form)
+    self._bind_parent_on_instance(form.instance, self.get_parent_object())
+    return form
+
   def get_queryset(self):
     return (
       self.model.objects
@@ -1338,6 +1443,40 @@ class TargetDatasetInputScopedView(_ScopedChildView):
 
 class TargetColumnScopedView(_ScopedChildView):
   model = TargetColumn
+
+  def dispatch(self, request, *args, **kwargs):
+    action = kwargs.get("action", self.action)
+    if not request.user.is_authenticated:
+      return self.handle_no_permission()
+    if request.method not in ("POST", "DELETE") or action not in (
+      "row_create", "row_edit", "row_update", "row_delete", "row_toggle", "edit",
+    ):
+      return super().dispatch(request, *args, **kwargs)
+    td = self.get_parent_object()
+    if not (query_tree_allowed_for_dataset(td) and td.query_root_id and
+            TargetDatasetInput.objects.filter(upstream_target_dataset=td, active=True).exists()):
+      return super().dispatch(request, *args, **kwargs)
+    # Bind the protected transaction to the actual scoped row. Never allow
+    # a posted row identifier to mutate a column from another dataset.
+    pk = kwargs.get("pk")
+    if pk and not self.get_queryset().filter(pk=pk).exists():
+      raise Http404("Column not found in this dataset.")
+    # Full-page edit does not bind the parent in the generic scoped implementation.
+    # Use the scoped inline editor for a published custom query interface.
+    if action == "edit":
+      messages.error(request, "Use the inline column editor to change this published query output.")
+      return redirect(self.get_success_url())
+    # JOIN column evolution is guarded centrally, including Column Input CRUD.
+    if td.joins.exists():
+      return super().dispatch(request, *args, **kwargs)
+    try:
+      with evolve_query_output_contract(td, actor=request.user):
+        return super().dispatch(request, *args, **kwargs)
+    except QueryGraphMutationError as exc:
+      if _is_htmx(request):
+        return htmx_oob_warning(escape(str(exc)))
+      messages.error(request, str(exc))
+      return redirect(self.get_success_url())
 
   def _guard_query_mutation_or_redirect(self, request):
     if request.method == "POST" and self.action in ("row_create", "edit"):
@@ -1648,6 +1787,12 @@ class TargetDatasetJoinScopedView(_ScopedChildView):
   route_name = "targetdatasetjoin_list"
   detail_route_name = "targetdatasetjoin_detail_scoped"
 
+  def enhance_form(self, form):
+    form = super().enhance_form(form)
+    self._remove_parent_fk_from_form(form)
+    self._bind_parent_on_instance(form.instance, self.get_parent_object())
+    return form
+
   def get_queryset(self):
     return (
       self.model.objects
@@ -1701,6 +1846,25 @@ class TargetDatasetJoinPredicateScopedView(_ScopedChildView):
   model = TargetDatasetJoinPredicate
   parent_model = TargetDatasetJoin
   route_name = "targetdatasetjoinpredicate_list"
+
+  def dispatch(self, request, *args, **kwargs):
+    if not request.user.is_authenticated:
+      return self.handle_no_permission()
+    pk = kwargs.get("pk")
+    if pk and not self.get_queryset().filter(pk=pk).exists():
+      raise Http404("Predicate not found in this join.")
+    return super().dispatch(request, *args, **kwargs)
+
+  def enhance_form(self, form):
+    form = super().enhance_form(form)
+    # Bind the URL scope also for the full-page editor, not just inline CRUD.
+    self._remove_parent_fk_from_form(form)
+    self._bind_parent_on_instance(form.instance, self.get_parent_object())
+    if not form.is_bound and not form.instance.pk:
+      if "ordinal_position" in form.fields and "ordinal_position" not in form.initial:
+        highest = self.get_queryset().aggregate(max_position=Max("ordinal_position"))["max_position"]
+        form.initial["ordinal_position"] = int(highest or 0) + 1
+    return form
 
   def get_queryset(self):
     return (
@@ -1859,6 +2023,47 @@ class QuerySelectNodeScopedView(_ScopedChildView):
   def get_queryset(self):
     return self.model.objects.filter(node_id=self.get_parent_pk()).select_related("node").order_by("id")
 
+  def dispatch(self, request, *args, **kwargs):
+    # The origin is navigation only; parent scope and mutation guards still
+    # resolve the actual owner of the SELECT node.
+    request.query_builder_origin = None
+    raw = request.GET.get("origin_dataset", "")
+    if request.user.is_authenticated and raw.isascii() and raw.isdecimal() and len(raw) <= 18:
+      node = self.get_parent_object()
+      origin = TargetDataset.objects.filter(pk=int(raw)).first()
+      if origin is not None and node is not None and origin.pk != node.target_dataset_id:
+        from metadata.services.query_graph_mutation import _query_head, _reachable_node_ids
+        try:
+          if query_tree_allowed_for_dataset(origin) and node.pk in _reachable_node_ids(_query_head(origin)):
+            request.query_builder_origin = origin
+        except QueryGraphMutationError:
+          # An invalid graph must not prevent opening its scoped editor.
+          pass
+    return super().dispatch(request, *args, **kwargs)
+
+  def _apply_scoped_nav_context(self, ctx):
+    super()._apply_scoped_nav_context(ctx)
+    origin = getattr(getattr(self, "request", None), "query_builder_origin", None)
+    if origin is not None:
+      ctx["scoped_query_owner_label"] = ctx["scoped_parent_label"]
+      ctx["scoped_parent_label"] = str(origin)
+      ctx["scoped_parent_url"] = reverse("targetdataset_query_builder", args=[origin.pk])
+
+  def get_success_url(self):
+    url = str(super().get_success_url())
+    origin = getattr(getattr(self, "request", None), "query_builder_origin", None)
+    return f"{url}?origin_dataset={origin.pk}" if origin is not None else url
+
+  def row_delete(self, request, pk):
+    # A SELECT detail is required by the owning QueryNode. Remove the node
+    # through graph authoring instead of leaving an incomplete operator.
+    get_object_or_404(self.get_queryset(), pk=pk)
+    reason = "Select details belong to the Base select. Remove the query through the Query Builder instead."
+    if _is_htmx(request):
+      return htmx_oob_warning(reason)
+    messages.error(request, reason)
+    return redirect(self.get_success_url())
+
 
 class QueryAggregateNodeScopedView(_ScopedChildView):
   model = QueryAggregateNode
@@ -1898,6 +2103,7 @@ class QueryAggregateGroupKeyScopedView(_ScopedChildView):
   
 
 class QueryAggregateMeasureScopedView(_ScopedChildView):
+  aggregate_measure_authoring = True
   model = QueryAggregateMeasure
   parent_model = QueryAggregateNode
   route_name = "queryaggregatemeasure_list"
@@ -1934,6 +2140,7 @@ class QueryAggregateMeasureScopedView(_ScopedChildView):
   
 
 class OrderByExpressionScopedView(_ScopedChildView):
+  window_contract_authoring = True
   model = OrderByExpression
   parent_model = TargetDataset
   route_name = "orderbyexpression_list"
@@ -2003,6 +2210,7 @@ class OrderByExpressionScopedView(_ScopedChildView):
 
 
 class OrderByItemScopedView(_ScopedChildView):
+  window_contract_authoring = True
   model = OrderByItem
   parent_model = OrderByExpression
   route_name = "orderbyitem_list"
@@ -2027,6 +2235,17 @@ class OrderByItemScopedView(_ScopedChildView):
 
 
 class QueryUnionNodeScopedView(_ScopedChildView):
+  union_contract_authoring = True
+
+  def row_delete(self, request, pk):
+    if getattr(self, "_guarded_union_mutation", False):
+      return htmx_oob_warning("Remove UNION steps through the Query Builder.")
+    return super().row_delete(request, pk)
+
+  def row_create(self, request):
+    if getattr(self, "_guarded_union_mutation", False):
+      return htmx_oob_warning("Add UNION steps through the Query Builder.")
+    return super().row_create(request)
   model = QueryUnionNode
   parent_model = QueryNode
   route_name = "queryunionnode_list"
@@ -2039,6 +2258,7 @@ class QueryUnionNodeScopedView(_ScopedChildView):
 
 
 class QueryUnionOutputColumnScopedView(_ScopedChildView):
+  union_contract_authoring = True
   model = QueryUnionOutputColumn
   parent_model = QueryUnionNode
   route_name = "queryunionoutputcolumn_list"
@@ -2049,6 +2269,15 @@ class QueryUnionOutputColumnScopedView(_ScopedChildView):
   def get_queryset(self):
     return self.model.objects.filter(union_node_id=self.get_parent_pk()).order_by("ordinal_position", "id")
   
+  def enhance_form(self, form):
+    form = super().enhance_form(form)
+    if not form.is_bound and not form.instance.pk:
+      field = form.fields.get("ordinal_position")
+      if field is not None and not form.initial.get("ordinal_position") and not field.initial:
+        highest = self.get_queryset().aggregate(max_position=Max("ordinal_position"))["max_position"]
+        field.initial = int(highest or 0) + 1
+    return form
+
   def get_context_base(self, request):
     ctx = super().get_context_base(request)
     try:
@@ -2067,6 +2296,7 @@ class QueryUnionOutputColumnScopedView(_ScopedChildView):
 
 
 class QueryUnionBranchScopedView(_ScopedChildView):
+  union_contract_authoring = True
   model = QueryUnionBranch
   parent_model = QueryUnionNode
   route_name = "queryunionbranch_list"
@@ -2081,6 +2311,44 @@ class QueryUnionBranchScopedView(_ScopedChildView):
       .select_related("input_node", "input_node__target_dataset")
       .order_by("ordinal_position", "id")
     )
+
+  def row_delete(self, request, pk):
+    """Remove a UNION branch and its unused, locally owned unary steps."""
+    blocked = self._guard_query_mutation_or_redirect(request)
+    if blocked is not None:
+      return blocked
+    parent = self.get_parent_object()
+    td = _get_query_builder_dataset(parent)
+    try:
+      with transaction.atomic():
+        td = TargetDataset.objects.select_for_update().get(pk=td.pk)
+        branch = get_object_or_404(
+          QueryUnionBranch.objects.select_for_update(),
+          pk=pk, union_node_id=parent.pk,
+        )
+        input_node_id = branch.input_node_id
+        response = super().row_delete(request, pk)
+        # Generic CRUD reports some rejections in an HTTP 200 fragment.
+        if QueryUnionBranch.objects.filter(pk=pk).exists():
+          return response
+        removed = prune_detached_unary_chain(td, input_node_id)
+        notice = "UNION branch deleted."
+        if removed:
+          notice += f" Removed {removed} unused branch-local query step(s)."
+        transaction.on_commit(lambda: messages.success(request, notice))
+        url = str(self.get_success_url())
+        if _is_htmx(request):
+          response = HttpResponse(status=204)
+          response["HX-Redirect"] = url
+          return response
+        return redirect(url)
+    except QueryGraphMutationError as exc:
+      if getattr(self, "_guarded_union_mutation", False):
+        raise
+      if _is_htmx(request):
+        return htmx_oob_warning(escape(str(exc)))
+      messages.error(request, str(exc))
+      return redirect(self.get_success_url())
 
   def _mapping_counts_for_branches(self, branches, union_node):
     total_out = union_node.output_columns.count() if union_node else 0
@@ -2152,6 +2420,7 @@ class QueryUnionBranchScopedView(_ScopedChildView):
 
 
 class QueryUnionBranchMappingScopedView(_ScopedChildView):
+  union_contract_authoring = True
   model = QueryUnionBranchMapping
   parent_model = QueryUnionBranch
   route_name = "queryunionbranchmapping_list"
@@ -2200,7 +2469,9 @@ class QueryUnionBranchMappingScopedView(_ScopedChildView):
         infer_query_node_contract,
         union_branch_selectable_columns,
       )
-      contract = infer_query_node_contract(input_node)
+      from metadata.generation.window_fn_registry import window_authoring_projection
+      with window_authoring_projection():
+        contract = infer_query_node_contract(input_node)
       cols = union_branch_selectable_columns(parent, contract)
       for fname in ("input_column_name", "source_column_name"):
         if fname in form.fields:
@@ -2233,6 +2504,7 @@ class QueryWindowNodeScopedView(_ScopedChildView):
 
 
 class PartitionByExpressionScopedView(_ScopedChildView):
+  window_contract_authoring = True
   model = PartitionByExpression
   parent_model = TargetDataset
   route_name = "partitionbyexpression_list"
@@ -2300,6 +2572,7 @@ class PartitionByExpressionScopedView(_ScopedChildView):
 
 
 class PartitionByItemScopedView(_ScopedChildView):
+  window_contract_authoring = True
   model = PartitionByItem
   parent_model = PartitionByExpression
   route_name = "partitionbyitem_list"
@@ -2324,6 +2597,7 @@ class PartitionByItemScopedView(_ScopedChildView):
 
 
 class QueryWindowColumnScopedView(_ScopedChildView):
+  window_contract_authoring = True
   model = QueryWindowColumn
   parent_model = QueryWindowNode
   route_name = "querywindowcolumn_list"
@@ -2333,6 +2607,42 @@ class QueryWindowColumnScopedView(_ScopedChildView):
 
   def get_queryset(self):
     return self.model.objects.filter(window_node_id=self.get_parent_pk()).select_related("order_by", "partition_by").order_by("ordinal_position", "id")
+
+  def row_delete(self, request, pk):
+    """Remove an empty WINDOW step together with its last authored column."""
+    blocked = self._guard_query_mutation_or_redirect(request)
+    if blocked is not None:
+      return blocked
+    window = self.get_parent_object()
+    td = _get_query_builder_dataset(window)
+    try:
+      with transaction.atomic():
+        td = TargetDataset.objects.select_for_update().get(pk=td.pk)
+        window = QueryWindowNode.objects.select_for_update().get(pk=window.pk)
+        get_object_or_404(self.get_queryset(), pk=pk)
+        response = super().row_delete(request, pk)
+        # The generic editor can return an error fragment with HTTP 200.
+        # Only prune after the requested row has actually been removed.
+        if window.columns.filter(pk=pk).exists() or window.columns.exists():
+          return response
+        remove_unary_node(td, window.node)
+        trigger_query_contract_column_sync(td, actor=request.user)
+        transaction.on_commit(lambda: messages.success(
+          request, "Window column deleted. The empty Window node was removed automatically."
+        ))
+        url = reverse("targetdataset_query_builder", args=[td.pk])
+        if _is_htmx(request):
+          response = HttpResponse(status=204)
+          response["HX-Redirect"] = url
+          return response
+        return redirect(url)
+    except QueryGraphMutationError as exc:
+      if getattr(self, "_guarded_window_mutation", False):
+        raise
+      if _is_htmx(request):
+        return htmx_oob_warning(escape(str(exc)))
+      messages.error(request, str(exc))
+      return redirect(self.get_success_url())
 
   def enhance_form(self, form):
     """Scope reusable window definitions and explain the separate argument editor."""
@@ -2364,6 +2674,7 @@ class QueryWindowColumnScopedView(_ScopedChildView):
 
 
 class QueryWindowColumnArgScopedView(_ScopedChildView):
+  window_contract_authoring = True
   model = QueryWindowColumnArg
   parent_model = QueryWindowColumn
   route_name = "querywindowcolumnarg_list"

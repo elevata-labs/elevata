@@ -104,3 +104,24 @@ def test_boolean_parts_require_predicate_semantics():
 
   with pytest.raises(PortableExpressionError, match="boolean expression requires a predicate expression"):
     normalize_expression_contract(contract)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boolean_literal_preserves_type(value):
+  field = PortableExpressionFormField(predicate_only=True)
+  cleaned = field.clean(json.dumps(_contract({
+    "type": "comparison", "operator": "=",
+    "left": _column("default_member"),
+    "right": {"type": "literal", "value": value},
+  })))
+  assert cleaned["expression"]["right"]["value"] is value
+
+
+def test_unselected_boolean_literal_is_not_a_valid_contract():
+  field = PortableExpressionFormField(predicate_only=True)
+  with pytest.raises(ValidationError, match="missing keys: value"):
+    field.clean(json.dumps(_contract({
+      "type": "comparison", "operator": "=",
+      "left": _column("default_member"),
+      "right": {"type": "literal"},
+    })))

@@ -74,6 +74,19 @@ def htmx_oob_warning(message: str) -> HttpResponse:
   return resp
 
 
+def clear_grid_feedback_on_success(response: HttpResponse) -> HttpResponse:
+  """Clear only the shared inline CRUD warning after a successful mutation.
+
+  Use the same OOB target as htmx_oob_warning; the original form may be
+  removed by the row swap. Call only on successful mutation paths, never
+  merely because a response has HTTP status 200.
+  """
+  response.content += (
+    '<div id="grid-feedback-inline" hx-swap-oob="innerHTML"></div>'
+  ).encode(response.charset)
+  return response
+
+
 def is_active_bizcore_bk(column):
   """Identify a declared BK without treating other CRUD models as columns."""
   if column is None or column.__class__.__name__ != "TargetColumn":
@@ -227,9 +240,96 @@ class GenericCRUDView(LoginRequiredMixin, View):
   # Dispatch routing
   # --------------------------------------------------
   def dispatch(self, request, *args, **kwargs):
-    """Dispatch request by 'action' name."""
+    """Dispatch CRUD through the owning dataset contract where applicable."""
     self.action = kwargs.pop("action", self.action)
     pk = kwargs.get("pk")
+    model_name = self.model.__name__ if self.model is not None else ""
+    join_models = {"TargetDatasetInput", "TargetDatasetJoin", "TargetDatasetJoinPredicate"}
+    column_models = {"TargetColumn", "TargetColumnInput"}
+    guarded_action = (request.method in ("POST", "DELETE") and self.action in
+                      {"edit", "row_edit", "row_update", "row_create", "row_delete", "row_toggle"})
+    dataset_edit = model_name == "TargetDataset" and pk and self.action in {"edit", "row_edit", "row_update", "row_toggle"}
+    if guarded_action and (dataset_edit or model_name in join_models | column_models):
+      if not request.user.is_authenticated:
+        return self.handle_no_permission()
+      from metadata.models import TargetDataset, TargetColumn
+      from metadata.services.join_authoring_guard import preserve_join_definition_contract
+      from metadata.services.join_authoring_guard import has_join_consumers, evolve_join_column_contract
+      from contextlib import ExitStack
+      from metadata.services.query_graph_mutation import QueryGraphMutationError
+      from django.db import transaction
+      parent = self.get_parent_object() if kwargs.get("parent_pk") else None
+      if parent is not None and pk and not self.get_queryset().filter(pk=pk).exists():
+        raise Http404("Object not found in this dataset scope.")
+      if dataset_edit:
+        dataset = get_object_or_404(TargetDataset, pk=pk)
+      elif model_name in join_models:
+        if parent is None:
+          raise Http404("JOIN authoring requires a dataset scope.")
+        dataset = parent if isinstance(parent, TargetDataset) else parent.target_dataset
+      else:
+        dataset = None
+      try:
+        if dataset is not None:
+          self._join_definition_transaction = True
+          try:
+            with preserve_join_definition_contract(dataset, actor=request.user):
+              response = self._dispatch_action(request, pk)
+          finally:
+            self._join_definition_transaction = False
+          if getattr(self, "_join_definition_saved", False):
+            messages.success(request, _("Saved successfully."))
+          return response
+        # Do not let column edits invalidate a temporarily incomplete consumed
+        # definition. Resolve both current and proposed owners for global CRUD.
+        owners = set()
+        if parent is not None:
+          owners.add(parent.pk if isinstance(parent, TargetDataset) else parent.target_dataset_id)
+        else:
+          if pk:
+            obj = get_object_or_404(self.model, pk=pk)
+            column = obj if model_name == "TargetColumn" else obj.target_column
+            owners.add(column.target_dataset_id)
+          posted_parent = request.POST.get("target_dataset" if model_name == "TargetColumn" else "target_column")
+          if posted_parent and posted_parent.isdigit():
+            if model_name == "TargetColumn":
+              owners.add(int(posted_parent))
+            else:
+              owner = TargetColumn.objects.filter(pk=posted_parent).values_list("target_dataset_id", flat=True).first()
+              if owner:
+                owners.add(owner)
+        self._join_definition_transaction = True
+        try:
+          with transaction.atomic(), ExitStack() as guards:
+            for td in TargetDataset.objects.select_for_update().filter(pk__in=owners).order_by("pk"):
+              pending = td.has_incomplete_joins
+              joined = td.target_schema.short_name in {"bizcore", "serving"} and td.joins.exists()
+              if not (pending or joined) or not has_join_consumers(td):
+                continue
+              if pending:
+                raise QueryGraphMutationError("Complete the pending JOIN configuration before editing its output columns.")
+              guards.enter_context(evolve_join_column_contract(td, actor=request.user))
+            response = self._dispatch_action(request, pk)
+        finally:
+          self._join_definition_transaction = False
+        if getattr(self, "_join_definition_saved", False):
+          messages.success(request, _("Saved successfully."))
+        return response
+      except QueryGraphMutationError as exc:
+        if request.headers.get("HX-Request", "").lower() == "true":
+          return htmx_oob_warning(escape(str(exc)))
+        messages.error(request, str(exc))
+        return redirect(request.path if self.action == "edit" else self.get_success_url())
+    return self._dispatch_action(request, pk)
+
+  def _saved_successfully(self, request):
+    if getattr(self, "_join_definition_transaction", False):
+      self._join_definition_saved = True
+    else:
+      messages.success(request, _("Saved successfully."))
+
+  def _dispatch_action(self, request, pk):
+    """Route the selected CRUD action."""
 
     # Handle GET actions
     if request.method == "GET":
@@ -404,7 +504,10 @@ class GenericCRUDView(LoginRequiredMixin, View):
     schema_hidden_cfg = sysman_cfg_all.get("schema_hidden", {})
     schema_cfg = schema_hidden_cfg.get(schema_short_name, {})
     model_cfg = schema_cfg.get(self.model.__name__, [])
-    return set(model_cfg)
+    hidden = set(model_cfg)
+    if self.model.__name__ == "TargetDataset" and not instance.can_author_merge_delete_policy:
+      hidden.add("handle_deletes")
+    return hidden
 
 
   def get_schema_readonly_fields(self, instance):
@@ -680,6 +783,47 @@ class GenericCRUDView(LoginRequiredMixin, View):
       field.widget.attrs["readonly"] = True
       field.widget.attrs["disabled"] = True
 
+  def _apply_merge_delete_policy_visibility(self, form, instance, hidden, unavailable):
+    """Keep a dormant policy intact and validate a newly applicable policy on save."""
+    if (self.model.__name__ != "TargetDataset" or instance is None
+        or not instance.pk or "handle_deletes" not in form.fields or not form.is_bound):
+      return
+
+    from copy import copy
+    candidate = copy(instance)
+    # Only use submitted values for editable context fields. The actual model
+    # form still owns validation, including errors in these fields.
+    for name in ("target_schema", "incremental_strategy", "materialization_type", "active"):
+      field = form.fields.get(name)
+      if field is None or field.disabled or name in unavailable or name in hidden:
+        continue
+      try:
+        value = field.clean(field.widget.value_from_datadict(form.data, form.files, form.add_prefix(name)))
+      except ValidationError:
+        return
+      setattr(candidate, name, value)
+
+    if not candidate.can_author_merge_delete_policy:
+      hidden.add("handle_deletes")
+      return
+
+    # A context that previously hid the field did not submit a checkbox.
+    # Preserve the stored value on the first transition, then render the field
+    # on validation failure so an explicit retry can disable the policy.
+    if "handle_deletes" in hidden and "handle_deletes" not in unavailable:
+      hidden.remove("handle_deletes")
+      field = form.fields["handle_deletes"]
+      field.show_hidden_initial = True
+      if form.add_initial_prefix("handle_deletes") not in form.data:
+        data = form.data.copy()
+        name = form.add_prefix("handle_deletes")
+        if instance.handle_deletes:
+          data[name] = "on"
+        else:
+          data.pop(name, None)
+        form.data = data
+
+
   def apply_system_managed_locking(self, form, instance):
     """
     Apply read-only rules to the form:
@@ -695,17 +839,20 @@ class GenericCRUDView(LoginRequiredMixin, View):
       if instance is not None
       else self.get_create_hidden_fields()
     )
+    readonly_fields = self.get_schema_readonly_fields(instance)
+    locked_fields = self.get_system_managed_locked_fields(instance)
+    system_managed = self.is_instance_system_managed(instance)
+    unavailable = readonly_fields | (locked_fields if system_managed else set())
+    self._apply_merge_delete_policy_visibility(form, instance, hidden_fields, unavailable)
     for fname in hidden_fields:
       form.fields.pop(fname, None)
 
     # 2) Always-readonly fields for this schema/model
-    readonly_fields = self.get_schema_readonly_fields(instance)
     for fname in readonly_fields:
       self._disable_form_field(form, fname)
 
     # 3) System-managed locked fields (existing behavior)
-    locked_fields = self.get_system_managed_locked_fields(instance)
-    if self.is_instance_system_managed(instance):
+    if system_managed:
       for fname in locked_fields:
         self._disable_form_field(form, fname)
 
@@ -1265,7 +1412,7 @@ class GenericCRUDView(LoginRequiredMixin, View):
           if hasattr(form, "save_m2m"):
             form.save_m2m()
             self._audit_backfill_m2m(instance, user)
-          messages.success(request, _("Saved successfully."))
+          self._saved_successfully(request)
           return redirect(self.get_success_url())
 
     else:
@@ -1354,9 +1501,9 @@ class GenericCRUDView(LoginRequiredMixin, View):
             "model_class_name": self.model.__name__,
             "highlight": True,
           }
-          return append_deleted_key_rows(
+          return clear_grid_feedback_on_success(append_deleted_key_rows(
             render(request, "generic/row.html", context, status=200), key_ids,
-          )
+          ))
 
       # if form is NOT valid, we fall through to render the form with errors
     else:
@@ -1491,7 +1638,9 @@ class GenericCRUDView(LoginRequiredMixin, View):
         "highlight": True,
       }
       # 201 Created is fine, HTMX will swap just like 200
-      return render(request, "generic/row.html", context, status=201)
+      return clear_grid_feedback_on_success(
+        render(request, "generic/row.html", context, status=201),
+      )
 
     # invalid form -> re-render the form WITH ERRORS in create mode
     context = {
@@ -1516,7 +1665,10 @@ class GenericCRUDView(LoginRequiredMixin, View):
     obj_id = obj.pk
 
     # safety: block destructive changes if downstream depends on owning dataset
-    if _is_query_relevant_model(obj) and _has_downstream_dependents(obj):
+    if (_is_query_relevant_model(obj) and _has_downstream_dependents(obj)
+        and not getattr(self, "_guarded_window_mutation", False)
+        and not getattr(self, "_guarded_aggregate_measure_mutation", False)
+        and not getattr(self, "_guarded_union_mutation", False)):
       return htmx_oob_warning(
         "Cannot delete: downstream datasets depend on this (see Lineage). Remove downstream dependencies first."
       )
@@ -1629,7 +1781,9 @@ class GenericCRUDView(LoginRequiredMixin, View):
     try:
       obj.delete()
       html = f'<tr id="row-{obj_id}" hx-swap-oob="delete"></tr>'
-      return append_deleted_key_rows(HttpResponse(html, status=200), key_ids)
+      return clear_grid_feedback_on_success(
+        append_deleted_key_rows(HttpResponse(html, status=200), key_ids),
+      )
     except ValidationError as exc:
       return htmx_oob_warning(escape(" ".join(exc.messages)))
     except ProtectedError as e:
@@ -1657,7 +1811,7 @@ class GenericCRUDView(LoginRequiredMixin, View):
             # Retry after detaching the hist-mirror dependencies.
             obj.delete()
             html = f'<tr id="row-{obj_id}" hx-swap-oob="delete"></tr>'
-            return HttpResponse(html, status=200)
+            return clear_grid_feedback_on_success(HttpResponse(html, status=200))
       except Exception:
         pass
 
@@ -1737,7 +1891,9 @@ class GenericCRUDView(LoginRequiredMixin, View):
       "model_name": self.model._meta.model_name,
       "model_class_name": self.model.__name__,
     }
-    return render(request, "generic/row.html", context, status=200)
+    return clear_grid_feedback_on_success(
+      render(request, "generic/row.html", context, status=200),
+    )
 
   # ------------------------------------------------------------
   # Read-only detail view

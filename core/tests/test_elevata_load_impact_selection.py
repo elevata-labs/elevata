@@ -432,3 +432,21 @@ def test_execution_scope_uses_complete_run_plan_for_scheduler_step() -> None:
     "raw.a",
     "core.b",
   }
+
+
+def test_controlled_merge_delete_policy_rejects_changed_runtime_configuration():
+  td = _TargetDataset("bizcore.customer")
+  td.incremental_strategy = "merge"
+  td.handle_deletes = False
+  validate = elevata_load._validate_controlled_merge_delete_policy
+  decisions = {"bizcore.customer": "INCREMENTAL_EXECUTE"}
+  validate(execution_order=[td], impact_decisions=decisions, expected_keys=())
+  td.handle_deletes = True
+  with pytest.raises(CommandError, match="Merge delete policy changed"):
+    validate(execution_order=[td], impact_decisions=decisions, expected_keys=())
+  validate(execution_order=[td], impact_decisions=decisions, expected_keys=("bizcore.customer",))
+  td.handle_deletes = False
+  with pytest.raises(CommandError, match="Merge delete policy changed"):
+    validate(execution_order=[td], impact_decisions=decisions, expected_keys=("bizcore.customer",))
+  td.handle_deletes = True
+  validate(execution_order=[td], impact_decisions={"bizcore.customer": "FULL_REBUILD"}, expected_keys=())

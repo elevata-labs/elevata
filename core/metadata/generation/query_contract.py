@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Dict, Hashable, List, Optional, Set
 
@@ -30,6 +32,37 @@ from metadata.rendering.portable_expression import (
   PortableExpressionError,
   predicate_contract_to_ast,
 )
+
+# A scoped authoring projection can ignore only absent UNION mappings. The
+# ordinary contract and SQL rendering paths remain strict.
+_union_authoring_scope: ContextVar[frozenset[int] | None] = ContextVar(
+  "union_authoring_scope", default=frozenset(),
+)
+
+
+@contextmanager
+def union_authoring_projection(union_id=None):
+  current = _union_authoring_scope.get()
+  scope = None if union_id is None or current is None else current | {union_id}
+  token = _union_authoring_scope.set(scope)
+  try:
+    yield
+  finally:
+    _union_authoring_scope.reset(token)
+
+
+def union_authoring_enabled(union_id):
+  scope = _union_authoring_scope.get()
+  return scope is None or union_id in scope
+
+
+class IncompleteUnionConfiguration(ValueError):
+  """One or more UNION branches still need output mappings."""
+
+
+def is_missing_union_mapping_issue(issue):
+  return str(issue).startswith("ERROR: Union branch ") and " missing mappings for:" in str(issue)
+
 
 @dataclass(frozen=True)
 class ContractResult:
@@ -452,7 +485,8 @@ def _infer_node(
         extra = seen_out - expected
         if missing:
           miss_names = [c.output_name for c in out_cols if c.id in missing]
-          issues.append(f"ERROR: Union branch {b.id} missing mappings for: {', '.join(miss_names)}.")
+          severity = "WARN" if union_authoring_enabled(un.pk) else "ERROR"
+          issues.append(f"{severity}: Union branch {b.ordinal_position} missing mappings for: {', '.join(miss_names)}.")
         if extra:
           issues.append(f"ERROR: Union branch {b.id} has mappings to unknown output columns.")
 
@@ -496,7 +530,9 @@ def _infer_node(
       cols = list(inp.columns)  # passthrough
 
       existing = {c.lower() for c in cols}
-      for wc in w.columns.filter(active=True).order_by("ordinal_position", "id"):
+      from metadata.generation.window_fn_registry import projected_window_columns
+      selectable = query_node_selectable_input_columns(node, w.input_node, inp)
+      for wc in projected_window_columns(w, {name.lower() for name in selectable}):
         out_name = (wc.output_name or "").strip()
         if not out_name:
           issues.append("ERROR: Window column has empty output_name.")

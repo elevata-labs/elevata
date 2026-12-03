@@ -34,8 +34,13 @@ from metadata.generation.policies import (
   query_tree_allowed_for_dataset, allowed_query_node_types_for_dataset,
   allowed_function_kinds_for_dataset
 )
-from metadata.generation.query_contract import infer_query_node_contract
-from metadata.generation.window_fn_registry import get_window_fn_spec
+from metadata.generation.query_contract import (
+  infer_query_node_contract, query_node_selectable_input_columns,
+  union_branch_selectable_columns, union_authoring_enabled,
+)
+from metadata.generation.window_fn_registry import (
+  window_column_issues, window_authoring_enabled, _window_frame_boundary_position,
+)
 from metadata.rendering.expr import ColumnRef
 from metadata.rendering.portable_expression import (
   PortableExpressionError,
@@ -198,6 +203,14 @@ def validate_incremental_target_dataset(td: "TargetDataset") -> List[str]:
       f"incremental_strategy='merge' but effective materialization_type='{mat}' "
       f"(expected 'table')."
     )
+
+  if getattr(getattr(td, "target_schema", None), "short_name", None) == "bizcore":
+    from metadata.services.bizcore_merge_runtime import resolve_bizcore_load_contract
+    try:
+      resolve_bizcore_load_contract(td)
+    except (ValidationError, ValueError) as exc:
+      issues.extend(exc.messages if isinstance(exc, ValidationError) else [str(exc)])
+    return issues
 
   if not td.incremental_source:
     issues.append(
@@ -463,91 +476,16 @@ def validate_bizcore_target_dataset(td: "TargetDataset") -> List[str]:
 
 
 def validate_semantic_join_integrity(td: "TargetDataset") -> List[str]:
-  """
-  Validate join metadata integrity for semantic layers (bizcore + serving).
+  """Report the same structural JOIN requirements enforced by the SQL builder."""
+  if getattr(getattr(td, "target_schema", None), "short_name", None) not in {"bizcore", "serving"}:
+    return []
 
-  We treat BOTH bizcore and serving as correctness-critical:
-    - if multiple active upstream targets exist, joins must be defined
-    - non-cross joins must have predicates
-    - join chain must be connected (matches builder MVP constraint)
-    - all upstream inputs must be covered by the join tree
-
-  Returns human-readable issues prefixed with ERROR/WARN.
-  """
-  issues: List[str] = []
-
-  schema = getattr(td, "target_schema", None)
-  short_name = getattr(schema, "short_name", None)
-  if short_name not in {"bizcore", "serving"}:
-    return issues
-
-  severity = "ERROR"  # per your decision: serving must be correct as well
-
-  TargetDatasetInput = apps.get_model("metadata", "TargetDatasetInput")
-  TargetDatasetJoin = apps.get_model("metadata", "TargetDatasetJoin")
-
-  upstream_input_ids = list(
-    TargetDatasetInput.objects
-    .filter(
-      target_dataset=td,
-      active=True,
-      upstream_target_dataset__isnull=False,
-    )
-    .values_list("id", flat=True)
+  from metadata.generation.join_contract import assess_join_structure
+  inputs = td.input_links.filter(active=True, upstream_target_dataset__isnull=False).select_related(
+    "upstream_target_dataset",
   )
-
-  # 0 or 1 upstream target -> no joins required
-  if len(upstream_input_ids) <= 1:
-    return issues
-
-  joins = list(
-    TargetDatasetJoin.objects
-    .filter(target_dataset=td)
-    .select_related("left_input", "right_input")
-    .prefetch_related("predicates")
-    .order_by("join_order", "id")
-  )
-
-  if not joins:
-    issues.append(
-      f"{severity}: dataset has multiple active upstream targets but no join definitions."
-    )
-    return issues
-
-  # Predicates required unless CROSS; CROSS must not define predicates
-  for j in joins:
-    join_type = (j.join_type or "").strip().lower()
-    preds = list(j.predicates.all())
-
-    if join_type != "cross" and not preds:
-      issues.append(
-        f"{severity}: join_order={j.join_order} is '{join_type}' but has no predicates."
-      )
-
-    if join_type == "cross" and preds:
-      issues.append(
-        f"{severity}: join_order={j.join_order} is CROSS but defines predicates (must be empty)."
-      )
-
-  # Chain connectivity (MVP model: left side must already be part of join tree)
-  used_inputs: set[int] = {joins[0].left_input_id}
-  for j in joins:
-    if j.left_input_id not in used_inputs:
-      issues.append(
-        f"{severity}: join chain not connected at join_order={j.join_order} "
-        f"(left_input_id={j.left_input_id} not yet part of join tree)."
-      )
-    used_inputs.add(j.right_input_id)
-
-  # Coverage: every active upstream target input should appear in join tree
-  missing = [i for i in upstream_input_ids if i not in used_inputs]
-  if missing:
-    issues.append(
-      f"{severity}: not all active upstream inputs are covered by joins "
-      f"(missing TargetDatasetInput ids: {missing})."
-    )
-
-  return issues
+  joins = td.joins.prefetch_related("predicates").order_by("join_order", "id")
+  return [f"ERROR: {issue.message}" for issue in assess_join_structure(inputs, joins).issues]
 
 
 def validate_serving_friendly_names(td: "TargetDataset") -> List[str]:
@@ -800,13 +738,6 @@ def summarize_targetdataset_health(td: "TargetDataset") -> tuple[str, List[str]]
   mat_issues = validate_materialization_for_target(td)
   issues.extend(f"Materialization: WARN: {msg}" for msg in mat_issues)
 
-  # Query contract / governance (if query tree exists)
-  q_issues = validate_query_tree_integrity(td)
-  if q_issues:
-    issues.extend(f"Query: {m}" for m in q_issues)
-    if any("ERROR:" in m for m in q_issues):
-      has_error = True
-
   if not issues:
     level = "ok"
   else:
@@ -817,32 +748,14 @@ def summarize_targetdataset_health(td: "TargetDataset") -> tuple[str, List[str]]
 # ------------------------------------------------------------------------------
 # QueryTree validation (blocking correctness checks)
 # ------------------------------------------------------------------------------
-def _window_frame_boundary_position(boundary: str, offset: int | None) -> tuple[int, int]:
-  """Return a sortable logical position for a validated window-frame boundary."""
-  kind = (boundary or "").strip().upper()
-  if kind == "UNBOUNDED_PRECEDING":
-    return (-2, 0)
-  if kind == "PRECEDING":
-    value = int(offset or 0)
-    return (0, 0) if value == 0 else (-1, -value)
-  if kind == "CURRENT_ROW":
-    return (0, 0)
-  if kind == "FOLLOWING":
-    value = int(offset or 0)
-    return (0, 0) if value == 0 else (1, value)
-  if kind == "UNBOUNDED_FOLLOWING":
-    return (2, 0)
-  raise ValueError(f"Unsupported window frame boundary: {boundary!r}.")
-
-
-def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
+def validate_query_tree_integrity(td: "TargetDataset", *, query_node=None) -> List[str]:
   """
   Validate query graph definition attached to a TargetDataset (if present).
   Returns messages with 'ERROR:' (blocking) or 'WARN:' (advisory).
   """
   issues: List[Issue] = []
 
-  query_root = getattr(td, "query_root", None)
+  query_root = query_node or getattr(td, "query_head", None) or getattr(td, "query_root", None)
   if not query_root:
     return issues
 
@@ -931,7 +844,15 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
     mode = (getattr(agg, "mode", "") or "").strip().lower()
     group_keys = list(agg.group_keys.all().order_by("ordinal_position", "id"))
     measures = list(agg.measures.all().order_by("ordinal_position", "id"))
-    input_cols = _infer_output_cols(agg.input_node) if getattr(agg, "input_node", None) else set()
+    input_cols = set()
+    if getattr(agg, "input_node", None):
+      _infer_output_cols(agg.input_node)
+      input_contract = infer_query_node_contract(
+        agg.input_node, cache=contract_cache, visiting=contract_visiting,
+      )
+      input_cols = {name.lower() for name in query_node_selectable_input_columns(
+        node, agg.input_node, input_contract,
+      )}
 
     allowed_kinds = allowed_function_kinds_for_dataset(td)
 
@@ -1053,7 +974,7 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
     # Ensure output column names are unique (case-insensitive)
     seen_names: Set[str] = set()
     for oc in out_cols:
-      name = (getattr(oc, "name", "") or "").strip()
+      name = (getattr(oc, "output_name", "") or "").strip()
       if not name:
         issues.append(("error", f"Union node '{_node_label(node)}' has an empty output column name."))
         continue
@@ -1074,7 +995,7 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
         issues.append(("error", f"Union branch in '{_node_label(node)}' has no input_node."))
         continue
 
-      branch_cols = _infer_output_cols(b.input_node)
+      branch_cols = {name.lower() for name in union_branch_selectable_columns(b)}
 
       mappings = list(b.mappings.select_related("output_column").all())
       by_out: Dict[int, List[str]] = {}
@@ -1085,19 +1006,22 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
           issues.append(("error", f"Union branch {getattr(b,'id','?')} has mapping without output_column."))
           continue
         if not in_name:
-          issues.append(("error", f"Union branch {getattr(b,'id','?')} mapping for '{m.output_column.name}' has empty input_column_name."))
+          issues.append(("error", f"Union branch {getattr(b,'id','?')} mapping for '{m.output_column.output_name}' has empty input_column_name."))
           continue
-        if branch_cols and in_name.lower() not in branch_cols:
+        if in_name.lower() not in branch_cols:
           issues.append((
             "error",
-            f"Union branch {getattr(b,'id','?')} references missing input column '{in_name}' for output '{m.output_column.name}'."
+            f"Union branch {getattr(b,'id','?')} references missing input column '{in_name}' for output '{m.output_column.output_name}'."
           ))
         by_out.setdefault(int(oc_id), []).append(in_name)
 
       for oc in out_cols:
         hits = by_out.get(int(oc.id), [])
         if not hits:
-          issues.append(("error", f"Union branch {getattr(b,'id','?')} has no mapping for output column '{oc.output_name}'."))
+          # Only an absent mapping is an authoring state. An existing empty,
+          # stale or incompatible mapping remains a blocking error.
+          severity = "warning" if union_authoring_enabled(un.pk) else "error"
+          issues.append((severity, f"Union branch {b.ordinal_position} has no mapping for output column '{oc.output_name}'."))
         elif len(hits) > 1:
           issues.append(("error", f"Union branch {getattr(b,'id','?')} has multiple mappings for output column '{oc.output_name}'."))
 
@@ -1115,7 +1039,8 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
     if ntype == "select":
       # Ensure select details exist
       if not getattr(n, "select", None):
-        issues.append(("error", f"Select node '{_node_label(n)}' has no select details."))
+        owner = n.target_dataset.target_dataset_name
+        issues.append(("error", f"Select node '{_node_label(n)}' has no select details (dataset '{owner}', node #{nid})."))
     elif ntype == "aggregate":
       _validate_aggregate(n)
       agg = getattr(n, "aggregate", None)
@@ -1136,7 +1061,8 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
         if not getattr(flt, "input_node_id", None):
           issues.append(("error", f"Filter node '{_node_label(n)}' has no input_node."))
         else:
-          input_cols = _infer_output_cols(flt.input_node)
+          input_contract = infer_query_node_contract(flt.input_node)
+          input_cols = query_node_selectable_input_columns(n, flt.input_node, input_contract)
           by_lower = {name.lower(): name for name in input_cols}
 
           def _resolve_filter_column(name: str) -> ColumnRef:
@@ -1153,6 +1079,10 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
               column_resolver=_resolve_filter_column,
             )
           except (PortableExpressionError, ValueError) as exc:
+            # Inference and graph validation can report the same predicate error.
+            # Prefer the named graph node, but retain any distinct inference issues.
+            inferred_issue = ("error", f"ERROR: Filter node {n.id} has invalid predicate: {exc}")
+            issues[:] = [issue for issue in issues if issue != inferred_issue]
             issues.append(("error", f"Filter node '{_node_label(n)}' has invalid predicate: {exc}"))
 
           _walk(flt.input_node)
@@ -1164,122 +1094,20 @@ def validate_query_tree_integrity(td: "TargetDataset") -> List[str]:
       else:
         if not getattr(w, "input_node_id", None):
           issues.append(("error", f"Window node '{_node_label(n)}' has no input_node."))
-        input_cols = _infer_output_cols(w.input_node) if getattr(w, "input_node", None) else set()
+        input_cols = {name.lower() for name in query_node_selectable_input_columns(
+          n, w.input_node, infer_query_node_contract(w.input_node),
+        )} if getattr(w, "input_node", None) else set()
 
         cols = list(w.columns.filter(active=True).order_by("ordinal_position", "id"))
         if not cols:
-          issues.append(("error", f"Window node '{_node_label(n)}' has no window output columns."))
+          if w.columns.exists():
+            issues.append(("warning", f"Window node '{_node_label(n)}' has only inactive output columns."))
+          else:
+            issues.append(("warning", f"Window node '{_node_label(n)}' has no window output columns; input projection is preserved."))
 
         for c in cols:
-          out_name = (c.output_name or "").strip()
-          fn = (c.function or "").strip().upper()
-          if not out_name:
-            issues.append(("error", f"Window column in '{_node_label(n)}' has empty output_name."))
-            continue
-
-          spec = get_window_fn_spec(fn)
-          if not spec:
-            issues.append(("error", f"Unsupported window function '{fn}' (column '{out_name}')."))
-            _walk(w.input_node)
-            continue
-
-          args = list(c.args.all().order_by("ordinal_position", "id"))
-
-          if not (spec.min_args <= len(args) <= spec.max_args):
-            issues.append((
-              "error",
-              f"Window function {fn} expects {spec.min_args}..{spec.max_args} args, got {len(args)} (column '{out_name}')."
-            ))
-
-          # Validate positional arg types (where defined)
-          for idx, a in enumerate(args):
-            at = (a.arg_type or "").strip().lower()
-            if idx < len(spec.arg_schema):
-              allowed = spec.arg_schema[idx]
-              if at not in allowed:
-                issues.append((
-                  "error",
-                  f"Window function {fn} arg {idx+1} must be one of {allowed}, got '{at}' (column '{out_name}')."
-                ))
-
-            # extra numeric constraints
-            if fn == "NTILE" and at == "int" and a.int_value is not None and a.int_value <= 0:
-              issues.append(("error", f"Window function NTILE requires n > 0 (column '{out_name}')."))
-            if fn in ("LAG", "LEAD") and idx == 1 and at == "int" and a.int_value is not None and a.int_value < 0:
-              issues.append(("error", f"Window function {fn} offset must be >= 0 (column '{out_name}')."))
-
-            # Verify referenced columns exist in input projection
-            if at == "column":
-              nm = (a.column_name or "").strip()
-              if not nm:
-                issues.append(("error", f"Window function {fn} arg {idx+1} column name is empty (column '{out_name}')."))
-              elif input_cols and nm.lower() not in input_cols:
-                issues.append(("error", f"Window function {fn} arg references missing input column '{nm}' (used by '{out_name}')."))
-
-          if spec.requires_order_by and not c.order_by:
-            issues.append(("error", f"Window function {fn} requires ORDER BY (column '{out_name}')."))
-
-          if c.order_by:
-            items = list(c.order_by.items.all())
-            if not items:
-              issues.append(("error", f"Window column '{out_name}' references ORDER BY '{c.order_by.name}' with no items."))
-            for it in items:
-              nm = (it.input_column_name or "").strip()
-              if input_cols and nm.lower() not in input_cols:
-                issues.append(("error", f"ORDER BY '{c.order_by.name}' references missing input column '{nm}' (used by window column '{out_name}')."))
-          if c.partition_by:
-            items = list(c.partition_by.items.all())
-            if not items:
-              issues.append(("error", f"Window column '{out_name}' references PARTITION BY '{c.partition_by.name}' with no items."))
-            for it in items:
-              nm = (it.input_column_name or "").strip()
-              if input_cols and nm.lower() not in input_cols:
-                issues.append(("error", f"PARTITION BY '{c.partition_by.name}' references missing input column '{nm}' (used by window column '{out_name}')."))
-
-          frame_type = (getattr(c, "frame_type", "") or "").strip().upper()
-          frame_start = (getattr(c, "frame_start", "") or "").strip().upper()
-          frame_end = (getattr(c, "frame_end", "") or "").strip().upper()
-          start_offset = getattr(c, "frame_start_offset", None)
-          end_offset = getattr(c, "frame_end_offset", None)
-          frame_defined = bool(frame_type or frame_start or frame_end or start_offset is not None or end_offset is not None)
-
-          if frame_defined and not frame_type:
-            issues.append(("error", f"Window column '{out_name}' defines frame boundaries without a frame type."))
-          elif frame_type:
-            if not c.order_by:
-              issues.append(("error", f"Window column '{out_name}' defines an explicit frame but has no ORDER BY."))
-            if not frame_start or not frame_end:
-              issues.append(("error", f"Window column '{out_name}' explicit frame requires both start and end boundaries."))
-            if spec.frame_policy == "forbidden":
-              issues.append(("error", f"Window function {fn} does not accept an explicit frame in elevata."))
-            if frame_type == "RANGE" and (frame_start in {"PRECEDING", "FOLLOWING"} or frame_end in {"PRECEDING", "FOLLOWING"}):
-              issues.append(("error", f"Window column '{out_name}' uses RANGE with an offset boundary, which is not portable across supported platforms."))
-
-            for label, boundary, offset in (
-              ("start", frame_start, start_offset),
-              ("end", frame_end, end_offset),
-            ):
-              needs_offset = boundary in {"PRECEDING", "FOLLOWING"}
-              if needs_offset and offset is None:
-                issues.append(("error", f"Window column '{out_name}' frame {label} '{boundary}' requires an offset."))
-              if not needs_offset and offset is not None:
-                issues.append(("error", f"Window column '{out_name}' frame {label} offset is only valid for PRECEDING/FOLLOWING."))
-
-            if frame_start and frame_end:
-              try:
-                start_position = _window_frame_boundary_position(frame_start, start_offset)
-                end_position = _window_frame_boundary_position(frame_end, end_offset)
-              except ValueError as exc:
-                issues.append(("error", f"Window column '{out_name}' has invalid frame boundaries: {exc}"))
-              else:
-                if start_position > end_position:
-                  issues.append(("error", f"Window column '{out_name}' frame start must not be after its frame end."))
-
-          if spec.frame_policy == "required" and not frame_type:
-            issues.append(("error", f"Window function {fn} requires an explicit frame (column '{out_name}')."))
-          if fn in {"SUM", "AVG", "MIN", "MAX", "COUNT"} and c.order_by and not frame_type:
-            issues.append(("error", f"Ordered window aggregate {fn} requires an explicit frame (column '{out_name}')."))
-
+          if not window_authoring_enabled():
+            issues.extend(("error", message) for message in window_column_issues(c, input_cols))
         _walk(w.input_node)
     else:
       issues.append(("error", f"Unsupported query node type '{ntype}' in '{_node_label(n)}'."))

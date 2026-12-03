@@ -27,6 +27,10 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 {% block content %}
   <h1 class="h4 mb-3">{{ title }}</h1>
+  {% if scoped_query_owner_label %}
+    <p class="small text-muted">Editing a shared query node owned by <strong>{{ scoped_query_owner_label }}</strong>.
+      <a href="{{ scoped_parent_url }}">Back to {{ scoped_parent_label }}</a></p>
+  {% endif %}
 
   <form method="post" class="elevata-form" novalidate>
     {% csrf_token %}

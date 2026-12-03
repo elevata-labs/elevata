@@ -39,6 +39,7 @@ from metadata.execution.load_graph import (
   resolve_execution_order_all,
 )
 from metadata.models import TargetDataset
+from metadata.rendering.load_planner import effective_merge_delete_enabled
 
 
 ArchitectureExecutionGateStatus = Literal[
@@ -92,6 +93,7 @@ class ArchitectureExecutionPreviewStep:
   dataset_id: int
   dataset_key: str
   upstream_keys: tuple[str, ...]
+  merge_delete_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,6 +197,11 @@ class ArchitectureExecutionPreview:
   impact_plan_binding: ArchitectureExecutionImpactBinding | None = None
 
   @property
+  def merge_delete_dataset_keys(self) -> tuple[str, ...]:
+    """Return steps that will apply explicit merge delete detection."""
+    return tuple(step.dataset_key for step in self.steps if step.merge_delete_enabled)
+
+  @property
   def root_count(self) -> int:
     """
     Return the number of selected root datasets.
@@ -235,11 +242,24 @@ def build_architecture_execution_preview(
     execution_order=execution_order,
   )
 
+  impact_plan = getattr(context, "execution_impact_plan", None)
+  impact_decisions = {
+    item.dataset_key: getattr(item, "decision", None)
+    for item in getattr(impact_plan, "items", ())
+  }
+  merge_delete_keys = {
+    _dataset_key(td) for td in execution_order
+    if effective_merge_delete_enabled(
+      td, impact_decision=impact_decisions.get(_dataset_key(td)),
+    )
+  }
+
   steps = tuple(
     ArchitectureExecutionPreviewStep(
       dataset_id=step.dataset_id,
       dataset_key=step.dataset_key,
       upstream_keys=tuple(step.upstream_keys),
+      merge_delete_enabled=step.dataset_key in merge_delete_keys,
     )
     for step in plan.steps
   )
@@ -268,6 +288,7 @@ def build_architecture_execution_preview(
     "root_dataset_keys": list(root_dataset_keys),
     "execution_dataset_keys": list(execution_dataset_keys),
     "gate_status": gate.status,
+    **({"merge_delete_dataset_keys": sorted(merge_delete_keys)} if merge_delete_keys else {}),
     "execution_impact_plan": (
       impact_plan_binding.to_dict()
       if impact_plan_binding is not None else None

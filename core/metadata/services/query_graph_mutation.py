@@ -650,6 +650,74 @@ def remove_unary_node(td: TargetDataset, node: QueryNode) -> None:
 
 
 
+def prune_detached_unary_chain(td: TargetDataset, input_node_id: int) -> int:
+  """Remove only unreferenced unary steps owned by the removed branch's dataset.
+
+  Stop at shared query inputs, dataset anchors, foreign nodes and non-unary
+  operators. The caller removes the branch and validates its surviving graph
+  and published interface in the same metadata transaction.
+  """
+  from django.db.models import Q
+
+  removed = 0
+  with transaction.atomic():
+    td = TargetDataset.objects.select_for_update().get(pk=td.pk)
+    current_id = input_node_id
+    while current_id:
+      node = QueryNode.objects.select_for_update().get(pk=current_id)
+      if node.target_dataset_id != td.pk or node.node_type not in _UNARY_DETAILS:
+        break
+      if TargetDataset.objects.filter(Q(query_root_id=node.pk) | Q(query_head_id=node.pk)).exists():
+        break
+      if list_query_input_references(node):
+        break
+      previous_id = _unary_detail(node).input_node_id
+      node.delete()
+      removed += 1
+      current_id = previous_id
+  return removed
+
+
+def remove_passthrough_union_node(td: TargetDataset, node: QueryNode) -> None:
+  """Remove a UNION ALL that only forwards one input's complete projection."""
+  with transaction.atomic():
+    td, locked = _locked_context(td, node)
+    node = locked[node.pk]
+    _assert_owned_by(td, node)
+    union = _union_detail(node)
+    if node.pk not in _reachable_node_ids(_query_head(td)) or node.pk == td.query_root_id:
+      raise QueryGraphMutationError("The UNION must belong to the active query graph.")
+    branches = list(union.branches.select_for_update().all())
+    if union.mode != "union_all" or len(branches) != 1:
+      raise QueryGraphMutationError("Only a single-branch UNION ALL can be removed as a pass-through step.")
+    branch = branches[0]
+    previous = branch.input_node
+    if previous.target_dataset_id != td.pk:
+      raise QueryGraphMutationError("The UNION input must belong to this dataset.")
+    outputs = list(union.output_columns.order_by("ordinal_position", "id"))
+    contract = infer_query_node_contract(previous)
+    if [col.output_name for col in outputs] != list(contract.columns):
+      raise QueryGraphMutationError("Removing the UNION would change its output projection.")
+    mappings = dict(branch.mappings.values_list("output_column_id", "input_column_name"))
+    if mappings != {col.pk: col.output_name for col in outputs}:
+      raise QueryGraphMutationError("Removing the UNION would change its branch mappings.")
+    if _external_query_input_references(td, node):
+      raise QueryGraphMutationError("This UNION is used by another target dataset and cannot be removed.")
+    refs = _dataset_query_input_references(td, node)
+    if td.query_head_id == node.pk:
+      if refs:
+        raise QueryGraphMutationError("Query head has internal consumers; the query graph is inconsistent.")
+      td.query_head = previous
+      td.save(update_fields=["query_head", "updated_at", "updated_by"])
+    else:
+      if len(refs) != 1:
+        raise QueryGraphMutationError("Removing this UNION requires exactly one downstream query edge.")
+      _set_reference_input(refs[0], previous)
+    td.refresh_from_db(fields=["query_root", "query_head"])
+    _validate_dataset_graph(td)
+    node.delete()
+
+
 def move_unary_node_before(
   td: TargetDataset,
   node: QueryNode,

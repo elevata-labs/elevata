@@ -57,6 +57,8 @@ Portable value expressions support these semantic families:
 - literal value  
 - runtime value where the owning contract explicitly allows it  
 
+Boolean literals are selected explicitly as True or False in the portable expression editor. Numeric zero and one are not Boolean literals, even when a dialect renders them identically. An unfinished Boolean selection is not a valid expression contract.
+
 ### 🧩 Arithmetic
 
 - addition  

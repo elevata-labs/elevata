@@ -274,55 +274,76 @@ def _final_union_reason(target_dataset: TargetDataset) -> GrainAnalysisReason | 
   )
 
 
+def join_grain_change_reason(join) -> GrainAnalysisReason | None:
+  """Assess declared left-side grain impact of one dataset join.
+
+  No reason means the declared join semantics permit grain preservation;
+  it does not establish key coverage or actual right-side uniqueness.
+  This assessment is shared by dataset grain analysis and join authoring.
+  """
+  join_type = (join.join_type or "").lower().strip()
+  relationship_type = (join.relationship_type or "").lower().strip()
+
+  if join_type == "cross":
+    return GrainAnalysisReason(
+      code="cross_join_changes_multiplicity",
+      message=(
+        f"Join #{join.join_order} is a CROSS join. A Cartesian product changes row "
+        "multiplicity and requires a derived Grain suggestion or explicit review."
+      ),
+    )
+
+  if join_type in {"right", "full"}:
+    return GrainAnalysisReason(
+      code="join_can_introduce_right_rows",
+      message=(
+        f"Join #{join.join_order} uses {join_type.upper()} semantics and may introduce "
+        "right-side observations. Grain preservation cannot be proven from left-side "
+        "cardinality alone."
+      ),
+    )
+
+  if join_type not in {"left", "inner"}:
+    return GrainAnalysisReason(
+      code="join_type_unknown",
+      message=f"Join #{join.join_order} has no supported join type. Grain impact cannot be evaluated.",
+    )
+
+  if not relationship_type:
+    return GrainAnalysisReason(
+      code="join_cardinality_unknown",
+      message=(
+        f"Join #{join.join_order} has no declared relationship cardinality. Set n:1, 1:1, "
+        "1:n, or n:m so Grain impact can be evaluated deterministically."
+      ),
+    )
+
+  if relationship_type in {"1_to_n", "n_to_m"}:
+    return GrainAnalysisReason(
+      code="join_changes_multiplicity",
+      message=(
+        f"Join #{join.join_order} has relationship cardinality {relationship_type}. "
+        "The join can multiply left-side observations and therefore changes Grain."
+      ),
+    )
+
+  if relationship_type not in {"n_to_1", "1_to_1"}:
+    return GrainAnalysisReason(
+      code="join_cardinality_unknown",
+      message=f"Join #{join.join_order} has an unsupported relationship cardinality. Grain impact cannot be evaluated.",
+    )
+
+  return None
+
+
 def _grain_changing_join_reasons(
   target_dataset: TargetDataset,
 ) -> tuple[GrainAnalysisReason, ...]:
   reasons: list[GrainAnalysisReason] = []
-  joins = target_dataset.joins.all().order_by("join_order", "id")
-  for join in joins:
-    join_type = (join.join_type or "").lower().strip()
-    relationship_type = (join.relationship_type or "").lower().strip()
-
-    if join_type == "cross":
-      reasons.append(GrainAnalysisReason(
-        code="cross_join_changes_multiplicity",
-        message=(
-          f"Join #{join.join_order} is a CROSS join. A Cartesian product changes row "
-          "multiplicity and requires a derived Grain suggestion or explicit review."
-        ),
-      ))
-      continue
-
-    if join_type in {"right", "full"}:
-      reasons.append(GrainAnalysisReason(
-        code="join_can_introduce_right_rows",
-        message=(
-          f"Join #{join.join_order} uses {join_type.upper()} semantics and may introduce "
-          "right-side observations. Grain preservation cannot be proven from left-side "
-          "cardinality alone."
-        ),
-      ))
-      continue
-
-    if not relationship_type:
-      reasons.append(GrainAnalysisReason(
-        code="join_cardinality_unknown",
-        message=(
-          f"Join #{join.join_order} has no declared relationship cardinality. Set n:1, 1:1, "
-          "1:n, or n:m so Grain impact can be evaluated deterministically."
-        ),
-      ))
-      continue
-
-    if relationship_type in {"1_to_n", "n_to_m"}:
-      reasons.append(GrainAnalysisReason(
-        code="join_changes_multiplicity",
-        message=(
-          f"Join #{join.join_order} has relationship cardinality {relationship_type}. "
-          "The join can multiply left-side observations and therefore changes Grain."
-        ),
-      ))
-
+  for join in target_dataset.joins.all().order_by("join_order", "id"):
+    reason = join_grain_change_reason(join)
+    if reason is not None:
+      reasons.append(reason)
   return tuple(reasons)
 
 

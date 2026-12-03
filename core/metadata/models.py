@@ -768,8 +768,8 @@ class TargetDataset(AuditFields):
   )
   handle_deletes = models.BooleanField(default=False, 
     help_text=(
-      "Whether deletes in the source should be reflected in this dataset. "
-      "Only relevant for Rawcore merge-incremental datasets."
+      "Enables delete detection during merge loads. Full refreshes replace the current dataset independently of this setting. "
+      "Rawcore uses incremental delete detection; Bizcore requires a complete authoritative source projection and passes delete safety checks."
     )
   )
   historize = models.BooleanField(default=False,
@@ -909,6 +909,18 @@ class TargetDataset(AuditFields):
     return self.materialization_type or self.target_schema.default_materialization_type
   
   @property
+  def can_author_merge_delete_policy(self):
+    """Whether the configured delete policy applies to this authoring context."""
+    if not self.pk or self.incremental_strategy != "merge":
+      return False
+    layer = getattr(getattr(self, "target_schema", None), "short_name", None)
+    if layer not in {"rawcore", "bizcore"} or self.effective_materialization_type != "table":
+      return False
+    if layer == "rawcore":
+      return True
+    return bool(self.active and not self.is_system_managed and self.incremental_source_id is None)
+
+  @property
   def is_incremental(self):
     """
     Returns True if this dataset uses any incremental loading strategy.
@@ -955,66 +967,13 @@ class TargetDataset(AuditFields):
 
   @property
   def missing_join_inputs(self) -> list[str]:
-    """
-    Best-effort: if there are multiple active inputs but no active join defined,
-    list the non-base inputs that are effectively 'unjoined'.
-    """
-    # Joins are only meaningful for custom query logic layers (bizcore/serving).
-    try:
-      layer = getattr(getattr(self, "target_schema", None), "short_name", None)
-      if layer not in ("bizcore", "serving"):
-        return []
-    except Exception:
+    """Structural JOIN issues shown on dataset details and in the catalog."""
+    if getattr(getattr(self, "target_schema", None), "short_name", None) not in {"bizcore", "serving"}:
       return []
-
-    inputs = list(self._active_input_links_qs())
-    if len(inputs) <= 1:
-      return []
-
-    joins_qs = self._active_joins_qs()
-    try:
-      join_count = joins_qs.count()
-    except Exception:
-      join_count = len(list(joins_qs))
-
-    problems: list[str] = []
-
-    # Case A: no joins at all
-    if join_count == 0:
-      # Treat first input as "base", all others need to be joined somehow.
-      for link in inputs[1:]:
-        src = getattr(link, "source_dataset", None)
-        up = getattr(link, "upstream_target_dataset", None)
-        role = (getattr(link, "role", "") or "").strip()
-        name = ""
-        if up is not None:
-          name = getattr(up, "target_dataset_name", "") or str(up)
-        elif src is not None:
-          name = getattr(src, "dataset_name", "") or getattr(src, "name", "") or str(src)
-        else:
-          name = str(link)
-        label = f"{name}"
-        if role:
-          label = f"{label} ({role})"
-        problems.append(label)
-
-      return problems
-
-    # Case B: joins exist but some have no predicates (common “half configured” state)
-    try:
-      for j in joins_qs:
-        pred_qs = getattr(j, "predicates", None)
-        if pred_qs is None:
-          continue
-        pred_qs = pred_qs.all()
-        if hasattr(pred_qs.model, "active"):
-          pred_qs = pred_qs.filter(active=True)
-        if pred_qs.count() == 0:
-          problems.append(f"{str(j)} (no predicates)")
-    except Exception:
-      pass
-
-    return problems
+    from metadata.generation.join_contract import assess_join_structure
+    inputs = self._active_input_links_qs()
+    joins = self._active_joins_qs().prefetch_related("predicates")
+    return [issue.message for issue in assess_join_structure(inputs, joins).issues]
 
   @property
   def has_incomplete_joins(self) -> bool:
@@ -1515,15 +1474,12 @@ class QueryUnionOutputColumn(AuditFields):
 
   def __str__(self) -> str:
     name = (getattr(self, "output_name", "") or "").strip()
-    dt = getattr(self, "datatype", None)
     ordpos = getattr(self, "ordinal_position", None)
     bits = []
     if ordpos is not None:
       bits.append(f"#{ordpos}")
     if name:
       bits.append(name)
-    if dt:
-      bits.append(f": {dt}")
     return " ".join(bits) if bits else f"union_col#{self.pk}"
 
   def clean(self):
@@ -1698,6 +1654,31 @@ class PartitionByItem(AuditFields):
 # QueryWindowColumn
 # -------------------------------------------------------------------
 class QueryWindowColumn(AuditFields):
+  @property
+  def configuration_issues(self):
+    if not self.active:
+      return []
+    from metadata.generation.window_fn_registry import window_column_issues
+    from metadata.generation.query_contract import infer_query_node_contract, query_node_selectable_input_columns
+    window = self.window_node
+    contract = infer_query_node_contract(window.input_node)
+    names = query_node_selectable_input_columns(window.node, window.input_node, contract)
+    return window_column_issues(self, {name.lower() for name in names})
+
+  @property
+  def configuration_guidance(self):
+    from metadata.generation.window_fn_registry import get_window_fn_spec
+    spec = get_window_fn_spec(self.function)
+    if not spec:
+      return ""
+    arguments = ("No arguments required" if not spec.max_args else
+                 f"Arguments: {spec.min_args}–{spec.max_args}")
+    ordering = "ORDER BY required" if spec.requires_order_by else "ORDER BY optional"
+    frame = spec.frame_policy
+    if frame == "optional" and self.order_by_id:
+      frame = "required"
+    return f"{arguments} · {ordering} · PARTITION BY optional · Frame {frame}"
+
   window_node = models.ForeignKey(QueryWindowNode, on_delete=models.CASCADE, related_name="columns",
     help_text="Window operator this output column belongs to.",
   )
@@ -2218,6 +2199,12 @@ class TargetDatasetJoinPredicate(AuditFields):
         raise ValidationError({"right_expr": "BETWEEN requires right_expr (lower bound)."})
       if not (self.right_expr_2 and str(self.right_expr_2).strip()):
         raise ValidationError({"right_expr_2": "BETWEEN requires right_expr_2 (upper bound)."})
+
+    if self.join_id:
+      from metadata.generation.join_contract import authored_join_predicate_errors
+      errors = authored_join_predicate_errors(self)
+      if errors:
+        raise ValidationError(errors)
 
     return super().clean()
 

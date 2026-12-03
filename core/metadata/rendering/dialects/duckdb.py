@@ -22,6 +22,10 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from threading import Lock
+from weakref import WeakValueDictionary
 from typing import Any, Dict, Optional
 import re
 try:
@@ -35,6 +39,22 @@ from metadata.ingestion.types_map import (
 )
 from metadata.materialization.logging import LOAD_RUN_LOG_REGISTRY
 from metadata.rendering.dialects.keywords.duckdb import RESERVED_KEYWORDS as DUCKDB_RESERVED_KEYWORDS
+
+
+# Native DuckDB files admit a single writer process. Within that process,
+# concurrent appends need not conflict. Coordinate elevata merges by target.
+_merge_locks = WeakValueDictionary()
+_merge_locks_guard = Lock()
+
+
+def _merge_target_lock(database, target_sql):
+  key = (database, target_sql.casefold())
+  with _merge_locks_guard:
+    lock = _merge_locks.get(key)
+    if lock is None:
+      lock = Lock()
+      _merge_locks[key] = lock
+    return lock
 
 
 class DuckDbExecutionEngine(BaseExecutionEngine):
@@ -97,6 +117,40 @@ class DuckDbExecutionEngine(BaseExecutionEngine):
 
     self._database = db_path
     self._conn = None
+    self._connection_guard = Lock()
+
+  supports_atomic_merge = True
+
+  @contextmanager
+  def atomic_merge_transaction(self, *, target_sql: str | None = None):
+    """Native transaction with process-local coordination of elevata merges.
+
+    This does not exclude unrelated writers bypassing this merge path.
+    Native file locking and transaction conflicts remain DuckDB's responsibility.
+    """
+    if not target_sql:
+      raise ValueError("DuckDB atomic merge requires a target identifier.")
+    memory = self._database == ":memory:"
+    database = self if memory else str(Path(self._database).resolve())
+    with _merge_target_lock(database, target_sql):
+      # A duplicate cursor has its own transaction and shares an in-memory
+      # database with its parent. File databases use an independent connection.
+      if memory:
+        with self._connection_guard:
+          conn = self._get_conn().cursor()
+      else:
+        conn = duckdb.connect(self._database)
+      try:
+        conn.execute("BEGIN TRANSACTION")
+        try:
+          yield conn
+          conn.commit()
+        except BaseException:
+          with suppress(Exception):
+            conn.rollback()
+          raise
+      finally:
+        conn.close()
 
   def _get_conn(self):
     # Reuse one connection per engine instance to avoid DuckDB "different configuration"
@@ -200,7 +254,7 @@ class DuckDBDialect(SqlDialect):
     return True
 
   def get_execution_engine(self, system):
-    return DuckDbExecutionEngine(system)
+    return self._bind_execution_engine(DuckDbExecutionEngine(system))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier & quoting
@@ -320,6 +374,26 @@ class DuckDBDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 5. DML / load SQL primitives
   # ---------------------------------------------------------------------------
+  def render_atomic_merge_snapshot(
+    self, *, target_sql, snapshot_name, source_select_sql, columns, snapshot_guard_column=None,
+  ):
+    q = self.render_identifier
+    name = q(snapshot_name)
+    snapshot = f"temp.main.{name}"
+    names, target_cols, source_cols = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column, source_alias="s",
+    )
+    create = (
+      f"CREATE TEMP TABLE {name} AS "
+      f"SELECT {target_cols} FROM {target_sql} LIMIT 0"
+    )
+    populate = (
+      f"INSERT INTO {snapshot} ({names})\n"
+      f"SELECT {source_cols} FROM (\n{source_select_sql}\n) AS s"
+    )
+    return snapshot, (create, populate), f"DROP TABLE {snapshot}"
+
+
   def render_merge_statement(
     self,
     *,

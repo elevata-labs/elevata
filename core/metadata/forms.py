@@ -471,6 +471,34 @@ class TargetDatasetForm(forms.ModelForm):
     model = TargetDataset
     fields = "__all__"
 
+  def _post_clean(self):
+    super()._post_clean()
+    if self.errors:
+      return
+    dataset = self.instance
+    if (getattr(dataset.target_schema, "short_name", None) != "bizcore"
+        or not dataset.handle_deletes or not dataset.active
+        or dataset.incremental_strategy != "merge"
+        or dataset.effective_materialization_type != "table"):
+      return
+    from metadata.services.bizcore_merge_runtime import (
+      is_bizcore_delete_context, resolve_bizcore_load_contract,
+    )
+    def reject(message):
+      self.add_error("handle_deletes" if "handle_deletes" in self.fields else None, message)
+    if not is_bizcore_delete_context(dataset):
+      reject("Handle Deletes requires a saved active user-modeled Bizcore merge table without an incremental source.")
+      return
+    # The logical plan reads persisted lineage. Never certify a plan against
+    # relationships that are about to be replaced by form.save_m2m().
+    if "upstream_datasets" in self.changed_data or "target_schema" in self.changed_data:
+      reject("Disable Handle Deletes, save the changed source model, then enable Handle Deletes again.")
+      return
+    try:
+      resolve_bizcore_load_contract(dataset)
+    except (ValidationError, ValueError) as exc:
+      reject(exc if isinstance(exc, ValidationError) else str(exc))
+
   def clean_target_dataset_name(self):
     name = self.cleaned_data["target_dataset_name"]
 

@@ -378,6 +378,7 @@ def test_architecture_control_execute_emits_success_message(
     *,
     actor: str,
     no_deps: bool = False,
+    expected_preview_fingerprint: str | None = None,
   ):
     """
     Capture execution input and return a success result.
@@ -385,6 +386,7 @@ def test_architecture_control_execute_emits_success_message(
     calls["scope"] = scope
     calls["actor"] = actor
     calls["no_deps"] = no_deps
+    calls["expected_preview_fingerprint"] = expected_preview_fingerprint
     return SimpleNamespace(
       succeeded=True,
       message="Architecture execution completed for All datasets by Ilona.",
@@ -401,6 +403,7 @@ def test_architecture_control_execute_emits_success_message(
     "/architecture-control/execute/",
     data={
       "scope_mode": "all",
+      "preview_fingerprint": "preview-1",
     },
   )
   request.user = SimpleNamespace(email="", username="Ilona")
@@ -412,6 +415,7 @@ def test_architecture_control_execute_emits_success_message(
   assert calls["scope"].mode == "all"
   assert calls["actor"] == "Ilona"
   assert calls["no_deps"] is False
+  assert calls["expected_preview_fingerprint"] == "preview-1"
   assert emitted == [
     ("success", "Architecture execution completed for All datasets by Ilona."),
   ]
@@ -439,7 +443,7 @@ def test_architecture_control_execute_emits_error_message(
   monkeypatch.setattr(
     views,
     "execute_architecture_control_scope",
-    lambda scope, *, actor, no_deps=False: SimpleNamespace(
+    lambda scope, *, actor, no_deps=False, expected_preview_fingerprint=None: SimpleNamespace(
       succeeded=False,
       message="Execution failed.",
     ),
@@ -450,6 +454,7 @@ def test_architecture_control_execute_emits_error_message(
     "/architecture-control/execute/",
     data={
       "scope_mode": "all",
+      "preview_fingerprint": "preview-1",
     },
   )
   request.user = SimpleNamespace(email="", username="Ilona")
@@ -691,3 +696,18 @@ def test_architecture_execution_record_delete_old_emits_success_message(
   assert redirects == [
     "/architecture-control/?scope_mode=all#execution-history",
   ]
+
+
+def test_architecture_control_execute_requires_displayed_preview(monkeypatch):
+  emitted = _patch_messages(monkeypatch)
+  _patch_redirect(monkeypatch)
+  monkeypatch.setattr(views, "reverse", lambda name: "/architecture-control/")
+  def forbidden(*args, **kwargs):
+    raise AssertionError("Missing preview must not reach execution")
+  monkeypatch.setattr(views, "execute_architecture_control_scope", forbidden)
+  request = RequestFactory().post("/architecture-control/execute/", data={"scope_mode": "all"})
+  request.user = SimpleNamespace(email="", username="Ilona")
+  request.session = {}
+  response = _unwrap_view(views.architecture_control_execute)(request)
+  assert response.status_code == 302
+  assert emitted == [("error", "Execution preview is missing. Refresh Architecture Control before executing.")]

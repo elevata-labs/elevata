@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, suppress
+
 try:
   import  psycopg2
 except ModuleNotFoundError as e:
@@ -40,6 +42,29 @@ from metadata.rendering.dialects.keywords.postgres import RESERVED_KEYWORDS as P
 
 
 class PostgresExecutionEngine(BaseExecutionEngine):
+  supports_atomic_merge = True
+
+  @contextmanager
+  def atomic_merge_transaction(self, *, target_sql: str | None = None):
+    """One connection and cursor; commit only after the entire merge succeeds."""
+    conn = psycopg2.connect(self.conn_str)
+    cursor = None
+    try:
+      cursor = conn.cursor()
+      cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+      yield cursor
+      conn.commit()
+    except BaseException:
+      with suppress(Exception):
+        conn.rollback()
+      raise
+    finally:
+      if cursor is not None:
+        with suppress(Exception):
+          cursor.close()
+      with suppress(Exception):
+        conn.close()
+
   def __init__(self, system):
     conn_str = None
     if system.security:
@@ -127,7 +152,7 @@ class PostgresDialect(SqlDialect):
     return True
 
   def get_execution_engine(self, system):
-    return PostgresExecutionEngine(system)
+    return self._bind_execution_engine(PostgresExecutionEngine(system))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier & quoting
@@ -266,6 +291,44 @@ class PostgresDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 5. DML / load SQL primitives
   # ---------------------------------------------------------------------------
+  def render_atomic_merge_snapshot(
+    self, *, target_sql, snapshot_name, source_select_sql, columns, snapshot_guard_column=None,
+  ):
+    # Blocks competing DML and competing merge sessions, but not plain reads.
+    # READ COMMITTED ensures validation sees writes committed before the lock.
+    q = self.render_identifier
+    name = q(snapshot_name)
+    snapshot = f"pg_temp.{name}"
+    names, target_cols, source_cols = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column, source_alias="s",
+    )
+    lock = f"LOCK TABLE {target_sql} IN SHARE ROW EXCLUSIVE MODE"
+    create = (
+      f"CREATE TEMP TABLE {name} ON COMMIT DROP AS "
+      f"SELECT {target_cols} FROM {target_sql} WITH NO DATA"
+    )
+    populate = (
+      f"INSERT INTO {snapshot} ({names})\n"
+      f"SELECT {source_cols} FROM (\n{source_select_sql}\n) AS s"
+    )
+    return snapshot, (lock, create, populate), f"DROP TABLE {snapshot}"
+
+
+  def render_full_source_merge(self, *, target_fqn, source_select_sql, key_columns,
+                               update_columns, insert_columns, protected_flags):
+    """Synchronize inside the same transaction and target write lock."""
+    upsert = self.render_merge_statement(
+      target_fqn=target_fqn, source_select_sql=source_select_sql,
+      key_columns=key_columns, update_columns=update_columns, insert_columns=insert_columns,
+    )
+    q = self.render_identifier
+    on = " AND ".join(f"{q('t')}.{q(c)} = {q('s')}.{q(c)}" for c in key_columns)
+    eligible = self.render_merge_delete_eligibility(protected_flags=protected_flags)
+    return (f"{upsert}\n\nDELETE FROM {target_fqn} AS {q('t')}\n"
+            f"WHERE ({eligible}) AND NOT EXISTS (SELECT 1 FROM (\n"
+            f"{source_select_sql}\n) AS {q('s')} WHERE {on});")
+
+
   def render_merge_statement(
     self,
     *,

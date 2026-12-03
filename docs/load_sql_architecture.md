@@ -164,9 +164,9 @@ This guarantees reproducible SQL and predictable diffs.
 
 ---
 
-## 🔧 8. Merge‑based Incremental SQL Generation (Rawcore)
+## 🔧 8. Merge‑based SQL Generation
 
-This section documents how merge‑based incremental loads are implemented for Rawcore targets.
+Rawcore uses source-window incremental merge; Bizcore uses full-source merge. Sections 8.1–8.5 describe Rawcore.
 
 ### 🧩 8.1 Source Resolution
 
@@ -213,6 +213,20 @@ The incremental scope used for delete detection is derived from `SourceDataset.p
 
 ---
 
+### 🧩 8.6 Bizcore Full-Source Merge
+
+A user-modeled Bizcore table configured with `incremental_strategy = "merge"` uses its canonical logical projection as the complete upsert source, without a source incremental window. A qualified Surrogate Key takes precedence over a declared Business Key; composite Business Keys are supported. Invalid identity contracts block execution rather than falling back to a full refresh.
+
+The runtime prepares a typed source snapshot and validates source and target match keys and any qualified alternate Business Key for NULL values and duplicates before target DML. For an adopted Rawcore Surrogate Key and its complete, unchanged Business Key from the same authoritative projection, cross-load identity consistency is assumed under the stable upstream identity contract rather than independently validated. This does not establish physical Rawcore uniqueness or detect changed key mappings between loads. Other modeled immutable identity combinations retain cross-load consistency checks, using set-based validation after full key checks. The snapshot is reused for merge and, when configured, delete detection. Key columns are immutable in matched rows. A separately authorized Architecture `FULL_REBUILD` remains a distinct execution decision.
+
+For Rawcore and Bizcore, **Handle Deletes** is an optional policy for merge tables, not a full-refresh setting. The editor hides the field outside its applicable context without resetting the configured value. Switching back to an eligible merge context restores the saved policy; a full refresh replaces the current dataset independently of it. For an existing active user-modeled Bizcore merge table, enable Handle Deletes after saving the source model. Authoring validates the current delete contract when the policy is applicable; runtime validates it again before physical target changes. If reactivating a saved policy fails validation, the policy can be disabled in the form before retrying. Disable Handle Deletes before changing the upstream selection while remaining in the eligible merge context.
+
+Delete detection requires a certified complete authoritative projection. Serving lineage and semantic relationships do not constrain Bizcore materialization; semantic relationships describe analytical associations, not enforced physical foreign keys. Bizcore delete detection does not enforce dependent-key referential integrity. It rejects empty snapshots and snapshots proven to contain only default members when the source marker can be traced. An unfiltered identity-preserving projection or an exclusive, proven default-member exclusion can qualify; arbitrary filters, joins, aggregates and unions cannot establish completeness. These safeguards do not prove that every upstream delivery is complete.
+
+The Dataset Editor MERGE preview shows the canonical source projection and dialect-specific target DML, without runtime snapshot setup or validation SQL. It is a design view, not an executable load script. Controlled execution output presents the snapshot, validation checks and target DML; BigQuery uses the executable transaction script, while other dialects use a runtime-managed sequence. MSSQL, PostgreSQL, DuckDB and Fabric use transactional execution with platform-specific coordination. Databricks and Snowflake use native atomic target DML with a stable snapshot, but validation and DML do not share a transaction. External concurrent writers remain subject to platform-specific isolation limits.
+
+---
+
 ## 🔧 9. Execution Semantics
 
 Execution semantics are defined by target layer:
@@ -222,6 +236,7 @@ Execution semantics are defined by target layer:
 | `raw`    | Replace when loaded or seeded |
 | `stage`  | Always replace (truncate before insert) |
 | `rawcore`| Replace only when `mode = full`; incremental runs never truncate |
+| `bizcore`| Full refresh or full-source merge; authorized rebuilds remain explicit |
 | `*_hist` | Never truncate; versioned updates only |
 
 Execution always runs **inside the target system**.

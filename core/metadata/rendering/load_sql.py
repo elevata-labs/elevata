@@ -302,6 +302,11 @@ def render_delete_missing_rows_sql(td: TargetDataset, dialect) -> str | None:
     - uses the incremental_filter (rewritten to target column names) to scope
       delete detection to the same incremental window
   """
+  if td.target_schema.short_name == "bizcore":
+    if not getattr(td, "handle_deletes", False):
+      return None
+    return render_merge_sql(td, dialect)
+
   if not dialect.supports_delete_detection:
     raise NotImplementedError(
       f"Dialect {dialect.__class__.__name__} does not implement delete detection. "
@@ -552,7 +557,7 @@ def render_merge_sql(td: TargetDataset, dialect) -> str:
 
   Assumptions:
     - td.incremental_strategy == 'merge' (if set)
-    - target schema is rawcore (merge loads currently defined for rawcore only)
+    - target schema is rawcore or bizcore (full-source atomic plan)
     - natural_key_fields define the business key
   """
   # Safety guard: this helper must only be used for merge datasets
@@ -563,7 +568,13 @@ def render_merge_sql(td: TargetDataset, dialect) -> str:
       f"render_merge_sql called for non-merge dataset {getattr(td, 'id', '?')}"
     )
 
-  # Only rawcore targets are currently supported for merge
+  if td.target_schema.short_name == "bizcore":
+    from metadata.services.bizcore_merge_runtime import prepare_bizcore_merge
+    from metadata.services.atomic_merge import render_atomic_merge_preview
+    _source, plan = prepare_bizcore_merge(td, dialect)
+    return render_atomic_merge_preview(dialect=dialect, plan=plan)
+
+  # The legacy incremental renderer remains Rawcore-only.
   if td.target_schema.short_name != "rawcore":
     raise ValueError(
       f"Merge loads are only supported for rawcore targets, "
@@ -1826,6 +1837,8 @@ def render_load_sql_for_target(
     return render_append_sql(td, dialect)
 
   if plan.mode == "merge":
+    if getattr(getattr(td, "target_schema", None), "short_name", None) == "bizcore":
+      return render_merge_sql(td, dialect)
     delete_sql = render_delete_missing_rows_sql(td, dialect)
     merge_sql = render_merge_sql(td, dialect)
     if delete_sql:

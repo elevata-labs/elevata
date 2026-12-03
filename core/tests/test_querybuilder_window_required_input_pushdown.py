@@ -57,10 +57,10 @@ def _window_column():
         )
       ])
     ),
-    frame_type="",
-    frame_start="",
+    frame_type="ROWS",
+    frame_start="UNBOUNDED_PRECEDING",
     frame_start_offset=None,
-    frame_end="",
+    frame_end="CURRENT_ROW",
     frame_end_offset=None,
   )
 

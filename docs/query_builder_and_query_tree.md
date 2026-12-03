@@ -26,6 +26,22 @@ For `bizcore` and `serving`, explicit query logic can be enabled. Enabling it cr
 
 Query Trees are not available for `raw`, `stage`, or `rawcore`. These layers remain governed by their integration and generation contracts.
 
+For datasets with active downstream inputs, enabling the Base select and adding or editing FILTER predicates are permitted when the existing output interface is preserved. The logical output columns, persisted column identities, types, key roles and column mappings are checked before and after reconciliation in one metadata transaction. Incompatible changes are rejected without committing the graph or column changes. System-managed query logic remains protected.
+
+Moving or removing FILTER steps and resetting a SELECT/FILTER graph are also permitted when the existing output interface is preserved.
+
+In the scoped inline Columns editor of a published SELECT/FILTER query, authored attributes can be added or changed within a metadata transaction. Existing key contracts and referenced column interfaces are protected. Unreferenced attributes may be removed when direct consumer projections establish that they are unused; complex consumer queries are treated conservatively.
+
+For SELECT/FILTER/WINDOW graphs, WINDOW insertion and removal and scoped inline editing of window columns, arguments, ordering and partitioning definitions use the same transactional compatibility guard.
+
+New WINDOW outputs are active by default. An incomplete active output displays function-specific configuration guidance and is not added to the published output during authoring. Referenced outputs and identity columns remain protected. An incomplete active output prevents executable SQL generation. The Full SQL design preview can display the remaining valid projection with an explicit incomplete-query notice; MERGE previews remain strict. Inactive outputs remain an explicit modeling choice.
+
+An empty WINDOW node preserves its input projection and reports an advisory warning. Deleting its last authored window column removes the empty WINDOW step, reconnects its input and successor (or rewinds the query head), and returns the editor to the Query Builder. The removal remains subject to transactional compatibility checks. Inactive columns are retained until explicitly deleted.
+
+When a referenced column's output contract would change, the editor reports the protected column, the known dependency or protection reason, and the detected differences between its existing and proposed interface. An output that would disappear is identified explicitly. Invalid query graphs are reported before output reconciliation; equivalent filter predicate errors from inference and graph validation are shown once.
+
+Other graph mutations continue to require that there are no active downstream inputs. The filter may change which rows are returned; it does not imply eligibility for merge delete detection, which is checked separately.
+
 ---
 
 ## 🔧 2. Query root and query head
@@ -38,6 +54,8 @@ A TargetDataset with explicit query logic stores two pointers:
 SQL preview, query contract inference, governance checks, and physical materialization use the effective head. If `query_head` is absent while `query_root` exists, the root is used as the effective head.
 
 The head changes as typed operators are added or selected. The root remains the stable entry point into the dataset definition.
+
+The Base select requires its SELECT operator details. These details cannot be deleted independently in the scoped editor. Use the Query Builder to reset query logic, subject to graph and consumer protection.
 
 ---
 
@@ -69,6 +87,12 @@ The Query Tree supports these relational operators:
 
 The Base select compiles the owning TargetDataset definition, including its inputs, joins, authored TargetColumns, and portable expressions.
 
+JOINs are part of the dataset definition, not independent Query Tree nodes. Dataset Inputs identify upstream datasets, ordered Join definitions connect them, and Join Predicates define matching conditions. The Base select uses these definitions whether or not later Query Tree operators are configured.
+
+Grain analysis evaluates join semantics relative to the left input. LEFT and INNER joins with declared n:1 or 1:1 cardinality permit grain preservation; INNER joins can also remove unmatched observations. CROSS, RIGHT and FULL joins, joins with potentially multiplying cardinality, and joins with unknown cardinality require grain review.
+
+Declared cardinality describes the intended relationship. It is not proof of physical key uniqueness, complete key coverage in the predicate, or actual row multiplicity.
+
 ### 🧩 FILTER
 
 FILTER consumes one input QueryNode and retains rows for which its portable predicate evaluates to true.
@@ -94,9 +118,21 @@ Group keys inherit their upstream datatype contract. Measures define aggregate f
 
 Numeric SUM/AVG semantics use canonical result types and are rendered consistently across dialects.
 
+For datasets with active downstream consumers, adding, moving or removing an AGGREGATE step and changing its grouping definition are blocked because they may redefine the published grain.
+
+In a SELECT/FILTER query with one active AGGREGATE step, measures can be added, edited or removed using the scoped inline Measures editor if the resulting query is valid and the referenced output columns and identity contract remain compatible.
+
+Measure changes and output reconciliation are applied in the same metadata transaction. A measure that participates in a key contract is protected. At least one measure must remain under the existing aggregate validation rules.
+
 ### 🧩 UNION
 
 UNION combines independent QueryNode branch outputs under one explicit output schema. Branch mappings align each UNION output column with one input-column name exposed by that branch; transformation logic belongs in the branch itself rather than in the mapping layer.
+
+The Output Columns editor displays an explicitly configured datatype, or **Inferred** when no datatype has been specified. Branch mappings identify output columns consistently by ordinal position and name. The resolved type is determined by the query contract and reconciliation, not by the mapping label.
+
+New UNION output columns default to the highest existing ordinal position plus one (or one for an empty schema). The proposed position remains editable.
+
+When opening Base select settings from a UNION branch owned by another dataset, the editor identifies the owning dataset and retains the originating Query Builder as the return destination. The owner still determines the scope of metadata changes.
 
 A branch may reference a QueryNode owned by another TargetDataset. The branch plan is compiled inline, so the UNION consumes the referenced query definition rather than requiring that TargetDataset itself to be materialized first. Physical upstream dependencies remain governed by the underlying dataset inputs and joins.
 
@@ -113,6 +149,24 @@ The **UNION Reconciliation** review compares every output column with every bran
 Safe matching creates only missing, unique, type-compatible same-name mappings. Existing explicit mappings are never overwritten automatically.
 
 Both `UNION` and `UNION ALL` are supported. UNION validation checks output uniqueness, branch inputs, complete mappings, mapped input columns, and known datatype compatibility.
+
+For a SELECT/FILTER query with active downstream consumers, a UNION ALL can be inserted after the current query output. The initial branch inherits the existing projection, datatype descriptors and same-name mappings. The existing dataset interface and column identities must remain unchanged; insertion and reconciliation commit together or roll back.
+
+With active downstream consumers, UNION edits are subject to the published output and identity contracts. The Query Builder may insert or remove a pass-through step only if its existing interface is preserved.
+
+A single-branch UNION ALL can be removed through the Query Builder if its input belongs to the same dataset and its mappings forward the complete input projection without renaming or reordering. External query references and downstream column contracts remain protected.
+
+For a published UNION at the query head, compatible branch additions, branch removals, mode changes and output or mapping edits are available through the scoped inline editors. New branches receive safe same-name mappings wherever the logical types are known and compatible.
+
+A new branch may temporarily have missing non-key mappings. Use the Query Builder to extend its projection with FILTER or WINDOW steps, then review the remaining mappings in UNION Reconciliation. Configured, compatible same-name window outputs can be mapped automatically. Explicit mappings remain available through the mapping editor.
+
+Existing valid mappings and key mappings are protected. New branches must preserve proven key source lineage from the moment they are added; branch-local steps must preserve that lineage. Removing a branch must retain the stable query root and at least one fully reconciled branch.
+
+Deleting a branch through the UNION branches editor also removes its unused, locally owned unary query steps. Shared query inputs, dataset roots and heads, and query nodes owned by other datasets are retained. For a published UNION, removal and validation of the surviving graph and interface commit together or roll back.
+
+While mappings are incomplete, the published output schema and column identities remain unchanged. The Full SQL preview explicitly excludes unreconciled branches and may omit incomplete window outputs. Productive execution is blocked until reconciliation and active window configuration are complete. New UNION output columns must still reconcile completely in the same transaction.
+
+The existing column interface and identity checks apply to every committed change. Structural compatibility does not establish physical key uniqueness across branches. A UNION mode change may change row multiplicity; validate the data and intended grain before loading.
 
 ### 🧩 WINDOW
 
@@ -220,3 +274,4 @@ Disabling/resetting explicit query logic returns the dataset to standard generat
 ---
 
 © 2025-2026 elevata - Technical Documentation
+

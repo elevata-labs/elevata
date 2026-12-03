@@ -880,6 +880,11 @@ class Migration(migrations.Migration):
         migrations.SeparateDatabaseAndState(
             state_operations=[
                 migrations.AlterField(
+                    model_name='targetdataset',
+                    name='handle_deletes',
+                    field=models.BooleanField(default=False, help_text='Enables delete detection during merge loads. Full refreshes replace the current dataset independently of this setting. Rawcore uses incremental delete detection; Bizcore requires a complete authoritative source projection and passes delete safety checks.'),
+                ),
+                migrations.AlterField(
                     model_name='queryaggregatemeasure',
                     name='order_by',
                     field=models.ForeignKey(blank=True, help_text='Optional reusable ORDER BY definition used inside the aggregate function (e.g., STRING_AGG).', null=True, on_delete=django.db.models.deletion.PROTECT, to='metadata.orderbyexpression'),

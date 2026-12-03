@@ -107,7 +107,10 @@ def build_load_plan(target_dataset: TargetDataset) -> LoadPlan:
       historize=(historize_enabled and not is_hist),    )
 
   if strategy == "merge":
-    # Merge is only meaningful for rawcore with keys and incremental_source.
+    if schema_short == "bizcore":
+      return LoadPlan(mode="merge", handle_deletes=bool(getattr(target_dataset, "handle_deletes", False)))
+
+    # Preserve existing Rawcore incremental behavior.
     natural_keys = getattr(target_dataset, "natural_key_fields", None)
     has_keys = bool(natural_keys)
     incremental_source = getattr(target_dataset, "incremental_source", None)
@@ -140,3 +143,15 @@ def build_load_plan(target_dataset: TargetDataset) -> LoadPlan:
     handle_deletes=False,
     historize=(historize_enabled and not is_hist),    
   )
+
+
+def effective_merge_delete_enabled(target_dataset, *, impact_decision=None) -> bool:
+  """Return whether this execution step applies explicit merge delete detection."""
+  if impact_decision in {"REUSE", "FULL_REBUILD", "REVALIDATE", "BLOCKED"}:
+    return False
+  if not getattr(target_dataset, "handle_deletes", False):
+    return False
+  if getattr(target_dataset, "incremental_strategy", None) != "merge":
+    return False
+  plan = build_load_plan(target_dataset)
+  return plan.mode == "merge" and plan.handle_deletes

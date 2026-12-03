@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 from django.db import transaction
@@ -37,10 +39,30 @@ _pending_td_ids: set[int] = set()
 _running: bool = False
 
 
+# Guarded authoring performs reconciliation synchronously in its own transaction.
+# Scope suppression to the owning dataset and the current execution context.
+_synchronous_sync_datasets: ContextVar[frozenset[int]] = ContextVar(
+  "synchronous_query_contract_sync_datasets", default=frozenset(),
+)
+
+
+def deferred_query_contract_sync_suspended(td) -> bool:
+  return getattr(td, "pk", None) in _synchronous_sync_datasets.get()
+
+
+@contextmanager
+def synchronous_query_contract_sync(td):
+  token = _synchronous_sync_datasets.set(_synchronous_sync_datasets.get() | {td.pk})
+  try:
+    yield
+  finally:
+    _synchronous_sync_datasets.reset(token)
+
+
 def trigger_query_contract_column_sync(td: Optional[TargetDataset], actor=None) -> None:
   global _running
 
-  if metadata_artifact_reconstruction_active():
+  if metadata_artifact_reconstruction_active() or deferred_query_contract_sync_suspended(td):
     return
 
   if td is None or not getattr(td, "pk", None):

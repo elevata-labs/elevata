@@ -108,7 +108,9 @@ def assess_union_branch_reconciliation(
   """
   union_node = branch.union_node
   candidate_input = input_node or branch.input_node
-  contract = infer_query_node_contract(candidate_input)
+  from metadata.generation.window_fn_registry import window_authoring_projection
+  with window_authoring_projection():
+    contract = infer_query_node_contract(candidate_input)
   errors = [issue for issue in contract.issues if str(issue or "").startswith("ERROR:")]
   if errors:
     raise ValueError("Cannot reconcile an invalid branch input contract: " + "; ".join(errors))
@@ -222,10 +224,12 @@ def apply_safe_union_branch_automap(
   branch: QueryUnionBranch,
   *,
   actor=None,
+  require_known_types=False,
 ) -> UnionBranchReconciliation:
   """Create only missing deterministic mappings and preserve explicit mappings."""
   report = assess_union_branch_reconciliation(branch)
-  candidates = report.automap_candidates
+  candidates = tuple(item for item in report.automap_candidates
+    if not require_known_types or (item.expected_datatype and item.expected_datatype == item.actual_datatype))
   if not candidates:
     return report
 

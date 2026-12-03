@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from types import SimpleNamespace
 
+import pytest
+
 from django.test import RequestFactory, override_settings
 
 from metadata.views_grain import grain_contract_layer_allowed, grain_editor_allowed
@@ -60,3 +62,26 @@ def test_grain_policy_enforces_targetdataset_permission():
   assert not grain_editor_allowed(request, _dataset("bizcore"))
   request.user = SimpleNamespace(has_perm=lambda p: p == "metadata.change_targetdataset")
   assert grain_editor_allowed(request, _dataset("bizcore"))
+
+
+@pytest.mark.parametrize("join_type,cardinality,expected", [
+  ("left", "n_to_1", None),
+  ("left", "1_to_1", None),
+  ("inner", "n_to_1", None),
+  ("inner", "1_to_1", None),
+  ("left", "1_to_n", "join_changes_multiplicity"),
+  ("inner", "n_to_m", "join_changes_multiplicity"),
+  ("left", None, "join_cardinality_unknown"),
+  ("inner", "unsupported", "join_cardinality_unknown"),
+  ("right", "n_to_1", "join_can_introduce_right_rows"),
+  ("full", "1_to_1", "join_can_introduce_right_rows"),
+  ("cross", None, "cross_join_changes_multiplicity"),
+  ("unsupported", "n_to_1", "join_type_unknown"),
+])
+def test_join_grain_assessment_is_left_relative_and_conservative(join_type, cardinality, expected):
+  from metadata.services.grain_analysis import join_grain_change_reason
+
+  reason = join_grain_change_reason(SimpleNamespace(
+    join_type=join_type, relationship_type=cardinality, join_order=1,
+  ))
+  assert (reason.code if reason else None) == expected

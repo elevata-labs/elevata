@@ -22,6 +22,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from threading import Lock
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Sequence
@@ -34,6 +36,10 @@ from metadata.ingestion.types_map import (
 )
 from metadata.materialization.logging import LOAD_RUN_LOG_REGISTRY
 from metadata.rendering.dialects.keywords.snowflake import RESERVED_KEYWORDS as SNOWFLAKE_RESERVED_KEYWORDS
+
+
+_merge_locks_guard = Lock()
+_merge_locks = {}
 
 
 class SnowflakeExecutionEngine(BaseExecutionEngine):
@@ -127,6 +133,33 @@ class SnowflakeExecutionEngine(BaseExecutionEngine):
       role=self.role,
       autocommit=False,   # since you call commit()
     )
+
+
+  supports_native_merge = True
+
+  @contextmanager
+  def native_merge_session(self, *, target_sql: str):
+    """Use a dedicated session and coordinate cooperating local writers.
+
+    Snowflake DDL implicitly commits; each native MERGE is atomic, but
+    validation and MERGE do not share an isolated target snapshot.
+    """
+    key = ((self.account or "").casefold(), (self.database or "").casefold(),
+           target_sql.casefold())
+    with _merge_locks_guard:
+      lock = _merge_locks.setdefault(key, Lock())
+    with lock:
+      conn = self._connect()
+      try:
+        conn.autocommit(True)
+        cur = conn.cursor()
+        try:
+          cur.execute("ALTER SESSION SET ERROR_ON_NONDETERMINISTIC_MERGE = TRUE")
+          yield cur
+        finally:
+          cur.close()
+      finally:
+        conn.close()
 
 
   @staticmethod
@@ -229,7 +262,7 @@ class SnowflakeDialect(SqlDialect):
     return True
 
   def get_execution_engine(self, system) -> BaseExecutionEngine:
-    return SnowflakeExecutionEngine(system)
+    return self._bind_execution_engine(SnowflakeExecutionEngine(system))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier rendering
@@ -317,6 +350,56 @@ class SnowflakeDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 5. DML / load SQL primitives
   # ---------------------------------------------------------------------------
+  def render_atomic_merge_snapshot(
+    self, *, target_sql: str, snapshot_name: str, source_select_sql: str,
+    columns: tuple[str, ...], snapshot_guard_column: str | None = None,
+  ) -> tuple[str, tuple[str, ...], str]:
+    schema, sep, _ = target_sql.rpartition(".")
+    if not sep:
+      raise ValueError("Snowflake merge requires a schema-qualified target.")
+    snapshot = f"{schema}.{self.render_identifier(snapshot_name)}"
+    projected, target_cols, _ = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column,
+    )
+    create = (f"CREATE TEMPORARY TABLE {snapshot} AS "
+              f"SELECT {target_cols} FROM {target_sql} WHERE 1 = 0")
+    populate = (f"INSERT INTO {snapshot} ({projected}) "
+                f"SELECT {projected} FROM ({source_select_sql}) AS merge_source")
+    return snapshot, (create, populate), f"DROP TABLE IF EXISTS {snapshot}"
+
+
+  def render_full_source_merge(self, *, target_fqn, source_select_sql, key_columns,
+                               update_columns, insert_columns, protected_flags):
+    """Use disjoint upsert and delete candidates in one native MERGE."""
+    q = self.render_identifier
+    # Snowflake identifiers can be case insensitive. Avoid any output-name collision.
+    marker = "elevata_delete_candidate"
+    names = {c.casefold() for c in insert_columns}
+    while marker.casefold() in names:
+      marker += "_"
+    t, s, u = map(q, ("t", "s", "u"))
+    on = " AND ".join(f"{t}.{q(c)} = {s}.{q(c)}" for c in key_columns)
+    eligible = self.render_merge_delete_eligibility(protected_flags=protected_flags)
+    source_cols = ", ".join(f"{u}.{q(c)}" for c in insert_columns)
+    target_cols = ", ".join(f"{t}.{q(c)}" for c in insert_columns)
+    parts = [
+      f"MERGE INTO {target_fqn} AS {t}\nUSING (\n"
+      f"SELECT {source_cols}, FALSE AS {q(marker)} FROM (\n{source_select_sql}\n) AS {u}\n"
+      f"UNION ALL\nSELECT {target_cols}, TRUE AS {q(marker)} FROM {target_fqn} AS {t}\n"
+      f"WHERE ({eligible}) AND NOT EXISTS (SELECT 1 FROM (\n{source_select_sql}\n) AS {s} WHERE {on})\n"
+      f") AS {s}\nON {on}",
+      f"WHEN MATCHED AND {s}.{q(marker)} = TRUE AND ({eligible}) THEN DELETE",
+    ]
+    updates = [c for c in update_columns if c not in key_columns]
+    if updates:
+      assignments = ", ".join(f"{q(c)} = {s}.{q(c)}" for c in updates)
+      parts.append(f"WHEN MATCHED AND {s}.{q(marker)} = FALSE THEN UPDATE SET {assignments}")
+    cols = ", ".join(q(c) for c in insert_columns)
+    vals = ", ".join(f"{s}.{q(c)}" for c in insert_columns)
+    parts.append(f"WHEN NOT MATCHED AND {s}.{q(marker)} = FALSE THEN INSERT ({cols}) VALUES ({vals});")
+    return "\n".join(parts)
+
+
   def render_merge_statement(
     self,
     *,

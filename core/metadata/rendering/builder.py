@@ -57,8 +57,11 @@ from metadata.rendering.portable_expression import (
   predicate_contract_to_ast,
 )
 from metadata.rendering.column_expression import column_expression_contract_to_ast
-from metadata.generation.query_contract import infer_query_node_contract, query_node_selectable_input_columns
-from metadata.generation.window_fn_registry import get_window_fn_spec
+from metadata.generation.query_contract import (
+  infer_query_node_contract, query_node_selectable_input_columns,
+  union_branch_selectable_columns, union_authoring_enabled, IncompleteUnionConfiguration,
+)
+from metadata.generation.window_fn_registry import get_window_fn_spec, projected_window_columns
 
 if TYPE_CHECKING:
   # Only for type hints, no runtime import -> no circular import
@@ -773,20 +776,13 @@ def _build_single_select_for_source_stage(
   return logical
 
 def _qualify_expr(expr_sql: str, left_alias: str, right_alias: str, left_cols: set[str], right_cols: set[str], side: str) -> str:
-  """
-  Qualify bare identifiers in expr_sql.
+  """Preserve the existing qualification of opaque SQL/DSL expressions.
 
-  side:
-    - "left": prefer left alias for ambiguous columns
-    - "right": prefer right alias for ambiguous columns
-
-  Rules (MVP):
-    - keep already qualified identifiers (a.col)
-    - if token in only one side's colset -> qualify with that side
-    - if token in both -> qualify with preferred side
-    - else -> leave as-is
+  Direct references are resolved separately by the JOIN contract and rendered
+  through the dialect. This legacy path is not a SQL parser or validator.
   """
-  if not expr_sql:
+  # A complete string literal must never be rewritten as a column reference.
+  if re.fullmatch(r"'(?:[^']|'')*'", expr_sql):
     return expr_sql
 
   def repl(m: re.Match) -> str:
@@ -813,43 +809,65 @@ def _qualify_expr(expr_sql: str, left_alias: str, right_alias: str, left_cols: s
   return _IDENT_RE.sub(repl, expr_sql)
 
 def _get_active_target_colnames(upstream_ds: "TargetDataset") -> set[str]:
-  return set(
-    upstream_ds.target_columns
-      .filter(active=True)
-      .values_list("target_column_name", flat=True)
-  )
+  from metadata.generation.join_contract import active_join_column_names
+  return active_join_column_names(upstream_ds)
 
-def _render_join_predicate_sql(
+def _build_join_predicate_expression(
   pred: "TargetDatasetJoinPredicate",
   left_alias: str,
   right_alias: str,
-  left_cols: set[str],
-  right_cols: set[str],
-) -> str:
-  """
-  Render a single structured predicate into SQL.
-  MVP rules:
-    - left_expr is qualified against left input
-    - right_expr/right_expr_2 qualified against right input
-  """
+  columns_by_alias: dict[str, set[str]],
+) -> Expr:
+  """Bind direct predicate columns to the dialect; retain native expressions."""
+  from metadata.generation.join_contract import join_predicate_operands, resolve_direct_join_reference
+
+  bindings = {}
+  for field, side, expression in join_predicate_operands(pred):
+    direct = resolve_direct_join_reference(
+      expression, left_alias=left_alias, right_alias=right_alias,
+      columns_by_alias=columns_by_alias, side=side,
+    )
+    if direct is not None:
+      alias, name = direct
+      bindings[field] = col(name, alias)
+    else:
+      bindings[field] = raw(_qualify_expr(
+        expression.strip(), left_alias, right_alias,
+        columns_by_alias[left_alias], columns_by_alias[right_alias], side,
+      ))
+
   op = (pred.operator or "").strip().upper()
-
-  left_sql = _qualify_expr((pred.left_expr or "").strip(), left_alias, right_alias, left_cols, right_cols, side="left")
-
   if op in ("IS NULL", "IS NOT NULL"):
-    return f"{left_sql} {op}"
+    sql = f"{{expr:left_expr}} {op}"
+  elif op == "BETWEEN":
+    sql = "{expr:left_expr} BETWEEN {expr:right_expr} AND {expr:right_expr_2}"
+  else:
+    sql = f"{{expr:left_expr}} {op} {{expr:right_expr}}"
+  return RawSql(sql=sql, is_template=True, expr_bindings=bindings)
 
-  if op == "BETWEEN":
-    r1 = _qualify_expr((pred.right_expr or "").strip(), left_alias, right_alias, left_cols, right_cols, side="right")
-    r2 = _qualify_expr((pred.right_expr_2 or "").strip(), left_alias, right_alias, left_cols, right_cols, side="right")
-    return f"{left_sql} BETWEEN {r1} AND {r2}"
 
-  right_sql = _qualify_expr((pred.right_expr or "").strip(), left_alias, right_alias, left_cols, right_cols, side="right")
-  return f"{left_sql} {op} {right_sql}"
+def _load_dataset_joins(target_dataset):
+  return list(target_dataset.joins.select_related(
+    "left_input", "right_input",
+    "left_input__upstream_target_dataset",
+    "right_input__upstream_target_dataset",
+  ).prefetch_related("predicates").order_by("join_order", "id"))
+
+
+def _require_complete_join_structure(inputs, joins):
+  from metadata.generation.join_contract import assess_join_structure
+  assessment = assess_join_structure(inputs, joins)
+  if assessment.issues:
+    raise ValueError("Incomplete or invalid JOIN configuration: " + " ".join(
+      issue.message for issue in assessment.issues
+    ))
+
 
 def _build_joined_select_for_target(
   target_dataset: "TargetDataset",
   inputs_qs,
+  *,
+  joins=None,
 ) -> "LogicalSelect":
   """
   Build a joined LogicalSelect for Bizcore/Serving when multiple upstream inputs exist.
@@ -865,31 +883,17 @@ def _build_joined_select_for_target(
   if len(upstream_inputs) <= 1:
     raise ValueError("_build_joined_select_for_target called with <= 1 upstream input")
 
-  joins = list(
-    target_dataset.joins
-      .select_related(
-        "left_input", "right_input",
-        "left_input__upstream_target_dataset",
-        "right_input__upstream_target_dataset",
-      )
-      .prefetch_related("predicates")
-      .order_by("join_order", "id")
-  )
+  if joins is None:
+    joins = _load_dataset_joins(target_dataset)
+  _require_complete_join_structure(upstream_inputs, joins)
 
-  if not joins:
-    raise ValueError(
-      f"bizcore/serving dataset '{target_dataset.target_dataset_name}' has multiple upstream inputs "
-      f"but no TargetDatasetJoin definitions."
-    )
+  from metadata.generation.join_contract import join_input_aliases
 
   # --- assign stable aliases per input (deterministic) ---
   # We keep it simple: i1, i2, i3 ... based on sorted input ids
-  input_by_id = {i.id: i for i in upstream_inputs}
-  input_ids_sorted = sorted(input_by_id.keys())
-
-  alias_by_input_id: dict[int, str] = {}
-  for idx, inp_id in enumerate(input_ids_sorted, start=1):
-    alias_by_input_id[inp_id] = f"i{idx}"
+  alias_by_input_id = join_input_aliases(upstream_inputs)
+  columns_by_alias = {alias_by_input_id[i.id]: _get_active_target_colnames(i.upstream_target_dataset)
+                      for i in upstream_inputs}
 
   # --- determine base FROM input from first join's left_input ---
   base_input = joins[0].left_input
@@ -936,21 +940,22 @@ def _build_joined_select_for_target(
 
     on_expr = None
     if join_type != "cross":
-      preds = list(j.predicates.all().order_by("ordinal_position", "id"))
+      preds = sorted(j.predicates.all(), key=lambda p: (p.ordinal_position, p.pk))
       if not preds:
         raise ValueError(
           f"Join join_order={j.join_order} is not CROSS but has no predicates."
         )
 
-      left_cols = _get_active_target_colnames(left_inp.upstream_target_dataset)
-      right_cols = _get_active_target_colnames(right_inp.upstream_target_dataset)
-
-      pred_sqls = [
-        _render_join_predicate_sql(p, left_alias, right_alias, left_cols, right_cols)
-        for p in preds
-      ]
-      on_sql = " AND ".join([s for s in pred_sqls if s])
-      on_expr = raw(on_sql)
+      visible_columns = {alias_by_input_id[i]: columns_by_alias[alias_by_input_id[i]]
+                         for i in used_inputs | {right_inp.id}}
+      bindings = {
+        f"predicate_{index}": _build_join_predicate_expression(p, left_alias, right_alias, visible_columns)
+        for index, p in enumerate(preds, start=1)
+      }
+      on_expr = RawSql(
+        sql=" AND ".join(f"{{expr:{key}}}" for key in bindings),
+        is_template=True, expr_bindings=bindings,
+      )
     else:
       # CROSS join must have no predicates (model validation should already enforce)
       on_expr = None
@@ -1308,10 +1313,28 @@ def _build_union_plan_for_node(node, required_input_columns: set[str] | None = N
   if not branches:
     raise ValueError("Union has no branches.")
   
-  required_input_columns = required_input_columns or set()
-
   for b in branches:
-    branch_plan = _build_plan_for_query_node(b.input_node, required_input_columns=required_input_columns)
+    mappings = {
+      m.output_column_id: (m.input_column_name or "").strip()
+      for m in b.mappings.select_related("output_column").all()
+    }
+    missing = [oc.output_name for oc in out_cols if oc.id not in mappings]
+    if missing:
+      if union_authoring_enabled(un.pk):
+        continue
+      raise IncompleteUnionConfiguration(
+        f"Union branch {b.ordinal_position} missing mappings for: {', '.join(missing)}."
+      )
+
+    # UNION aliases belong to the merged contract, not to individual branches.
+    # Request the mapped input names and respect foreign projection boundaries.
+    selectable = {name.lower(): name for name in union_branch_selectable_columns(b)}
+    mapped_names = [mappings[oc.id] for oc in out_cols]
+    if any(not name or name.lower() not in selectable for name in mapped_names):
+      raise ValueError(f"Union branch {b.ordinal_position} references an unavailable mapped input column.")
+    branch_plan = _build_plan_for_query_node(
+      b.input_node, required_input_columns={selectable[name.lower()] for name in mapped_names},
+    )
 
     # Nested unions are now supported by embedding the branch plan as a subquery.
     if not isinstance(branch_plan, (LogicalSelect, LogicalUnion)):
@@ -1320,22 +1343,17 @@ def _build_union_plan_for_node(node, required_input_columns: set[str] | None = N
       )
 
     src = SubquerySource(select=branch_plan, alias="b")
-
-    mappings = {
-      m.output_column_id: (m.input_column_name or "").strip()
-      for m in b.mappings.select_related("output_column").all()
-    }
-
+    projected = {name.lower(): name for name in _get_plan_output_column_names(branch_plan)}
     items: list[SelectItem] = []
     for oc in out_cols:
-      in_name = mappings.get(oc.id, "")
-      if not in_name:
+      in_name = mappings[oc.id]
+      if in_name.lower() not in projected:
         raise ValueError(
-          f"Union branch {b.id} has no mapping for output column '{oc.output_name}'."
+          f"Union branch {b.ordinal_position} does not project mapped input '{in_name}' for '{oc.output_name}'."
         )
       items.append(
         SelectItem(
-          expr=ColumnRef(table_alias="b", column_name=in_name),
+          expr=ColumnRef(table_alias="b", column_name=projected[in_name.lower()]),
           alias=oc.output_name,
         )
       )
@@ -1347,13 +1365,15 @@ def _build_union_plan_for_node(node, required_input_columns: set[str] | None = N
       )
     )
 
+  if not aligned_selects:
+    raise IncompleteUnionConfiguration("No fully reconciled UNION branch is available for SQL preview.")
   return LogicalUnion(selects=aligned_selects, union_type=union_type)
 
 
-def _build_window_select_items(window_node, upstream_alias: str) -> list[SelectItem]:
+def _build_window_select_items(window_node, upstream_alias: str, input_cols=None) -> list[SelectItem]:
   items: list[SelectItem] = []
 
-  for col in window_node.columns.filter(active=True).order_by("ordinal_position", "id"):
+  for col in projected_window_columns(window_node, input_cols, strict=True):
     fn = (col.function or "").strip().upper()
     out_name = (col.output_name or "").strip()
     if not out_name:
@@ -1491,7 +1511,7 @@ def _build_window_plan_for_node(node, required_input_columns: set[str] | None = 
   selectable = query_node_selectable_input_columns(node, win.input_node, input_contract)
   selectable_lower = {name.lower(): name for name in selectable}
 
-  window_columns = list(win.columns.filter(active=True).order_by("ordinal_position", "id"))
+  window_columns = projected_window_columns(win, set(selectable_lower), strict=True)
   window_output_lower = {
     (col.output_name or "").strip().lower()
     for col in window_columns
@@ -1587,7 +1607,7 @@ def _build_window_plan_for_node(node, required_input_columns: set[str] | None = 
       )
     )
 
-  win_items = _build_window_select_items(win, upstream_alias)
+  win_items = _build_window_select_items(win, upstream_alias, set(selectable_lower))
   for it in win_items:
     alias = (getattr(it, "alias", "") or "").strip()
     if not alias:
@@ -1788,9 +1808,11 @@ def _build_plan_from_dataset_definition(
   if schema_short in ("bizcore", "serving"):
     upstream_inputs = [i for i in inputs_qs if i.upstream_target_dataset is not None]
 
+    joins = _load_dataset_joins(target_dataset)
     if len(upstream_inputs) > 1:
-      # Use explicit join semantics from metadata
-      logical = _build_joined_select_for_target(target_dataset, inputs_qs)
+      # Use explicit join semantics from metadata. The shared structural check
+      # rejects incomplete or disconnected chains before any SQL is generated.
+      logical = _build_joined_select_for_target(target_dataset, upstream_inputs, joins=joins)
 
       # Build projection list based on target columns, but now FROM alias is not always "s"
       # For MVP, we keep existing column logic, but you likely want:
@@ -1802,17 +1824,10 @@ def _build_plan_from_dataset_definition(
         required_input_columns=required_input_columns,
       )
 
-      # helper: map upstream dataset id -> alias by inspecting the FROM and joins we built
-      # base
-      ds_alias: dict[int, str] = {}
-      # from_
-      # we need to find dataset id for from_ table: easiest is via joins metadata again
-      # (MVP) build ds_alias from inputs_qs ids -> alias logic of helper:
-      input_ids_sorted = sorted([i.id for i in upstream_inputs])
-      for idx, inp_id in enumerate(input_ids_sorted, start=1):
-        inp = next(i for i in upstream_inputs if i.id == inp_id)
-        if inp.upstream_target_dataset_id:
-          ds_alias[inp.upstream_target_dataset_id] = f"i{idx}"
+      from metadata.generation.join_contract import join_input_aliases
+      alias_by_input_id = join_input_aliases(upstream_inputs)
+      ds_alias = {inp.upstream_target_dataset_id: alias_by_input_id[inp.id]
+                  for inp in upstream_inputs}
 
       # project columns
       for tcol in tcols:
@@ -1902,6 +1917,9 @@ def _build_plan_from_dataset_definition(
 
       return logical
 
+    # Even a single remaining active input must not silently discard stale
+    # join definitions after an input has been deactivated.
+    _require_complete_join_structure(upstream_inputs, joins)
     # Single upstream: fall through into single-path resolution below,
     # but we should treat FROM as upstream dataset, not the target itself.
     if len(upstream_inputs) == 1:

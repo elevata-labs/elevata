@@ -120,6 +120,7 @@ def execute_architecture_control_scope(
   *,
   actor: str = "",
   no_deps: bool = False,
+  expected_preview_fingerprint: str | None = None,
   command_runner: Callable[..., Any] = call_command,
   record_store: ArchitectureExecutionRecordStore | None = None,
 ) -> ArchitectureControlledExecutionResult:
@@ -152,6 +153,12 @@ def execute_architecture_control_scope(
     no_deps=no_deps,
     execution_scope_resolution=execution_scope_resolution,
   )
+
+  if (expected_preview_fingerprint is not None
+      and expected_preview_fingerprint != preview.preview_fingerprint):
+    raise ArchitectureControlledExecutionError(
+      "Execution preview changed. Refresh Architecture Control and execute the current preview."
+    )
 
   if not preview.gate.can_execute:
     raise ArchitectureControlledExecutionError(preview.gate.message)
@@ -191,6 +198,10 @@ def execute_architecture_control_scope(
       "execution_impact_selection": impact_selection,
       "execution_outcome_collector": execution_outcome_collector,
     }
+
+  merge_delete_keys = getattr(preview, "merge_delete_dataset_keys", None)
+  if merge_delete_keys is not None:
+    command_options["expected_merge_delete_dataset_keys"] = list(merge_delete_keys)
 
   stdout = StringIO()
   stderr = StringIO()

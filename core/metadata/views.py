@@ -22,6 +22,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 import re
 import traceback
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Any
@@ -153,8 +154,16 @@ from metadata.services.query_graph_mutation import (
   move_unary_node_before,
   move_unary_node_into_union_branch,
   remove_unary_node,
+  remove_passthrough_union_node,
 )
 from metadata.services.query_contract_sync_trigger import trigger_query_contract_column_sync
+from metadata.services.query_output_contract_guard import (
+  preserve_query_output_contract,
+  preserve_query_step_contract,
+  evolve_union_branch_contract,
+  evolve_window_output_contract,
+  preserving_query_mutation_block_reason,
+)
 from metadata.services.lineage_analysis import collect_upstream_targets_extra, collect_downstream_targets_extra
 from metadata.services.source_ingestion_readiness import (
   build_source_ingestion_readiness,
@@ -252,10 +261,10 @@ def _normalize_colname(name: str) -> str:
   return (name or "").strip().lower()
 
 
-def _render_sql_ok(sql: str) -> HttpResponse:
+def _render_sql_ok(sql: str, notice=None) -> HttpResponse:
   html = render_to_string(
     "metadata/partials/_sql_preview_block.html",
-    {"ok": True, "sql": sql},
+    {"ok": True, "sql": sql, "notice": notice},
   )
   return HttpResponse(html)
 
@@ -1044,9 +1053,33 @@ def targetdataset_sql_preview(request, pk: int):
   dialect_name = request.GET.get("dialect") or None
   dialect = get_active_dialect(dialect_name)
 
+  from metadata.generation.window_fn_registry import (
+    IncompleteWindowConfiguration, window_authoring_projection,
+  )
+  from metadata.generation.query_contract import IncompleteUnionConfiguration, union_authoring_projection
   try:
     sql = render_preview_sql(dataset, dialect)
     return _render_sql_ok(sql)
+  except IncompleteUnionConfiguration as exc:
+    try:
+      with union_authoring_projection(), window_authoring_projection():
+        sql = render_preview_sql(dataset, dialect)
+      return _render_sql_ok(sql, notice=(
+        "Incomplete UNION: the SQL below excludes branches with missing mappings and any incomplete window outputs. "
+        "Execution is blocked until reconciliation and active window configuration are complete. " + str(exc)
+      ))
+    except Exception as partial_exc:
+      return _render_sql_error("Incomplete UNION: SQL preview unavailable", partial_exc)
+  except IncompleteWindowConfiguration as exc:
+    try:
+      with window_authoring_projection():
+        sql = render_preview_sql(dataset, dialect)
+      return _render_sql_ok(sql, notice=(
+        "Incomplete query: the SQL below shows only configured outputs. "
+        "Execution is blocked until active window columns are complete. " + str(exc)
+      ))
+    except Exception as partial_exc:
+      return _render_sql_error("SQL preview failed", partial_exc)
   except Exception as e:
     return _render_sql_error("SQL preview failed", e)
   
@@ -1807,10 +1840,16 @@ def architecture_control_execute(request):
 
   try:
     scope = _architecture_control_scope_from_params(scope_params)
+    expected_preview = str(request.POST.get("preview_fingerprint") or "").strip()
+    if not expected_preview:
+      raise ArchitectureControlledExecutionError(
+        "Execution preview is missing. Refresh Architecture Control before executing."
+      )
     result = execute_architecture_control_scope(
       scope,
       actor=actor,
       no_deps=execution_no_deps,
+      expected_preview_fingerprint=expected_preview,
     )
     execution_result_id = _store_architecture_control_execution_result(
       request,
@@ -2340,6 +2379,8 @@ def _query_builder_structure(node, path=None):
     item["summary"] = f"{column_count} window columns"
     item["operator"] = operator
     item["column_count"] = column_count
+    item["window_issues"] = [issue for col in operator.columns.filter(active=True)
+                              for issue in col.configuration_issues] if operator else []
     item["input"] = _query_builder_structure(
       getattr(operator, "input_node", None),
       next_path,
@@ -2375,7 +2416,10 @@ def _query_builder_structure(node, path=None):
             1 for value in report.assessments
             if value.status not in {"valid", "automap_candidate"}
           )
+          unresolved_outputs = [value.output_name for value in report.assessments
+                                if value.status != "valid" and getattr(value, "output_name", "")]
         except Exception:
+          unresolved_outputs = []
           branch_valid = 0
           branch_safe = 0
           branch_attention = max(output_count, 1)
@@ -2391,6 +2435,7 @@ def _query_builder_structure(node, path=None):
             "valid": branch_valid,
             "safe_matches": branch_safe,
             "attention": branch_attention,
+            "unresolved_outputs": unresolved_outputs,
           },
         })
 
@@ -2474,44 +2519,30 @@ def targetdataset_create_query_root(request, pk: int):
   td = get_object_or_404(TargetDataset, pk=pk)
   actor = _get_actor_from_request(request)
 
-  # Only bizcore/serving may define custom query logic
-  if not query_tree_allowed_for_dataset(td):
-    messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
-    return redirect("targetdataset_query_builder", td.pk)
+  try:
+    with preserve_query_output_contract(td, actor=actor) as td:
+      if td.query_root_id:
+        return redirect("targetdataset_query_builder", pk=td.pk)
 
-  # Block contract-changing actions if downstream depends on this dataset
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
-    return redirect("targetdataset_query_builder", pk=td.pk)
-
-  if getattr(td, "query_root", None):
-    return redirect("targetdataset_query_builder", pk=td.pk)
-
-  QueryNode = apps.get_model("metadata", "QueryNode")
-  QuerySelectNode = apps.get_model("metadata", "QuerySelectNode")
-
-  with transaction.atomic():
-    root = QueryNode(
-      target_dataset=td,
-      node_type="select",
-      name="Base select",
-      active=True,
-    )
-    _save_with_actor(root, actor)
-
-    select = QuerySelectNode(      
-      node=root,
-      use_dataset_definition=True,
-    )
-    _save_with_actor(select, actor)
-
-    td.query_root = root
-    td.query_head = root
-    _save_with_actor(td, actor, update_fields=["query_root", "query_head"])
+      QueryNode = apps.get_model("metadata", "QueryNode")
+      QuerySelectNode = apps.get_model("metadata", "QuerySelectNode")
+      root = QueryNode(
+        target_dataset=td, node_type="select", name="Base select", active=True,
+      )
+      _save_with_actor(root, actor)
+      select = QuerySelectNode(node=root, use_dataset_definition=True)
+      _save_with_actor(select, actor)
+      td.query_root = root
+      td.query_head = root
+      _save_with_actor(td, actor, update_fields=["query_root", "query_head"])
+  except QueryGraphMutationError as exc:
+    messages.error(request, str(exc))
 
   return redirect("targetdataset_query_builder", pk=td.pk)
 
+
 @login_required
+@permission_required("metadata.change_targetdataset", raise_exception=True)
 @require_POST
 def targetdataset_reset_query_root(request, pk: int):
   """
@@ -2526,9 +2557,6 @@ def targetdataset_reset_query_root(request, pk: int):
     messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
     return redirect("targetdataset_query_builder", td.pk)
   
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
-    return redirect("targetdataset_query_builder", pk=td.pk)
 
   root = getattr(td, "query_root", None)
   if not root:
@@ -2541,55 +2569,66 @@ def targetdataset_reset_query_root(request, pk: int):
   QueryUnionBranch = apps.get_model("metadata", "QueryUnionBranch")
   QueryWindowNode = apps.get_model("metadata", "QueryWindowNode")
 
-  with transaction.atomic():
-    # 1) detach root first (so builder switches back immediately)
-    td.query_root = None
-    td.query_head = None
-    _save_with_actor(td, actor, update_fields=["query_root", "query_head"])
+  if not query_tree_mutations_allowed_for_dataset(td) and QueryNode.objects.filter(
+    target_dataset=td, active=True,
+  ).exclude(node_type__in=("select", "filter")).exists():
+    messages.error(request, query_tree_mutation_block_reason(td))
+    return redirect("targetdataset_query_builder", pk=td.pk)
 
-    # 2) delete query graph owned by this dataset
-    # PROTECT FKs between nodes mean we must delete "consumers" first.
-    # We do a simple leaf-stripping loop: delete nodes that are not referenced as an input.
-    remaining = QueryNode.objects.filter(target_dataset=td)
+  try:
+    with preserve_query_output_contract(td, actor=actor) as td:
+      # 1) detach root first (so builder switches back immediately)
+      td.query_root = None
+      td.query_head = None
+      _save_with_actor(td, actor, update_fields=["query_root", "query_head"])
 
-    # safety valve to avoid infinite loops
-    max_iters = 1000
-    iters = 0
-    while remaining.exists():
-      iters += 1
-      if iters > max_iters:
-        raise RuntimeError("Reset failed: exceeded iteration limit while deleting query graph.")
-
-      referenced_ids = set()
-      referenced_ids.update(
-        QueryFilterNode.objects.filter(node__target_dataset=td)
-        .exclude(input_node_id__isnull=True)
-        .values_list("input_node_id", flat=True)
-      )
-      referenced_ids.update(
-        QueryAggregateNode.objects.filter(node__target_dataset=td)
-        .exclude(input_node_id__isnull=True)
-        .values_list("input_node_id", flat=True)
-      )
-      referenced_ids.update(
-        QueryUnionBranch.objects.filter(union_node__node__target_dataset=td)
-        .exclude(input_node_id__isnull=True)
-        .values_list("input_node_id", flat=True)
-      )
-      referenced_ids.update(
-        QueryWindowNode.objects.filter(node__target_dataset=td)
-        .exclude(input_node_id__isnull=True)
-        .values_list("input_node_id", flat=True)
-      )
-
-      deletable = remaining.exclude(id__in=referenced_ids)
-      if not deletable.exists():
-        # This should not happen if validators prevent cycles/shared refs.
-        raise RuntimeError(
-          "Reset failed: query graph contains a cycle or shared references that prevent safe deletion."
-        )
-      deletable.delete()
+      # 2) delete query graph owned by this dataset
+      # PROTECT FKs between nodes mean we must delete "consumers" first.
+      # We do a simple leaf-stripping loop: delete nodes that are not referenced as an input.
       remaining = QueryNode.objects.filter(target_dataset=td)
+
+      # safety valve to avoid infinite loops
+      max_iters = 1000
+      iters = 0
+      while remaining.exists():
+        iters += 1
+        if iters > max_iters:
+          raise RuntimeError("Reset failed: exceeded iteration limit while deleting query graph.")
+
+        referenced_ids = set()
+        referenced_ids.update(
+          QueryFilterNode.objects.filter(node__target_dataset=td)
+          .exclude(input_node_id__isnull=True)
+          .values_list("input_node_id", flat=True)
+        )
+        referenced_ids.update(
+          QueryAggregateNode.objects.filter(node__target_dataset=td)
+          .exclude(input_node_id__isnull=True)
+          .values_list("input_node_id", flat=True)
+        )
+        referenced_ids.update(
+          QueryUnionBranch.objects.filter(union_node__node__target_dataset=td)
+          .exclude(input_node_id__isnull=True)
+          .values_list("input_node_id", flat=True)
+        )
+        referenced_ids.update(
+          QueryWindowNode.objects.filter(node__target_dataset=td)
+          .exclude(input_node_id__isnull=True)
+          .values_list("input_node_id", flat=True)
+        )
+
+        deletable = remaining.exclude(id__in=referenced_ids)
+        if not deletable.exists():
+          # This should not happen if validators prevent cycles/shared refs.
+          raise RuntimeError(
+            "Reset failed: query graph contains a cycle or shared references that prevent safe deletion."
+          )
+        deletable.delete()
+        remaining = QueryNode.objects.filter(target_dataset=td)
+
+  except (QueryGraphMutationError, RuntimeError) as exc:
+    messages.error(request, str(exc))
+    return redirect("targetdataset_query_builder", pk=td.pk)
 
   messages.success(request, "Custom query logic has been disabled and reset.")
   return redirect("targetdataset_query_builder", pk=td.pk)
@@ -2742,9 +2781,6 @@ def targetdataset_move_query_node(request, pk: int) -> HttpResponse:
   if not query_tree_allowed_for_dataset(td):
     messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
     return redirect("targetdataset_query_builder", pk=td.pk)
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
-    return redirect("targetdataset_query_builder", pk=td.pk)
 
   QueryNode = apps.get_model("metadata", "QueryNode")
   try:
@@ -2756,13 +2792,15 @@ def targetdataset_move_query_node(request, pk: int) -> HttpResponse:
       node_type__in=("filter", "aggregate", "window"),
     )
     placement, target_node_id, branch_id = _query_builder_placement(request)
-    _move_query_builder_node(
-      td,
-      node,
-      placement=placement,
-      target_node_id=target_node_id,
-      branch_id=branch_id,
-    )
+    if node.node_type != "filter" and not query_tree_mutations_allowed_for_dataset(td):
+      raise QueryGraphMutationError(
+        "Moving an Aggregate changes the grain contract of a consumed dataset."
+        if node.node_type == "aggregate" else query_tree_mutation_block_reason(td))
+    guard = preserve_query_output_contract if placement == "after_head" else preserve_query_step_contract
+    with guard(td, actor=request.user) as td:
+      _move_query_builder_node(
+        td, node, placement=placement, target_node_id=target_node_id, branch_id=branch_id,
+      )
   except (TypeError, ValueError, QueryGraphMutationError) as exc:
     messages.error(request, str(exc))
     return redirect(f"{reverse('targetdataset_query_builder', args=[td.pk])}?move_node={request.POST.get('node_id', '')}")
@@ -2775,13 +2813,10 @@ def targetdataset_move_query_node(request, pk: int) -> HttpResponse:
 @permission_required("metadata.change_targetdataset", raise_exception=True)
 @require_POST
 def targetdataset_remove_query_node(request, pk: int) -> HttpResponse:
-  """Remove one FILTER, AGGREGATE or WINDOW step from the active query graph."""
+  """Remove a unary query step or a single-branch pass-through UNION."""
   td = get_object_or_404(TargetDataset, pk=pk)
   if not query_tree_allowed_for_dataset(td):
     messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
-    return redirect("targetdataset_query_builder", pk=td.pk)
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
     return redirect("targetdataset_query_builder", pk=td.pk)
 
   QueryNode = apps.get_model("metadata", "QueryNode")
@@ -2791,14 +2826,22 @@ def targetdataset_remove_query_node(request, pk: int) -> HttpResponse:
       QueryNode,
       pk=node_id,
       target_dataset=td,
-      node_type__in=("filter", "aggregate", "window"),
+      node_type__in=("filter", "aggregate", "window", "union"),
     )
-    remove_unary_node(td, node)
+    if node.node_type == "aggregate" and not query_tree_mutations_allowed_for_dataset(td):
+      raise QueryGraphMutationError("An Aggregate defines the dataset grain and cannot be removed while downstream datasets depend on it.")
+    guard = (evolve_window_output_contract if node.node_type == "window" else
+             preserve_query_step_contract if node.node_type == "filter" else preserve_query_output_contract)
+    with guard(td, actor=request.user) as td:
+      if node.node_type == "union":
+        remove_passthrough_union_node(td, node)
+      else:
+        remove_unary_node(td, node)
+      trigger_query_contract_column_sync(td, actor=request.user)
   except (TypeError, ValueError, QueryGraphMutationError) as exc:
     messages.error(request, str(exc))
     return redirect("targetdataset_query_builder", pk=td.pk)
 
-  trigger_query_contract_column_sync(td, actor=request.user)
   messages.success(request, "Query step removed. The resulting query contract is valid.")
   return redirect("targetdataset_query_builder", pk=td.pk)
 
@@ -2848,12 +2891,9 @@ def targetdataset_add_filter_node(request, pk: int) -> HttpResponse:
   td = get_object_or_404(TargetDataset, pk=pk)
   actor = _get_actor_from_request(request)
 
-  if not query_tree_allowed_for_dataset(td):
-    messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
-    return redirect("targetdataset_query_builder", td.pk)
-
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
+  reason = preserving_query_mutation_block_reason(td)
+  if reason:
+    messages.error(request, reason)
     return redirect("targetdataset_query_builder", pk=td.pk)
 
   query_root = getattr(td, "query_root", None)
@@ -2883,7 +2923,17 @@ def targetdataset_add_filter_node(request, pk: int) -> HttpResponse:
     QueryFilterNode = apps.get_model("metadata", "QueryFilterNode")
 
     try:
-      with transaction.atomic():
+      guard = preserve_query_output_contract if placement == "after_head" else preserve_query_step_contract
+      with guard(td, actor=actor) as td:
+        # Resolve placement again from the locked dataset, not a stale preview.
+        input_node = _query_builder_placement_input(
+          td, placement=placement, target_node_id=target_node_id, branch_id=branch_id,
+        )
+        form = QueryFilterAuthoringForm(
+          request.POST, column_names=_query_filter_column_names(input_node, td),
+        )
+        if not form.is_valid():
+          raise QueryGraphMutationError("The filter input contract changed. Review the predicate.")
         new_node = QueryNode(
           target_dataset=td,
           node_type="filter",
@@ -2908,6 +2958,7 @@ def targetdataset_add_filter_node(request, pk: int) -> HttpResponse:
         )
     except QueryGraphMutationError as exc:
       messages.error(request, str(exc))
+      return redirect("targetdataset_query_builder", pk=td.pk)
     else:
       messages.success(request, "FILTER step created at the selected query position.")
       return redirect("queryfilter_edit", pk=filter_node.pk)
@@ -2935,12 +2986,9 @@ def queryfilter_edit(request, pk: int) -> HttpResponse:
   td = filter_node.node.target_dataset
   actor = _get_actor_from_request(request)
 
-  if not query_tree_allowed_for_dataset(td):
-    messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
-    return redirect("targetdataset_query_builder", td.pk)
-
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
+  reason = preserving_query_mutation_block_reason(td)
+  if reason:
+    messages.error(request, reason)
     return redirect("targetdataset_query_builder", pk=td.pk)
 
   column_names = _query_filter_column_names(filter_node.input_node, td)
@@ -2951,8 +2999,21 @@ def queryfilter_edit(request, pk: int) -> HttpResponse:
   )
 
   if request.method == "POST" and form.is_valid():
-    filter_node.predicate = form.cleaned_data["predicate"]
-    _save_with_actor(filter_node, actor, update_fields=["predicate"])
+    try:
+      with preserve_query_step_contract(td, actor=actor) as td:
+        filter_node = get_object_or_404(
+          QueryFilterNode, pk=pk, node__target_dataset=td,
+        )
+        form = QueryFilterAuthoringForm(
+          request.POST, column_names=_query_filter_column_names(filter_node.input_node, td),
+        )
+        if not form.is_valid():
+          raise QueryGraphMutationError("The filter input contract changed. Review the predicate.")
+        filter_node.predicate = form.cleaned_data["predicate"]
+        _save_with_actor(filter_node, actor, update_fields=["predicate"])
+    except QueryGraphMutationError as exc:
+      messages.error(request, str(exc))
+      return redirect("queryfilter_edit", pk=pk)
     messages.success(request, "FILTER predicate saved.")
     return redirect("queryfilter_edit", pk=filter_node.pk)
 
@@ -2975,26 +3036,19 @@ def targetdataset_add_window_node(request, pk: int) -> HttpResponse:
   if not query_tree_allowed_for_dataset(td):
     messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
     return redirect("targetdataset_query_builder", td.pk)
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
-    return redirect("targetdataset_query_builder", pk=td.pk)
   if not getattr(td, "query_root", None):
     return HttpResponseBadRequest("No query root configured. Enable custom query logic first.")
 
   try:
     placement, target_node_id, branch_id = _query_builder_placement(request)
-    input_node = _query_builder_placement_input(
-      td,
-      placement=placement,
-      target_node_id=target_node_id,
-      branch_id=branch_id,
-    )
-
     QueryNode = apps.get_model("metadata", "QueryNode")
     QueryWindowNode = apps.get_model("metadata", "QueryWindowNode")
     QueryWindowColumn = apps.get_model("metadata", "QueryWindowColumn")
 
-    with transaction.atomic():
+    with evolve_window_output_contract(td, actor=actor) as td:
+      input_node = _query_builder_placement_input(
+        td, placement=placement, target_node_id=target_node_id, branch_id=branch_id,
+      )
       new_node = QueryNode(
         target_dataset=td,
         node_type="window",
@@ -3025,7 +3079,7 @@ def targetdataset_add_window_node(request, pk: int) -> HttpResponse:
 
   messages.success(
     request,
-    "Window step created at the selected query position. Configure its columns and ordering next."
+    "Window step created. Complete any missing window configuration."
   )
   return redirect("querywindowcolumn_list", parent_pk=window.pk)
 
@@ -3040,7 +3094,7 @@ def targetdataset_add_aggregate_node(request, pk: int) -> HttpResponse:
     messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
     return redirect("targetdataset_query_builder", td.pk)
   if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
+    messages.error(request, "Adding an Aggregate may redefine the dataset grain. Create a new dataset or remove downstream dependencies first.")
     return redirect("targetdataset_query_builder", pk=td.pk)
   if not getattr(td, "query_root", None):
     return HttpResponseBadRequest("No query root configured. Enable custom query logic first.")
@@ -3093,9 +3147,6 @@ def targetdataset_add_union_node(request, pk: int) -> HttpResponse:
   if not query_tree_allowed_for_dataset(td):
     messages.error(request, "Custom query logic is only allowed in bizcore/serving.")
     return redirect("targetdataset_query_builder", td.pk)
-  if not query_tree_mutations_allowed_for_dataset(td):
-    messages.error(request, query_tree_mutation_block_reason(td))
-    return redirect("targetdataset_query_builder", pk=td.pk)
   if not getattr(td, "query_root", None):
     return HttpResponseBadRequest("No query root configured. Enable custom query logic first.")
 
@@ -3104,7 +3155,18 @@ def targetdataset_add_union_node(request, pk: int) -> HttpResponse:
     QueryNode = apps.get_model("metadata", "QueryNode")
     QueryUnionNode = apps.get_model("metadata", "QueryUnionNode")
 
-    with transaction.atomic():
+    with preserve_query_output_contract(td, actor=actor) as td:
+      if not query_tree_mutations_allowed_for_dataset(td):
+        if placement != "after_head":
+          raise QueryGraphMutationError(
+            "For a consumed dataset, add a UNION after the current query output to preserve its interface."
+          )
+        if QueryNode.objects.filter(target_dataset=td, active=True).exclude(
+          node_type__in=("select", "filter"),
+        ).exists():
+          raise QueryGraphMutationError(
+            "Adding a UNION to a consumed dataset requires a SELECT/FILTER query."
+          )
       new_node = QueryNode(
         target_dataset=td,
         node_type="union",
@@ -3122,13 +3184,17 @@ def targetdataset_add_union_node(request, pk: int) -> HttpResponse:
         branch_id=branch_id,
         is_union=True,
       )
+      if not query_tree_mutations_allowed_for_dataset(td):
+        from metadata.services.query_output_contract_guard import _validate_query_graph
+        td.refresh_from_db()
+        _validate_query_graph(td)
   except QueryGraphMutationError as exc:
     messages.error(request, str(exc))
     return redirect("targetdataset_query_builder", pk=td.pk)
 
   messages.success(
     request,
-    "UNION step created at the selected query position. Define its output columns and additional branches next."
+    "UNION step created with the input schema and first branch mappings."
   )
   return redirect("queryunionoutputcolumn_list", parent_pk=union.pk)
 
@@ -3146,6 +3212,9 @@ def queryunion_copy_output_schema_from_branch(request, parent_pk: int) -> HttpRe
   """
   union_node = get_object_or_404(QueryUnionNode, pk=parent_pk)
   actor = _get_actor_from_request(request)
+  if not query_tree_mutations_allowed_for_dataset(union_node.node.target_dataset):
+    messages.error(request, "The published UNION output schema is protected by downstream dependencies.")
+    return redirect("queryunionoutputcolumn_list", parent_pk=union_node.pk)
 
   branch_id = request.POST.get("branch_id")
   if not branch_id:
@@ -3264,11 +3333,18 @@ def queryunionbranch_apply_safe_matches(request, parent_pk: int) -> HttpResponse
   """Apply only deterministic missing UNION mappings and return to reconciliation review."""
   branch = get_object_or_404(QueryUnionBranch.objects.select_related("union_node"), pk=parent_pk)
   actor = _get_actor_from_request(request)
+  td = branch.union_node.node.target_dataset
+  guarded = not query_tree_mutations_allowed_for_dataset(td)
+  if guarded and preserving_query_mutation_block_reason(td):
+    messages.error(request, preserving_query_mutation_block_reason(td))
+    return redirect("queryunion_reconciliation", pk=branch.union_node_id)
   try:
     from metadata.services.union_reconciliation import apply_safe_union_branch_automap
-    before = branch.mappings.count()
-    report = apply_safe_union_branch_automap(branch, actor=actor)
-    created = max(branch.mappings.count() - before, 0)
+    guard = evolve_union_branch_contract(td, branch.union_node_id, actor=actor) if guarded else nullcontext()
+    with guard:
+      before = branch.mappings.count()
+      report = apply_safe_union_branch_automap(branch, actor=actor, require_known_types=guarded)
+      created = max(branch.mappings.count() - before, 0)
   except Exception as exc:
     messages.error(request, f"Could not apply safe UNION matches: {exc}")
     return redirect("queryunion_reconciliation", pk=branch.union_node_id)
@@ -3280,7 +3356,7 @@ def queryunionbranch_apply_safe_matches(request, parent_pk: int) -> HttpResponse
 
   attention = sum(
     1 for item in report.assessments
-    if item.status not in {"valid", "automap_candidate"}
+    if item.status != "valid"
   )
   if attention:
     messages.warning(request, f"{attention} mapping(s) still require review.")
@@ -3293,12 +3369,18 @@ def queryunionbranch_automap_by_name(request, parent_pk: int) -> HttpResponse:
   """Safely auto-map missing UNION branch mappings by exact column name."""
   branch = get_object_or_404(QueryUnionBranch, pk=parent_pk)
   actor = _get_actor_from_request(request)
-
+  td = branch.union_node.node.target_dataset
+  guarded = not query_tree_mutations_allowed_for_dataset(td)
+  if guarded and preserving_query_mutation_block_reason(td):
+    messages.error(request, preserving_query_mutation_block_reason(td))
+    return redirect("queryunion_reconciliation", pk=branch.union_node_id)
   try:
     from metadata.services.union_reconciliation import apply_safe_union_branch_automap
-    before = branch.mappings.count()
-    report = apply_safe_union_branch_automap(branch, actor=actor)
-    after = branch.mappings.count()
+    guard = evolve_union_branch_contract(td, branch.union_node_id, actor=actor) if guarded else nullcontext()
+    with guard:
+      before = branch.mappings.count()
+      report = apply_safe_union_branch_automap(branch, actor=actor, require_known_types=guarded)
+      after = branch.mappings.count()
   except Exception as e:
     messages.error(request, f"Could not auto-map UNION branch: {e}")
     return redirect("queryunionbranchmapping_list", parent_pk=branch.pk)
@@ -3306,7 +3388,7 @@ def queryunionbranch_automap_by_name(request, parent_pk: int) -> HttpResponse:
   created = max(after - before, 0)
   attention = sum(
     1 for item in report.assessments
-    if item.status not in {"valid", "automap_candidate"}
+    if item.status != "valid"
   )
   if created:
     messages.success(request, f"Auto-map created {created} deterministic mapping(s).")
@@ -3495,6 +3577,9 @@ def queryunion_set_as_head(request, parent_pk: int) -> HttpResponse:
   union = get_object_or_404(QueryUnionNode, pk=parent_pk)
   td = union.node.target_dataset
   actor = _get_actor_from_request(request)
+  if not query_tree_mutations_allowed_for_dataset(td):
+    messages.error(request, "The published query output cannot be reassigned while downstream datasets depend on it.")
+    return redirect("queryunionbranch_list", parent_pk=union.pk)
 
   issues = _normalize_issues(validate_query_tree_integrity(td))
   union_issues = [(lvl, msg) for (lvl, msg) in issues if "union" in (msg or "").lower()]

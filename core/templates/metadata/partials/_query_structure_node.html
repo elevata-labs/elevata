@@ -38,6 +38,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
           <div class="query-structure-branch-end">
             <span>Branch output</span>
           </div>
+          {% if branch_item.reconciliation.unresolved_outputs %}
+            <div class="small mt-2">
+              <span class="badge badge-health-warning">Incomplete reconciliation</span>
+              <div class="text-muted mt-1">Review mappings for: {{ branch_item.reconciliation.unresolved_outputs|join:", " }}.</div>
+              <div class="text-muted">Extend the branch projection or <a href="{% url 'queryunionbranchmapping_list' branch_item.branch.pk %}">configure mappings</a>.</div>
+            </div>
+          {% endif %}
         </div>
       {% empty %}
         <div class="query-structure-empty">
@@ -62,6 +69,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
       </div>
       {% if structure.operator %}
         <div class="query-structure-actions">
+          {% if structure.branch_count == 1 and structure.mode_label == "UNION ALL" and structure.node.target_dataset_id == dataset.pk %}
+            <form method="post" action="{% url 'targetdataset_remove_query_node' dataset.pk %}" class="d-inline" onsubmit="return window.confirm('Remove this query step?');">
+              {% csrf_token %}
+              <input type="hidden" name="node_id" value="{{ structure.node.pk }}">
+              <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i> Remove</button>
+            </form>
+          {% endif %}
           <a href="{% url 'queryunionnode_list' structure.node.pk %}" class="btn btn-sm btn-outline-secondary">Settings</a>
           <a href="{% url 'queryunionbranch_list' structure.operator.pk %}" class="btn btn-sm btn-outline-secondary">Branches</a>
           <a href="{% url 'queryunionoutputcolumn_list' structure.operator.pk %}" class="btn btn-sm btn-outline-secondary">Output columns</a>
@@ -118,7 +132,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
           {% endif %}
         {% endif %}
         {% if structure.type == "select" %}
-          <a href="{% url 'queryselectnode_list' structure.node.pk %}" class="btn btn-sm btn-outline-secondary">Settings</a>
+          <a href="{% url 'queryselectnode_list' structure.node.pk %}?origin_dataset={{ dataset.pk }}" class="btn btn-sm btn-outline-secondary">Settings</a>
         {% elif structure.type == "filter" and structure.operator %}
           <a href="{% url 'queryfilter_edit' structure.operator.pk %}" class="btn btn-sm btn-outline-secondary">Filter</a>
         {% elif structure.type == "aggregate" and structure.operator %}
@@ -130,6 +144,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
           <a href="{% url 'querywindowcolumn_list' structure.operator.pk %}" class="btn btn-sm btn-outline-secondary">Columns</a>
         {% endif %}
       </div>
+      {% if structure.window_issues %}
+        <div class="small mt-2">
+          <span class="badge badge-health-warning">Incomplete</span>
+          {% for issue in structure.window_issues %}<div class="text-muted">{{ issue }}</div>{% endfor %}
+        </div>
+      {% endif %}
     </div>
   {% endif %}
 {% endif %}

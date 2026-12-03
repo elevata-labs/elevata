@@ -471,6 +471,8 @@ Approval checks compare the stored Approval Artifact with the current scoped Arc
 
 Controlled execution runs through the load runner. It does not bypass preflight validation, materialization policy checks, Architecture Guard enforcement, or approval matching.
 
+Handle Deletes is an operational merge policy, not a standalone Architecture Change. Its activation or deactivation alone does not require an Architecture Approval or a full rebuild. The Execution Preview identifies steps with effective merge delete detection and binds that policy to interactive controlled execution. If the preview changes before execution, refresh Architecture Control and execute the current preview. Full rebuilds and reused datasets do not run explicit merge delete detection. The load runner still enforces applicable contracts and runtime safety checks and reports the executed load mode and delete policy in the captured output.
+
 Execution uses the selected Architecture Control scope:
 
 | Scope | Execution behavior |

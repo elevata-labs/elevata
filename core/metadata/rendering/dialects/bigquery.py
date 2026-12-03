@@ -23,6 +23,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 import os
+import json
 import time
 from typing import Any, Sequence
 from datetime import date, datetime, time as dt_time, timezone
@@ -54,6 +55,8 @@ class BigQueryExecutionEngine:
     - execute(sql: str) -> rows_affected | None
     - execute_many(insert_sql: str, params: list[tuple]) -> int
   """
+
+  supports_scripted_merge = True
 
   def __init__(self, client: bigquery.Client, *, location: str = "EU"):
     self.client = client
@@ -294,7 +297,7 @@ class BigQueryDialect(SqlDialect):
       
     location = os.getenv("GOOGLE_BIGQUERY_LOCATION", "EU").strip() or "EU"
     client = bigquery.Client(project=project)
-    return BigQueryExecutionEngine(client, location=location)
+    return self._bind_execution_engine(BigQueryExecutionEngine(client, location=location))
 
   # ---------------------------------------------------------------------------
   # 2. Identifier & quoting
@@ -628,6 +631,35 @@ class BigQueryDialect(SqlDialect):
       select_sql += "\nFROM (SELECT 1) AS _elevata_single_row\nWHERE " + where_sql
     return select_sql
 
+
+  def render_atomic_merge_snapshot(
+    self, *, target_sql: str, snapshot_name: str, source_select_sql: str,
+    columns: tuple[str, ...], snapshot_guard_column: str | None = None,
+  ) -> tuple[str, tuple[str, ...], str]:
+    """Prepare a transaction-local source with the target's column types."""
+    q = self.render_identifier
+    snapshot = f"_SESSION.{q(snapshot_name)}"
+    projected, target_cols, _ = self.render_merge_snapshot_columns(
+      columns=columns, snapshot_guard_column=snapshot_guard_column,
+    )
+    # BigQuery documents a no-op DELETE as a mutating transaction lock.
+    # Standalone append operations are not excluded by this lock.
+    lock = f"DELETE FROM {target_sql} WHERE FALSE"
+    create = f"CREATE TEMP TABLE {snapshot} AS SELECT {target_cols} FROM {target_sql} WHERE FALSE"
+    populate = f"INSERT INTO {snapshot} ({projected})\n{source_select_sql}"
+    return snapshot, (lock, create, populate), f"DROP TABLE {snapshot}"
+
+  def render_atomic_merge_script(
+    self, *, setup_sql: tuple[str, ...], validation_checks: tuple[tuple[str, str], ...],
+    merge_sql: str, cleanup_sql: str,
+  ) -> str:
+    """Run all checks and DML in one query; errors roll back the transaction."""
+    statements = ["BEGIN TRANSACTION", *setup_sql]
+    for sql, message in validation_checks:
+      diagnostic = json.dumps(message, ensure_ascii=False)
+      statements.append(f"ASSERT (\n{sql.strip().rstrip(';')}\n) = 0 AS {diagnostic}")
+    statements.extend((merge_sql, cleanup_sql, "COMMIT TRANSACTION"))
+    return "\n\n".join(sql.strip().rstrip(";") + ";" for sql in statements)
 
   def render_merge_statement(
     self,

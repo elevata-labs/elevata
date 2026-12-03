@@ -94,10 +94,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
     hx-indicator="#loading-sql-{{ object.id }}"
   >
     <i class="bi bi-diagram-3"></i>
-    Incremental MERGE
+    {% if object.target_schema.short_name == "bizcore" %}MERGE{% else %}Incremental MERGE{% endif %}
   </button>
 
-  <!-- Delete detection -->
+  <!-- Rawcore uses separate delete detection; Bizcore uses one atomic merge plan. -->
+  {% if object.target_schema.short_name != "bizcore" %}
   <button
     type="button"
     class="btn btn-primary btn-sm"
@@ -113,6 +114,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
     <i class="bi bi-trash3"></i>
     Delete Detection
   </button>
+  {% endif %}
 
   <!-- Loading indicator -->
   <div id="loading-sql-{{ object.id }}"

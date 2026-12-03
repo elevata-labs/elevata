@@ -62,6 +62,22 @@ from metadata.materialization.logging import LOAD_RUN_SNAPSHOT_REGISTRY
 
 
 class BaseExecutionEngine:
+  # An engine must explicitly opt in when it provides a native transaction
+  # and the strongest available target-write coordination for this path.
+  supports_atomic_merge = False
+  # Single-statement atomic DML with separately validated source snapshot.
+  supports_native_merge = False
+  # Server-side transaction script with validation and target DML.
+  supports_scripted_merge = False
+  dialect_name: str | None = None
+
+  def atomic_merge_transaction(self, *, target_sql: str | None = None):
+    raise NotImplementedError("Atomic merge transactions are not supported by this engine.")
+
+  def atomic_merge_rowcount(self, cursor) -> int | None:
+    """Return total DML count only if the engine can guarantee it."""
+    return None
+
   def execute(self, sql: str) -> int | None:
     raise NotImplementedError
   
@@ -147,6 +163,11 @@ class SqlDialect(ABC):
     """
     # Dialects must explicitly opt in by overriding this property.
     return False
+
+  def _bind_execution_engine(self, engine):
+    """Bind execution identity to the dialect that constructed the engine."""
+    engine.dialect_name = self.DIALECT_NAME
+    return engine
 
   def get_execution_engine(self, system) -> "BaseExecutionEngine":
     raise NotImplementedError(
@@ -1469,6 +1490,182 @@ class SqlDialect(ABC):
     """
     table_sql = self.render_table_identifier(schema_name, table_name)
     return f"SELECT COUNT(*) AS row_count\nFROM {table_sql}"
+
+
+  def render_atomic_merge_script(
+    self, *, setup_sql: tuple[str, ...], validation_checks: tuple[tuple[str, str], ...],
+    merge_sql: str, cleanup_sql: str,
+  ) -> str:
+    """Render a single server-side transaction including fail-closed checks."""
+    raise NotImplementedError(f"Scripted merge is not supported by {self.DIALECT_NAME}.")
+
+  def render_atomic_merge_snapshot(
+    self, *, target_sql: str, snapshot_name: str, source_select_sql: str,
+    columns: tuple[str, ...], snapshot_guard_column: str | None = None,
+  ) -> tuple[str, tuple[str, ...], str]:
+    """Return snapshot relation, ordered lock/create/populate SQL and cleanup SQL.
+
+    The dialect and engine coordinate target writes until commit using native
+    or runtime mechanisms and create a typed snapshot. Source
+    projection is evaluated exactly once. No target DML is allowed here.
+    Unsupported dialects must fail closed.
+    """
+    raise NotImplementedError(f"Atomic merge snapshots are not supported by {self.DIALECT_NAME}.")
+
+  def render_merge_snapshot_columns(self, *, columns, snapshot_guard_column=None,
+                                    target_alias=None, source_alias=None):
+    """Render typed target projections and optional snapshot-only integer status."""
+    q = self.render_identifier
+    def qualified(name, alias):
+      return f"{alias}.{q(name)}" if alias else q(name)
+    names = list(columns)
+    target = [qualified(c, target_alias) for c in names]
+    if snapshot_guard_column:
+      names.append(snapshot_guard_column)
+      target.append(f"0 AS {q(snapshot_guard_column)}")
+    return (", ".join(q(c) for c in names), ", ".join(target),
+            ", ".join(qualified(c, source_alias) for c in names))
+
+  def render_merge_default_status_violation(self, *, source_sql: str, guard_column: str) -> str:
+    """Reject a snapshot known to contain only default members (or no rows).
+
+    Unknown marker values do not establish an all-default snapshot. The
+    independent empty-source guard and identity checks remain mandatory.
+    """
+    flag = self.render_identifier(guard_column)
+    return (
+      "SELECT CASE WHEN EXISTS "
+      f"(SELECT 1 FROM {source_sql} WHERE {flag} IS NULL OR {flag} <> 1) "
+      "THEN 0 ELSE 1 END"
+    )
+
+  def render_merge_key_violation(self, *, relation_sql: str, keys: tuple[str, ...]) -> str:
+    """Return one scalar flag for NULL or duplicate identity tuples."""
+    if not keys:
+      raise ValueError("Merge key validation requires key columns.")
+    columns = [self.render_identifier(key) for key in keys]
+    nulls = " OR ".join(f"{col} IS NULL" for col in columns)
+    group = ", ".join(columns)
+    return (
+      "SELECT CASE WHEN EXISTS (\n"
+      f"  SELECT 1 FROM {relation_sql} WHERE {nulls}\n"
+      ") OR EXISTS (\n"
+      f"  SELECT 1 FROM {relation_sql} GROUP BY {group} HAVING COUNT(*) > 1\n"
+      ") THEN 1 ELSE 0 END"
+    )
+
+
+  def render_merge_matched_target_key_violation(
+    self, *, source_sql: str, target_sql: str, keys: tuple[str, ...],
+  ) -> str:
+    """Detect duplicate target tuples among identities present in the source.
+
+    Source keys must already be non-null. Unmatched target rows are outside
+    this check; it does not establish global target integrity.
+    """
+    if not keys:
+      raise ValueError("Merge key validation requires key columns.")
+    q = self.render_identifier
+    def col(alias, name):
+      return f"{q(alias)}.{q(name)}"
+    matches = " AND ".join(f"{col('s', k)} = {col('t', k)}" for k in keys)
+    group = ", ".join(col('t', k) for k in keys)
+    return (
+      "SELECT CASE WHEN EXISTS (\n"
+      f"  SELECT 1 FROM {target_sql} AS {q('t')}\n"
+      f"  WHERE EXISTS (SELECT 1 FROM {source_sql} AS {q('s')} WHERE {matches})\n"
+      f"  GROUP BY {group} HAVING COUNT(*) > 1\n"
+      ") THEN 1 ELSE 0 END"
+    )
+
+
+  def render_merge_full_identity_violation(
+    self, *, source_sql: str, target_sql: str,
+    match_keys: tuple[str, ...], immutable_columns: tuple[str, ...],
+  ) -> str:
+    """Detect conflicting identity tuples after full key uniqueness checks.
+
+    Each relation has at most one row per match key and no NULL match keys.
+    Deduplicate identical tuples across both relations, then detect keys with
+    multiple distinct tuples. GROUP BY also treats equal NULL attributes as
+    identical. No cross-relation join or per-row target lookup is needed.
+    """
+    if not match_keys or not set(match_keys).issubset(immutable_columns) or not set(immutable_columns).difference(match_keys):
+      raise ValueError("Full merge identity validation requires match and non-match identity columns.")
+    q = self.render_identifier
+    cols = ", ".join(q(c) for c in immutable_columns)
+    keys = ", ".join(q(c) for c in match_keys)
+    return (
+      "SELECT CASE WHEN EXISTS (\n"
+      f"  SELECT 1 FROM (\n"
+      f"    SELECT {cols} FROM (\n"
+      f"      SELECT {cols} FROM {source_sql}\n"
+      f"      UNION ALL\n"
+      f"      SELECT {cols} FROM {target_sql}\n"
+      f"    ) AS {q('identity_rows')} GROUP BY {cols}\n"
+      f"  ) AS {q('identity_pairs')} GROUP BY {keys} HAVING COUNT(*) > 1\n"
+      ") THEN 1 ELSE 0 END"
+    )
+
+
+  def render_merge_identity_violation(
+    self, *, source_sql: str, target_sql: str,
+    match_keys: tuple[str, ...], immutable_columns: tuple[str, ...],
+  ) -> str:
+    """Detect changes to immutable identity columns on matching rows."""
+    if not match_keys or not immutable_columns:
+      raise ValueError("Merge identity validation requires key columns.")
+    q = self.render_identifier
+    def col(alias, name):
+      return f"{q(alias)}.{q(name)}"
+    matches = " AND ".join(f"{col('s', k)} = {col('t', k)}" for k in match_keys)
+    differences = []
+    for name in immutable_columns:
+      if name in match_keys:
+        continue
+      a, b = col("s", name), col("t", name)
+      differences.append(
+        f"({a} <> {b} OR ({a} IS NULL AND {b} IS NOT NULL) "
+        f"OR ({a} IS NOT NULL AND {b} IS NULL))"
+      )
+    if not differences:
+      raise ValueError("Merge identity validation requires non-match identity columns.")
+    return (
+      "SELECT CASE WHEN EXISTS (\n"
+      f"  SELECT 1 FROM {source_sql} AS {q('s')}\n"
+      f"  JOIN {target_sql} AS {q('t')} ON {matches}\n"
+      f"  WHERE {' OR '.join(differences)}\n"
+      ") THEN 1 ELSE 0 END"
+    )
+
+
+  def render_merge_delete_eligibility(self, *, protected_flags: tuple[str, ...], target_alias: str = "t") -> str:
+    """Only explicitly false member flags permit deletion; NULL is protected."""
+    q = self.render_identifier
+    return " AND ".join(
+      f"{q(target_alias)}.{q(c)} = {self.render_literal(False)}" for c in protected_flags
+    ) or "1 = 1"
+
+  def render_merge_empty_source_violation(self, *, source_sql: str) -> str:
+    return f"SELECT CASE WHEN EXISTS (SELECT 1 FROM {source_sql}) THEN 0 ELSE 1 END"
+
+  def render_merge_no_ordinary_source_violation(self, *, source_sql: str,
+                                                protected_flags: tuple[str, ...]) -> str:
+    """A source containing only protected/unknown members cannot authorize deletion."""
+    eligible = self.render_merge_delete_eligibility(protected_flags=protected_flags, target_alias="s")
+    return (f"SELECT CASE WHEN EXISTS (SELECT 1 FROM {source_sql} AS {self.render_identifier('s')} "
+            f"WHERE {eligible}) THEN 0 ELSE 1 END")
+
+  def render_full_source_merge(self, *, target_fqn: str, source_select_sql: str,
+                               key_columns: list[str], update_columns: list[str],
+                               insert_columns: list[str], protected_flags: tuple[str, ...]) -> str:
+    """Render a complete-source synchronization using one native MERGE."""
+    sql = self.render_merge_statement(
+      target_fqn=target_fqn, source_select_sql=source_select_sql,
+      key_columns=key_columns, update_columns=update_columns, insert_columns=insert_columns,
+    )
+    eligible = self.render_merge_delete_eligibility(protected_flags=protected_flags)
+    return sql.rstrip().rstrip(";") + f"\nWHEN NOT MATCHED BY SOURCE AND ({eligible}) THEN DELETE;"
 
 
   def render_merge_statement(

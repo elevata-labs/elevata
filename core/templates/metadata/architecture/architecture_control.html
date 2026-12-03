@@ -791,7 +791,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
                   {% for step in execution_preview.steps|slice:":12" %}
                     <tr>
                       <td>{{ forloop.counter }}</td>
-                      <td><code>{{ step.dataset_key }}</code></td>
+                      <td>
+                        <code>{{ step.dataset_key }}</code>
+                        {% if step.merge_delete_enabled %}
+                          <span class="badge text-bg-light border">Handle Deletes</span>
+                        {% endif %}
+                      </td>
                       <td>
                         {% if step.upstream_keys %}
                           {% for upstream_key in step.upstream_keys %}
@@ -835,7 +840,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
                       {% for step in execution_preview.steps|slice:"12:" %}
                         <tr>
                           <td>{{ forloop.counter|add:"12" }}</td>
-                          <td><code>{{ step.dataset_key }}</code></td>
+                          <td>
+                            <code>{{ step.dataset_key }}</code>
+                            {% if step.merge_delete_enabled %}
+                              <span class="badge text-bg-light border">Handle Deletes</span>
+                            {% endif %}
+                          </td>
                           <td>
                             {% if step.upstream_keys %}
                               {% for upstream_key in step.upstream_keys %}
@@ -954,6 +964,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
             {% if execution_no_deps %}
               <input type="hidden" name="execution_no_deps" value="1">
             {% endif %}
+            <input type="hidden" name="preview_fingerprint" value="{{ execution_preview.preview_fingerprint }}">
 
             <button
               id="architecture-control-execute-button"

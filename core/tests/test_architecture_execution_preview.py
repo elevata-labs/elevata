@@ -607,3 +607,28 @@ def test_build_architecture_execution_preview_blocks_impact_plan_errors(
   assert preview.gate.status == "impact_plan_unavailable"
   assert preview.gate.can_execute is False
   assert "Impact evidence resolution failed." in preview.gate.message
+
+
+def test_execution_preview_binds_effective_merge_delete_policy(monkeypatch):
+  root = _target_dataset("bizcore", "Customer", 1)
+  root.incremental_strategy = "merge"
+  root.materialization_type = "table"
+  root.handle_deletes = False
+  context = _context()
+  _patch_execution_scope(monkeypatch, roots=[root], execution_order=[root])
+
+  def preview():
+    return execution_preview.build_architecture_execution_preview(context.scope, control_context=context)
+
+  before = preview()
+  root.handle_deletes = True
+  after = preview()
+  assert after.merge_delete_dataset_keys == ("bizcore.Customer",)
+  assert after.steps[0].merge_delete_enabled is True
+  assert after.preview_fingerprint != before.preview_fingerprint
+  assert after.report_fingerprint == before.report_fingerprint
+  root.incremental_strategy = "full"
+  full = preview()
+  root.handle_deletes = False
+  assert preview().preview_fingerprint == full.preview_fingerprint
+  assert not full.merge_delete_dataset_keys

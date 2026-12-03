@@ -233,36 +233,55 @@
       kind.appendChild(prompt);
       ["text", "number", "boolean", "null"].forEach(k => kind.appendChild(el("option", {value: k}, k.charAt(0).toUpperCase() + k.slice(1))));
       const valueInput = el("input", {type: "text", class: "form-control form-control-sm"});
+      const booleanInput = el("select", {class: "form-select form-select-sm", ariaLabel: "Boolean value"});
+      booleanInput.appendChild(el("option", {value: "", disabled: true}, "Choose boolean value..."));
+      booleanInput.appendChild(el("option", {value: "true"}, "True"));
+      booleanInput.appendChild(el("option", {value: "false"}, "False"));
       let currentKind = "";
       if (node.value === null) currentKind = "null";
-      else if (typeof node.value === "boolean") currentKind = "boolean";
+      else if (typeof node.value === "boolean" || node.value === undefined) currentKind = "boolean";
       else if (typeof node.value === "number") currentKind = "number";
       else if (typeof node.value === "string" && node.value !== "") currentKind = "text";
       kind.value = currentKind;
       if (!currentKind) prompt.selected = true;
-      valueInput.value = node.value === null ? "" : String(node.value);
+      valueInput.value = node.value == null ? "" : String(node.value);
+      booleanInput.value = typeof node.value === "boolean" ? String(node.value) : "";
       const updateLiteralInput = () => {
-        valueInput.disabled = !kind.value || kind.value === "null";
-        if (!kind.value) valueInput.placeholder = "Choose datatype first";
-        else if (kind.value === "boolean") valueInput.placeholder = "true or false";
-        else valueInput.placeholder = "value";
+        const isBoolean = kind.value === "boolean";
+        booleanInput.classList.toggle("d-none", !isBoolean);
+        booleanInput.disabled = !isBoolean;
+        valueInput.classList.toggle("d-none", isBoolean);
+        valueInput.disabled = isBoolean || !kind.value || kind.value === "null";
+        valueInput.placeholder = !kind.value ? "Choose datatype first" : "value";
       };
       const applyLiteral = () => {
         updateLiteralInput();
         if (!kind.value) return;
         if (kind.value === "null") node.value = null;
-        else if (kind.value === "boolean") node.value = String(valueInput.value).toLowerCase() === "true";
-        else if (kind.value === "number") {
+        else if (kind.value === "boolean") {
+          // No default: an unfinished selection must not become a valid false literal.
+          node.value = booleanInput.value === "true" ? true :
+            booleanInput.value === "false" ? false : undefined;
+        } else if (kind.value === "number") {
           const num = Number(valueInput.value);
           node.value = Number.isFinite(num) ? num : valueInput.value;
         } else node.value = valueInput.value;
         editor.sync();
       };
-      kind.addEventListener("change", applyLiteral);
+      kind.addEventListener("change", () => {
+        if (kind.value === "boolean") {
+          booleanInput.value = typeof node.value === "boolean" ? String(node.value) : "";
+        } else if (typeof node.value === "boolean") {
+          valueInput.value = String(node.value);
+        }
+        applyLiteral();
+      });
       valueInput.addEventListener("input", applyLiteral);
+      booleanInput.addEventListener("change", applyLiteral);
       updateLiteralInput();
       row.appendChild(kind);
       row.appendChild(valueInput);
+      row.appendChild(booleanInput);
       body.appendChild(row);
     } else if (node.type === "arithmetic") {
       const op = el("select", {class: "form-select form-select-sm mb-2", style: "max-width: 8rem"});
@@ -404,6 +423,12 @@
     }
   }
 
+  function hasIncompleteBoolean(value) {
+    if (!value || typeof value !== "object") return false;
+    if (value.type === "literal" && value.value === undefined) return true;
+    return Object.values(value).some(hasIncompleteBoolean);
+  }
+
   function humanSummary(node, editor) {
     if (!node) return "No expression defined.";
     switch (node.type) {
@@ -526,11 +551,17 @@
       }
       this.input.value = JSON.stringify(this.contract);
       this.summary.innerHTML = "";
-      const badge = el("span", {class: "badge text-bg-success"}, "Portable: " + humanSummary(this.contract.expression, this));
+      const incomplete = hasIncompleteBoolean(this.contract.expression);
+      const badge = el("span", {class: incomplete ? "badge text-bg-secondary" : "badge text-bg-success"},
+        incomplete ? "Incomplete expression" : "Portable: " + humanSummary(this.contract.expression, this));
       this.summary.appendChild(badge);
       this.clearButton.hidden = false;
       this.startButton.textContent = "Edit " + this.editorKind;
-      this.hideError();
+      if (incomplete) {
+        this.showError("Choose True or False for each Boolean literal.");
+      } else {
+        this.hideError();
+      }
     }
 
     renderInitialChooser() {

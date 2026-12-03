@@ -127,17 +127,18 @@ def test_union_builder_accepts_required_input_columns_parameter(monkeypatch):
   The union node also requires output_columns (contract) and branch mappings, so we provide them.
   """
   import metadata.rendering.builder as builder
-  from metadata.rendering.logical_plan import LogicalSelect, SourceTable
+  from metadata.rendering.logical_plan import LogicalSelect, SourceTable, SelectItem
+  from metadata.rendering.expr import ColumnRef
+
+  captured = {}
 
   def fake_build_plan_from_dataset_definition(td, required_input_columns=None):
-    return LogicalSelect(from_=SourceTable(schema="raw", name="t", alias="s"))
+    captured["required_input_columns"] = set(required_input_columns or set())
+    return LogicalSelect(from_=SourceTable(schema="raw", name="t", alias="s"),
+                         select_list=[SelectItem(expr=ColumnRef(table_alias="s", column_name="source_x"), alias="source_x")])
 
-  monkeypatch.setattr(
-    builder,
-    "_build_plan_from_dataset_definition",
-    fake_build_plan_from_dataset_definition,
-    raising=True,
-  )
+  monkeypatch.setattr(builder, "_build_plan_from_dataset_definition", fake_build_plan_from_dataset_definition)
+  monkeypatch.setattr(builder, "union_branch_selectable_columns", lambda branch: ["source_x"])
 
   class FakeSelectNode:
     node_type = "select"
@@ -162,7 +163,7 @@ def test_union_builder_accepts_required_input_columns_parameter(monkeypatch):
     input_node = FakeSelectNode()
     ordinal_position = 1
     id = 1
-    mappings = _QS([FakeBranchMapping("x", "x")])
+    mappings = _QS([FakeBranchMapping("x", "source_x")])
 
   class FakeUnion:
     branches = _QS([FakeBranch()])
@@ -173,3 +174,4 @@ def test_union_builder_accepts_required_input_columns_parameter(monkeypatch):
     union = FakeUnion()
 
   builder._build_plan_for_query_node(FakeUnionNode(), required_input_columns={"x"})
+  assert captured["required_input_columns"] == {"source_x"}

@@ -30,10 +30,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
   <!-- Left: title + actions -->
   <div class="d-flex align-items-center gap-2 flex-wrap">
     <h1 class="h4 mb-0">{{ title }}</h1>
+    {% if scoped_query_owner_label %}<span class="small text-muted">Shared node owned by {{ scoped_query_owner_label }}.</span>{% endif %}
 
     {% if scoped_parent_is_query_builder and scoped_query_dataset_pk %}
       <a
-        href="{% url 'targetdataset_query_builder' scoped_query_dataset_pk %}"
+        href="{{ scoped_parent_url }}"
         class="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
         title="Back to Query Builder"
       >
@@ -166,10 +167,9 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 {% if object and model_name == 'targetdataset' and object.has_incomplete_joins %}
   <div class="alert alert-danger mt-3">
-    <strong>Missing joins</strong>
+    <strong>Incomplete or invalid JOIN configuration</strong>
     <p class="mb-1">
-      This dataset has multiple active inputs, but the join structure is incomplete.
-      SQL generation may fail or produce unintended results until joins are defined.
+      The JOIN configuration is incomplete or invalid. SQL generation is blocked until the issues below are resolved.
     </p>
     <ul class="mb-0">
       {% for item in object.missing_join_inputs %}

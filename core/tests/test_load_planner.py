@@ -125,3 +125,34 @@ def test_build_load_plan_dataset_historize_overrides_schema_default():
 
   assert plan.mode == "full"
   assert plan.historize is False
+
+
+@pytest.mark.parametrize("handle_deletes", [False, True])
+def test_build_load_plan_bizcore_merge_without_incremental_source(handle_deletes):
+  td = DummyTargetDataset(schema_short="bizcore", incremental_strategy="merge",
+                          handle_deletes=handle_deletes)
+  plan = build_load_plan(td)
+  assert plan.mode == "merge"
+  assert plan.handle_deletes is handle_deletes
+  assert not plan.historize
+
+
+def test_effective_merge_delete_policy_respects_load_plan_and_impact():
+  from metadata.rendering.load_planner import effective_merge_delete_enabled
+
+  td = DummyTargetDataset(schema_short="bizcore", incremental_strategy="merge", handle_deletes=True)
+  assert effective_merge_delete_enabled(td)
+  assert effective_merge_delete_enabled(td, impact_decision="INCREMENTAL_EXECUTE")
+  for decision in ("FULL_REBUILD", "REUSE", "REVALIDATE", "BLOCKED"):
+    assert not effective_merge_delete_enabled(td, impact_decision=decision)
+  td.incremental_strategy = "full"
+  assert not effective_merge_delete_enabled(td)
+  td.incremental_strategy = "merge"
+  td.materialization_type = "view"
+  assert not effective_merge_delete_enabled(td)
+  td.materialization_type = "table"
+  td.target_schema.short_name = "rawcore"
+  assert not effective_merge_delete_enabled(td)  # no incremental source or keys
+  td.incremental_source = object()
+  td.natural_key_fields = ["customer_id"]
+  assert effective_merge_delete_enabled(td)

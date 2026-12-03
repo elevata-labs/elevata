@@ -81,6 +81,15 @@ because there is no *_detail route under a parent. -->
                 {{ v }}
               {% endif %}
             {% endwith %}
+            {% if model_name == "querywindowcolumn" %}
+              <div class="small text-muted mt-1">{{ object.configuration_guidance }}</div>
+              {% with issues=object.configuration_issues %}
+                {% if issues %}
+                  <span class="badge badge-health-warning">Incomplete</span>
+                  {% for issue in issues %}<div class="small text-muted">{{ issue }}</div>{% endfor %}
+                {% endif %}
+              {% endwith %}
+            {% endif %}
             {% if model_name == "querynode" and node_summaries %}
               {% with s=node_summaries|get:object.pk %}
                 {% if s %}
@@ -89,7 +98,7 @@ because there is no *_detail route under a parent. -->
               {% endwith %}
             {% endif %}
           {% else %}
-            <a href="{{ detail_url }}" class="text-decoration-none">
+            <a href="{{ detail_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}" class="text-decoration-none">
               {{ object|attr:f.name }}
             </a>
           {% endif %}
@@ -104,6 +113,15 @@ because there is no *_detail route under a parent. -->
                 {{ level|support_label }}
               </span>
             {% endwith %}
+          {% endif %}
+        </td>
+
+      {% elif model_name == "queryunionoutputcolumn" and f.name == "datatype" %}
+        <td class="align-middle">
+          {% if object.datatype %}
+            {{ object.datatype }}
+          {% else %}
+            <span class="text-muted" title="Datatype is derived from branch mappings.">Inferred</span>
           {% endif %}
         </td>
 
@@ -404,7 +422,7 @@ because there is no *_detail route under a parent. -->
         </a>
       {% elif detail_url %}
         <a
-          href="{{ detail_url }}"
+          href="{{ detail_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}"
           class="btn btn-outline-secondary"
         >
           Details
@@ -414,12 +432,13 @@ because there is no *_detail route under a parent. -->
       <button
         type="button"
         class="btn btn-outline-secondary"
-        hx-get="{{ edit_url }}"
+        hx-get="{{ edit_url }}{% if request.query_builder_origin %}?origin_dataset={{ request.query_builder_origin.pk }}{% endif %}"
         hx-target="#row-{{ object.pk }}"
         hx-swap="outerHTML">
         Edit
       </button>
 
+      {% if model_name != "queryselectnode" %}
       <button
         type="button"
         class="btn btn-outline-danger"
@@ -431,6 +450,7 @@ because there is no *_detail route under a parent. -->
       >
         Delete
       </button>
+      {% endif %}
 
       <!-- Optional custom action: Import metadata on SourceDataset rows -->
       {% if model_name == 'sourcedataset' %}
