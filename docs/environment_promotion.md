@@ -197,6 +197,10 @@ Portable artifacts may contain:
 - stable logical model identities  
 - TargetSchemas, TargetDatasets, TargetColumns and their portable configuration  
 - modeled lineage and query contracts  
+- structured Grain and its column components  
+- Calendar Definitions and generated dataset bindings  
+- Semantic Domains, Models, Dimensions, hierarchy paths and Relationship key mappings  
+- Base and Derived Metrics, expression trees, Aggregation Overrides and evaluation/time contexts  
 - ownership and governance metadata included by the transport contract  
 - lifecycle state defined by the portable contract  
 - symbolic runtime references such as environment-variable placeholders  
@@ -216,6 +220,10 @@ Portable artifacts do **not** contain:
 - Execution Run Plans or Architecture Execution Records
 
 The target environment supplies its own runtime profile, providers, credentials, target-system bindings, secrets and concrete runtime paths.
+
+---
+
+Semantic transport validation checks portable reference identities and required binding structure. Incomplete authoring metadata may still be transported; activation is not a publication-readiness guarantee. Semantic publication validation remains a separate contract. See [Semantic Layer & Catalog](semantic_layer.md).
 
 ---
 

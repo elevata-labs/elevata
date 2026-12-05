@@ -296,15 +296,11 @@ Rules:
 
 ---
 
-## 🔧 10. Why elevata is not a semantic layer
+## 🔧 10. Dataset execution and analytical semantics
 
-elevata does not implement query-time semantics (like BI semantic layers or metric stores). Instead, elevata materializes semantics into datasets deterministically:
+Business transformations belong in Bizcore, consumer-facing dataset shaping in Serving. Both use the deterministic dataset execution pipeline, with explicit lineage and query contracts.
 
-- business logic belongs in bizcore  
-- consumer shaping belongs in serving  
-- execution is metadata-native and explainable via lineage + query contract
-
-This avoids tool-specific logic and ensures reproducible pipelines.
+The [Semantic Layer](semantic_layer.md) adds analytical metadata over Serving: Grain, Dimensions, Relationships, hierarchies, Metrics and contexts. Its validation and change evidence are metadata-native. These contracts are not executed as consumer queries by the dataset SQL pipeline, and do not establish consumer-result determinism by themselves.
 
 ---
 

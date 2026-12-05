@@ -31,10 +31,12 @@ from metadata.constants import (
   SEMANTIC_AGGREGATION_CHOICES,
   SEMANTIC_ROLLUP_STRATEGY_CHOICES,
 )
-from metadata.services.calendar_contracts import validate_calendar_relationship
+from metadata.services.calendar_contracts import validate_calendar_relationship, validate_calendar_hierarchy
+from metadata.services.semantic_relationships import validate_semantic_relationship
 
 from metadata.models import (
   SemanticMetric,
+  SemanticDimension,
   SemanticMetricRollupBehavior,
   SemanticRelationship,
   TargetColumn,
@@ -45,6 +47,7 @@ NUMERIC_TYPES = frozenset({"INTEGER", "BIGINT", "DECIMAL", "FLOAT"})
 ORDERABLE_TYPES = NUMERIC_TYPES | frozenset({"DATE", "TIME", "TIMESTAMP", "STRING"})
 VALID_AGGREGATIONS = frozenset(value for value, _ in SEMANTIC_AGGREGATION_CHOICES)
 VALID_ROLLUPS = frozenset(value for value, _ in SEMANTIC_ROLLUP_STRATEGY_CHOICES)
+ORDERED_ROLLUPS = frozenset({"last_available", "first_available"})
 
 
 @dataclass(frozen=True)
@@ -105,13 +108,20 @@ def validate_metric_rollup(behavior: SemanticMetricRollupBehavior) -> RollupVali
     issues.append("Assign Rollup Behavior to a Base Metric, not a Derived Metric.")
   if behavior.metric.semantic_model_id != behavior.relationship.semantic_model_id:
     issues.append("Choose a Relationship Role belonging to the same Semantic Model as the Metric.")
-  if behavior.strategy in {"last_available", "first_available"}:
+  if behavior.strategy != "default":
+    issues.extend(validate_semantic_relationship(behavior.relationship).issues)
+    if behavior.relationship.cardinality not in {"n_to_1", "1_to_1"}:
+      issues.append("Rollup Behavior requires a many-to-one or one-to-one Relationship.")
+  if behavior.strategy == "average" and behavior.metric.source_column_id and (
+      behavior.metric.base_aggregation in {"min", "max"}
+      and behavior.metric.source_column.datatype not in NUMERIC_TYPES):
+    issues.append("AVERAGE rollup requires numeric Metric results.")
+  if behavior.strategy in ORDERED_ROLLUPS:
     for issue in validate_calendar_relationship(behavior.relationship):
       issues.append(issue.message)
     # A Calendar relationship is ordered only when a valid typed date hierarchy
     # is declared; ordinary Dimensions or name conventions do not qualify.
-    hierarchies = behavior.relationship.dimension.hierarchies.all()
-    from metadata.services.calendar_contracts import validate_calendar_hierarchy
+    hierarchies = behavior.relationship.dimension.hierarchies.exclude(calendar_kind="")
     if not any(not validate_calendar_hierarchy(hierarchy) for hierarchy in hierarchies):
       issues.append(
         "Define a valid typed Calendar hierarchy before using FIRST_AVAILABLE or LAST_AVAILABLE."
@@ -124,15 +134,14 @@ def derive_base_metric_additivity(metric: SemanticMetric) -> str:
   result = validate_base_metric(metric)
   if not result.valid:
     return "unknown"
-  special = [
-    behavior.strategy
-    for behavior in metric.rollup_behaviors.all()
-    if behavior.strategy != "default"
-  ]
+  behaviors = list(metric.rollup_behaviors.exclude(strategy="default"))
+  if any(not validate_metric_rollup(behavior).valid for behavior in behaviors):
+    return "unknown"
+  special = [behavior.strategy for behavior in behaviors]
   if metric.base_aggregation == "sum" and not special:
     return "additive"
   if metric.base_aggregation == "sum" and special and all(
-    strategy in {"last_available", "first_available"} for strategy in special
+    strategy in ORDERED_ROLLUPS for strategy in special
   ):
     return "semi_additive"
   return "non_additive"
@@ -177,8 +186,13 @@ def set_metric_rollup(
   metric = SemanticMetric.objects.select_for_update().get(pk=metric.pk)
   if metric.metric_type != "base":
     raise ValidationError("Rollup Behavior may only be assigned to a Base Metric.")
+  relationship = SemanticRelationship.objects.select_for_update().filter(pk=relationship.pk).first()
+  if relationship is None:
+    raise ValidationError("The selected Relationship Role no longer exists.")
   if relationship.semantic_model_id != metric.semantic_model_id:
     raise ValidationError("Choose a Relationship Role from this Metric's Semantic Model.")
+  # Serialize ordered-rollup authoring with deletion of a Calendar hierarchy.
+  SemanticDimension.objects.select_for_update().get(pk=relationship.dimension_id)
   if strategy == "default":
     SemanticMetricRollupBehavior.objects.filter(metric=metric, relationship=relationship).delete()
     return None

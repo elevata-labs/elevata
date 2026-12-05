@@ -152,6 +152,8 @@ The builder never writes SQL directly.
 
 ## 🔧 4. Business Keys & Surrogate Keys
 
+For curated Bizcore and Serving datasets, explicit key roles, key adoption and optional generated Bizcore Surrogate Keys are described in [Grain and Identity Contracts](grain_and_identity.md). The following hashing rules describe the underlying generated key mechanism.
+
 ### 🧩 4.1 Business Keys (BK)
 - Defined in metadata per dataset  
 - Sorted lexicographically for deterministic ordering  
@@ -382,7 +384,7 @@ This ensures that business semantics are:
 - explainable  
 - warehouse-native
 
-Bizcore is therefore a **semantic layer by metadata**, not by execution logic.
+Bizcore implements executable business semantics as metadata. The separate [Semantic Layer](semantic_layer.md) defines analytical contracts over published Serving datasets.
 
 ---
 

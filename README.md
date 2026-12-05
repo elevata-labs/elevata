@@ -276,6 +276,16 @@ See [Query Builder & Query Tree](https://github.com/elevata-labs/elevata/blob/ma
 
 ---
 
+## 🧭 Semantic Layer
+
+The Semantic Catalog defines analytical meaning over Serving datasets. Models bind a confirmed Fact Grain to reusable Dimensions through explicit Relationship Roles. Calendar Definitions generate managed Bizcore tables and their Serving views; typed hierarchies provide verified period contracts. Base and Derived Metrics define aggregation, arithmetic, presentation and evaluation contexts, including time intelligence and axis-specific Aggregation Overrides.
+
+Semantic metadata is validated, reference-protected and included in architecture change evidence and portable release definitions. It is distinct from physical data transformation and does not itself execute consumer queries.
+
+See [Semantic Layer & Catalog](docs/semantic_layer.md) and [Grain and Identity Contracts](docs/grain_and_identity.md).
+
+---
+
 ## 🏷️ Metadata Naming Guidance
 
 elevata supports deterministic Metadata Naming Guidance while editing TargetColumns.

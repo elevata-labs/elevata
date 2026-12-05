@@ -541,6 +541,12 @@ They complement the load run log and load run snapshot:
 
 ---
 
+### 🧩 Generated Calendar execution
+
+Calendar Definitions own generated Bizcore tables and ordinary Serving views. Calendar rows are maintained by the normal dataset load step using its existing engine and dialect; no separate scheduler job or side connection is required. Range planning, validation of existing rows, missing-date insertion and configured retention are handled by the Calendar runtime. Initialization is the repair path for invalid Calendar content. The physical Calendar load is distinct from Metric Time Context evaluation.
+
+See [Semantic Layer & Catalog](semantic_layer.md).
+
 ## 🔧 14. Design Summary
 
 The execution architecture of elevata is:

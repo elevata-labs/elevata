@@ -612,7 +612,7 @@ class CalendarAuthoringTests(TestCase):
       SemanticMetricTimeContext,
     )
     from metadata.services.calendar_contracts import validate_calendar_hierarchy, validate_calendar_relationship
-    from metadata.services.semantic_time import validate_time_context, set_metric_time_context
+    from metadata.services.semantic_time import validate_time_context, set_metric_time_context, supported_time_ranges
     from metadata.views_semantic import MetricTimeForm
 
     definition, publication, dimension = self._calendar_dimension()
@@ -636,14 +636,115 @@ class CalendarAuthoringTests(TestCase):
     ordinary = SemanticDimension.objects.create(name="Ordinary Date", source_dataset=ordinary_source)
     SemanticRelationship.objects.create(semantic_model=model, dimension=ordinary, role="Ordinary Date", cardinality="n_to_1")
     base = SemanticMetric.objects.create(semantic_model=model, name="Amount", metric_type="base", source_column=fact_value, base_aggregation="sum")
-    derived = SemanticMetric.objects.create(semantic_model=model, name="Amount YTD", metric_type="derived")
-    node = SemanticMetricExpressionNode.objects.create(metric=derived, node_type="metric_reference", referenced_metric=base)
+    create_url = reverse("semantic_derived_metric_create", args=[model.pk])
+    invalid = self.client.post(create_url, {
+      "name": "Missing operand", "operator": "add", "left_metric": base.pk,
+    })
+    self.assertEqual(invalid.status_code, 200)
+    self.assertIn("right_metric", invalid.context["form"].errors)
+    response = self.client.post(create_url, {
+      "name": "Amount YTD", "operator": "metric_reference", "left_metric": base.pk,
+    })
+    derived = SemanticMetric.objects.get(semantic_model=model, name="Amount YTD")
+    detail_url = reverse("semantic_metric_detail", args=[model.pk, derived.pk])
+    self.assertRedirects(response, detail_url)
+    node = derived.expression_nodes.get()
+    self.assertEqual(node.node_type, "metric_reference")
+    self.assertEqual(node.referenced_metric_id, base.pk)
+    self.assertIsNone(node.parent_id)
+    self.assertContains(self.client.get(detail_url), "Metric Expression")
+    self.assertContains(self.client.get(detail_url), "Current evaluation context")
+    share_response = self.client.post(create_url, {
+      "name": "Sales Share", "operator": "divide", "left_metric": base.pk, "right_metric": base.pk,
+    })
+    share = SemanticMetric.objects.get(semantic_model=model, name="Sales Share")
+    share_url = reverse("semantic_metric_detail", args=[model.pk, share.pk])
+    self.assertRedirects(share_response, share_url)
+    share_detail = self.client.get(share_url)
+    rows = share_detail.context["expression_rows"]
+    self.assertEqual([row["label"] for row in rows], ["Numerator", "Denominator"])
+    self.assertEqual(rows[1]["preceding_operator"], "÷")
+    self.assertContains(share_detail, '<div class="ps-3 mb-2"><div class="text-center fs-4" style="width: 11rem; max-width: 100%;">÷</div></div>', html=True)
+    denominator = rows[1]["node"]
+    context_url = reverse("semantic_metric_context_edit", args=[model.pk, share.pk, denominator.pk])
+    model_url = reverse("semantic_model_detail", args=[model.pk])
+    base_url = reverse("semantic_metric_detail", args=[model.pk, base.pk])
+    for editor_name, args, destination in (
+      ("semantic_base_metric_create", [model.pk], model_url),
+      ("semantic_derived_metric_create", [model.pk], model_url),
+      ("semantic_base_metric_edit", [model.pk, base.pk], base_url),
+      ("semantic_derived_metric_edit", [model.pk, share.pk], share_url),
+      ("semantic_metric_rollup", [model.pk, base.pk], base_url),
+      ("semantic_metric_reference_edit", [model.pk, share.pk, denominator.pk], share_url),
+      ("semantic_metric_context_edit", [model.pk, share.pk, denominator.pk], share_url),
+      ("semantic_metric_time_edit", [model.pk, derived.pk, node.pk], detail_url),
+    ):
+      with self.subTest(editor=editor_name):
+        page = self.client.get(reverse(editor_name, args=args))
+        self.assertContains(page, f'<a class="btn btn-outline-secondary" href="{destination}">Cancel</a>', html=True)
+    editor = self.client.get(context_url)
+    self.assertContains(editor, "metric-context-options")
+    self.assertEqual(editor.context["form"].fields["state"].label, "Evaluation Context")
+    self.assertEqual(editor.context["context_options"]["hierarchies"][str(hierarchy.pk)], dimension.pk)
+    response = self.client.post(context_url, {"relationship": relationship.pk, "state": "remove"})
+    self.assertRedirects(response, share_url)
+    editor = self.client.get(context_url)
+    self.assertEqual(editor.context["form"].initial["state"], "remove")
+    self.assertEqual(editor.context["form"].initial["relationship"], relationship.pk)
+    self.assertContains(self.client.get(share_url), "Order Date: Remove")
+    level = hierarchy.levels.get(calendar_period="month")
+    other_role = model.relationships.get(role="Ordinary Date")
+    invalid = self.client.post(context_url, {"relationship": other_role.pk, "state": "roll_up",
+      "hierarchy": hierarchy.pk, "target_level": level.pk})
+    self.assertEqual(invalid.status_code, 200)
+    self.assertIn("hierarchy", invalid.context["form"].errors)
+    self.assertEqual(denominator.context_overrides.get().state, "remove")
+    response = self.client.post(context_url, {"relationship": relationship.pk, "state": "roll_up",
+      "hierarchy": hierarchy.pk, "target_level": level.pk})
+    self.assertRedirects(response, share_url)
+    self.assertEqual(denominator.context_overrides.get().target_level_id, level.pk)
+    response = self.client.post(context_url, {"relationship": relationship.pk, "state": "current"})
+    self.assertRedirects(response, share_url)
+    self.assertFalse(denominator.context_overrides.exists())
     form = MetricTimeForm(node=node)
     self.assertEqual(list(form.fields["relationship"].queryset), [relationship])
     self.assertEqual(list(form.fields["hierarchy"].queryset), [hierarchy])
-    context = set_metric_time_context(metric_reference=node, relationship=relationship,
-      hierarchy=hierarchy, range_strategy="year_to_date")
+    self.assertEqual(supported_time_ranges(hierarchy), {
+      "current", "rolling", "year_to_date", "quarter_to_date", "month_to_date",
+    })
+    iso = SemanticHierarchy.objects.create(dimension=dimension, name="ISO Week", calendar_kind="iso_week")
+    for ordinal, (period, name) in enumerate((
+      ("date", "Date"), ("iso_week", "ISO Year Week"), ("iso_week_year", "ISO Week Year"),
+    ), 1):
+      level = SemanticHierarchyLevel.objects.create(hierarchy=iso, name=name, ordinal_position=ordinal, calendar_period=period)
+      SemanticHierarchyLevelKeyComponent.objects.create(hierarchy_level=level,
+        target_column=publication.target_columns.get(target_column_name=name))
+    custom = SemanticHierarchy.objects.create(dimension=dimension, name="Custom")
+    self.assertEqual(supported_time_ranges(iso), {"current", "rolling"})
+    time_url = reverse("semantic_metric_time_edit", args=[model.pk, derived.pk, node.pk])
+    editor = self.client.get(time_url)
+    self.assertContains(editor, 'metric-time-options')
+    self.assertNotIn(custom, editor.context["form"].fields["hierarchy"].queryset)
+    self.assertEqual(editor.context["time_options"]["hierarchies"][str(iso.pk)]["ranges"], ["current", "rolling"])
+    invalid = self.client.post(time_url, {
+      "relationship": relationship.pk, "hierarchy": iso.pk,
+      "range_strategy": "year_to_date", "shift_strategy": "none",
+    })
+    self.assertEqual(invalid.status_code, 200)
+    self.assertIn("range_strategy", invalid.context["form"].errors)
+    self.assertFalse(SemanticMetricTimeContext.objects.filter(metric_reference=node).exists())
+    response = self.client.post(time_url, {
+      "relationship": relationship.pk, "hierarchy": hierarchy.pk,
+      "range_strategy": "year_to_date", "shift_strategy": "none",
+    })
+    self.assertRedirects(response, detail_url)
+    context = SemanticMetricTimeContext.objects.get(metric_reference=node)
     self.assertTrue(validate_time_context(context).valid)
+    self.assertTrue(SemanticMetricTimeContext.objects.filter(pk=context.pk).exists())
+    delete_url = reverse("semantic_hierarchy_delete", args=[hierarchy.pk])
+    blocked = self.client.post(delete_url, follow=True)
+    self.assertContains(blocked, "cannot be deleted while referenced")
+    self.assertTrue(SemanticHierarchy.objects.filter(pk=hierarchy.pk).exists())
     self.assertTrue(SemanticMetricTimeContext.objects.filter(pk=context.pk).exists())
     relationship.components.update(target_column=publication.target_columns.get(target_column_name="Calendar Code"))
     self.assertIn("CALENDAR_DATE_KEY", {issue.code for issue in validate_time_context(context).issues})
@@ -651,3 +752,180 @@ class CalendarAuthoringTests(TestCase):
     definition.active = False
     definition.save(update_fields=["active", "retired_at"])
     self.assertIn("CALENDAR_NOT_READY", {issue.code for issue in validate_time_context(context).issues})
+    detail = self.client.get(detail_url)
+    self.assertFalse(detail.context["validation"].valid)
+    self.assertIn("TIME_CALENDAR_NOT_READY", {issue.code for issue in detail.context["validation"].issues})
+
+
+  def test_calendar_hierarchy_editor_initializes_typed_paths(self):
+    from metadata.models import SemanticHierarchy
+    from metadata.services.calendar_contracts import validate_calendar_hierarchy
+
+    _, publication, dimension = self._calendar_dimension()
+    url = reverse("semantic_hierarchy_create", args=[dimension.pk])
+    form = self.client.get(url).context["form"]
+    self.assertNotIn("fiscal", dict(form.fields["calendar_kind"].choices))
+    self.assertEqual(dict(form.fields["calendar_kind"].choices)[""], "Custom hierarchy")
+    for kind, expected in (
+      ("gregorian", ["Date", "Year Month", "Year Quarter", "Year"]),
+      ("iso_week", ["Date", "ISO Year Week", "ISO Week Year"]),
+    ):
+      response = self.client.post(url, {"name": kind, "calendar_kind": kind})
+      hierarchy = SemanticHierarchy.objects.get(dimension=dimension, name=kind)
+      self.assertRedirects(response, reverse("semantic_hierarchy_detail", args=[hierarchy.pk]))
+      self.assertEqual(validate_calendar_hierarchy(hierarchy), ())
+      self.assertEqual([level.key_components.get().target_column.target_column_name
+        for level in hierarchy.levels.all()], expected)
+      self.assertEqual(self.client.get(reverse("semantic_hierarchy_add_level", args=[hierarchy.pk])).status_code, 403)
+    self.client.post(url, {"name": "Fiscal", "calendar_kind": "fiscal"})
+    self.assertFalse(SemanticHierarchy.objects.filter(dimension=dimension, name="Fiscal").exists())
+
+  def test_calendar_hierarchy_initialization_rolls_back_if_period_missing(self):
+    from metadata.models import SemanticHierarchy
+
+    _, publication, dimension = self._calendar_dimension()
+    publication.target_columns.filter(target_column_name="Year Month").update(active=False)
+    response = self.client.post(reverse("semantic_hierarchy_create", args=[dimension.pk]),
+      {"name": "Gregorian", "calendar_kind": "gregorian"})
+    self.assertEqual(response.status_code, 200)
+    self.assertContains(response, "Publish exactly one unchanged Month period key")
+    self.assertFalse(SemanticHierarchy.objects.filter(dimension=dimension, name="Gregorian").exists())
+
+
+  def test_calendar_hierarchy_uses_lineage_not_serving_field_name(self):
+    from metadata.models import SemanticHierarchy
+    from metadata.services.calendar_contracts import validate_calendar_hierarchy
+
+    _, publication, dimension = self._calendar_dimension()
+    publication.target_columns.filter(target_column_name="Year Month").update(target_column_name="Accounting Month")
+    self.client.post(reverse("semantic_hierarchy_create", args=[dimension.pk]),
+      {"name": "Gregorian", "calendar_kind": "gregorian"})
+    hierarchy = SemanticHierarchy.objects.get(dimension=dimension, name="Gregorian")
+    self.assertEqual(validate_calendar_hierarchy(hierarchy), ())
+    self.assertEqual(hierarchy.levels.get(calendar_period="month").key_components.get().target_column.target_column_name,
+      "Accounting Month")
+
+  def test_calendar_hierarchy_presentation_edit_and_delete_preserve_calendar(self):
+    from django.core.exceptions import ValidationError
+    from metadata.models import SemanticHierarchy
+    from metadata.services.calendar_contracts import validate_calendar_hierarchy
+    from metadata.services.semantic_hierarchies import (
+      set_hierarchy_level_keys, reorder_hierarchy_levels, remove_hierarchy_level,
+    )
+    definition, publication, dimension = self._calendar_dimension()
+    self.client.post(reverse("semantic_hierarchy_create", args=[dimension.pk]),
+      {"name": "Gregorian", "calendar_kind": "gregorian"})
+    hierarchy = SemanticHierarchy.objects.get(dimension=dimension, name="Gregorian")
+    month = hierarchy.levels.get(calendar_period="month")
+    month_key = month.logical_key
+    detail = reverse("semantic_hierarchy_detail", args=[hierarchy.pk])
+    edit = reverse("semantic_hierarchy_edit_level", args=[hierarchy.pk, month.pk])
+    page = self.client.get(edit)
+    self.assertNotIn("key_columns", page.context["form"].fields)
+    self.assertEqual(page.context["protected_level_keys"], ["Year Month"])
+    self.assertContains(page, 'aria-label="Protected level key fields"')
+    page = self.client.get(detail)
+    self.assertFalse(page.context["show_add_level"])
+    self.assertFalse(page.context["show_reorder"])
+    self.assertFalse(page.context["show_remove_level"])
+    self.assertNotContains(page, "Add Level")
+    self.assertRedirects(self.client.post(edit, {"name": "Calendar Month",
+      "label_column": publication.target_columns.get(target_column_name="Month Name").pk}), detail)
+    month.refresh_from_db()
+    self.assertEqual(month.logical_key, month_key)
+    self.assertEqual(month.name, "Calendar Month")
+    self.assertEqual(month.label_column.target_column_name, "Month Name")
+    self.assertEqual(month.key_components.get().target_column.target_column_name, "Year Month")
+    self.assertEqual(validate_calendar_hierarchy(hierarchy), ())
+    with self.assertRaises(ValidationError):
+      set_hierarchy_level_keys(month, column_ids=[publication.target_columns.get(target_column_name="Year").pk])
+    with self.assertRaises(ValidationError):
+      reorder_hierarchy_levels(hierarchy, level_ids=list(reversed(list(hierarchy.levels.values_list("pk", flat=True)))))
+    with self.assertRaises(ValidationError):
+      remove_hierarchy_level(month)
+    self.assertRedirects(self.client.post(reverse("semantic_hierarchy_delete", args=[hierarchy.pk])),
+      reverse("semantic_dimension_detail", args=[dimension.pk]))
+    self.assertFalse(SemanticHierarchy.objects.filter(pk=hierarchy.pk).exists())
+    self.assertTrue(CalendarDefinition.objects.filter(pk=definition.pk).exists())
+    self.assertTrue(TargetDataset.objects.filter(pk=publication.pk).exists())
+    self.assertTrue(type(dimension).objects.filter(pk=dimension.pk).exists())
+
+  def test_ordered_rollup_protects_last_valid_calendar_path(self):
+    from django.core.exceptions import ValidationError
+    from metadata.models import (
+      SemanticHierarchy, SemanticModel, SemanticRelationship,
+      SemanticRelationshipComponent, SemanticMetric,
+    )
+    from metadata.services.semantic_hierarchies import (
+      delete_hierarchy, hierarchy_required_by_ordered_rollup,
+    )
+    from metadata.services.semantic_metrics import (
+      set_metric_rollup, derive_base_metric_additivity,
+    )
+
+    _, publication, dimension = self._calendar_dimension()
+    for kind in ("gregorian", "iso_week"):
+      self.client.post(reverse("semantic_hierarchy_create", args=[dimension.pk]),
+        {"name": kind, "calendar_kind": kind})
+    gregorian = SemanticHierarchy.objects.get(dimension=dimension, calendar_kind="gregorian")
+    iso = SemanticHierarchy.objects.get(dimension=dimension, calendar_kind="iso_week")
+    fact = TargetDataset.objects.create(target_schema=self.serving, target_dataset_name="Balances")
+    date = TargetColumn.objects.create(target_dataset=fact, target_column_name="Date", datatype="DATE", ordinal_position=1)
+    amount = TargetColumn.objects.create(target_dataset=fact, target_column_name="Balance", datatype="INTEGER", ordinal_position=2)
+    model = SemanticModel.objects.create(name="Balances", fact_dataset=fact)
+    role = SemanticRelationship.objects.create(semantic_model=model, dimension=dimension, role="Balance Date", cardinality="n_to_1")
+    SemanticRelationshipComponent.objects.create(relationship=role, source_column=date,
+      target_column=publication.target_columns.get(target_column_name="Date"))
+    metric = SemanticMetric.objects.create(semantic_model=model, name="Balance", metric_type="base",
+      source_column=amount, base_aggregation="sum")
+    self.assertEqual(derive_base_metric_additivity(metric), "additive")
+    add_url = reverse("semantic_metric_rollup", args=[model.pk, metric.pk])
+    detail_url = reverse("semantic_metric_detail", args=[model.pk, metric.pk])
+    page = self.client.get(add_url)
+    self.assertIn("last_available", page.context["aggregation_options"][str(role.pk)])
+    self.assertContains(page, "Base Aggregation:")
+    self.assertRedirects(self.client.post(add_url, {"relationship": role.pk,
+      "strategy": "last_available"}), detail_url)
+    page = self.client.get(detail_url)
+    self.assertContains(page, '<button type="button" class="btn btn-sm btn-outline-primary" disabled>Add Override</button>', html=True)
+    self.assertContains(page, "All Relationship Roles already have an aggregation override.")
+    override = metric.rollup_behaviors.get()
+    edit_url = reverse("semantic_metric_rollup_edit", args=[model.pk, metric.pk, override.pk])
+    remove_url = reverse("semantic_metric_rollup_remove", args=[model.pk, metric.pk, override.pk])
+    page = self.client.get(edit_url)
+    self.assertTrue(page.context["form"].fields["relationship"].disabled)
+    self.assertEqual(page.context["form"].initial["strategy"], "last_available")
+    self.assertFalse(self.client.get(add_url).context["form"].fields["relationship"].queryset.exists())
+    duplicate = self.client.post(add_url, {"relationship": role.pk, "strategy": "average"})
+    self.assertEqual(duplicate.status_code, 200)
+    self.assertEqual(metric.rollup_behaviors.get().strategy, "last_available")
+    self.assertRedirects(self.client.post(edit_url, {"strategy": "first_available"}), detail_url)
+    self.assertEqual(metric.rollup_behaviors.get().pk, override.pk)
+    self.assertEqual(metric.rollup_behaviors.get().strategy, "first_available")
+    self.assertContains(self.client.get(detail_url), "Override the Base Aggregation for individual analysis axes")
+    self.assertEqual(self.client.get(remove_url).status_code, 405)
+    self.assertRedirects(self.client.post(remove_url), detail_url)
+    self.assertFalse(metric.rollup_behaviors.exists())
+    self.assertEqual(derive_base_metric_additivity(metric), "additive")
+    self.assertContains(self.client.get(detail_url), add_url)
+    self.assertNotContains(self.client.get(detail_url), "All Relationship Roles already have an aggregation override.")
+    for strategy in ("first_available", "last_available"):
+      set_metric_rollup(metric=metric, relationship=role, strategy=strategy)
+      self.assertEqual(derive_base_metric_additivity(metric), "semi_additive")
+    self.assertFalse(hierarchy_required_by_ordered_rollup(iso))
+    delete_hierarchy(iso)
+    self.assertTrue(hierarchy_required_by_ordered_rollup(gregorian))
+    response = self.client.get(reverse("semantic_hierarchy_detail", args=[gregorian.pk]))
+    self.assertTrue(response.context["required_by_ordered_rollup"])
+    with self.assertRaisesMessage(ValidationError, "last valid Calendar hierarchy"):
+      delete_hierarchy(gregorian)
+    set_metric_rollup(metric=metric, relationship=role, strategy="average")
+    self.assertEqual(derive_base_metric_additivity(metric), "non_additive")
+    self.assertFalse(hierarchy_required_by_ordered_rollup(gregorian))
+    delete_hierarchy(gregorian)
+    with self.assertRaisesMessage(ValidationError, "valid typed Calendar hierarchy"):
+      set_metric_rollup(metric=metric, relationship=role, strategy="first_available")
+    self.assertEqual(metric.rollup_behaviors.get().strategy, "average")
+    set_metric_rollup(metric=metric, relationship=role, strategy="default")
+    self.assertFalse(metric.rollup_behaviors.exists())
+    self.assertEqual(derive_base_metric_additivity(metric), "additive")

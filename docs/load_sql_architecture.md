@@ -227,6 +227,12 @@ The Dataset Editor MERGE preview shows the canonical source projection and diale
 
 ---
 
+### 🧩 Generated Calendar tables
+
+Calendar-owned Bizcore tables are maintained by the dedicated Calendar runtime inside normal load orchestration. The associated Serving view follows ordinary dataset SQL rendering. Calendar range and retention behavior is defined by the Calendar Definition, not by an analytical Metric Time Context. See [Semantic Layer & Catalog](semantic_layer.md).
+
+---
+
 ## 🔧 9. Execution Semantics
 
 Execution semantics are defined by target layer:

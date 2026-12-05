@@ -114,7 +114,16 @@ This index gives you an overview of all major topics and how they fit together.
   How the UI builds previews from metadata, Logical Plan and dialect selection (HTMX-based).
 
 - [Bizcore - Business Semantics Layer](bizcore.md)  
-  Bizcore is elevata’s dedicated layer for modeling business meaning and rules as first-class metadata - without introducing a BI semantic layer.
+  Bizcore implements business rules and calculations as executable dataset metadata.
+
+- [Semantic Layer & Catalog](semantic_layer.md)  
+  Analytical Models, Dimensions, Relationships, Calendars, Metrics and evaluation contexts over Serving.
+
+- [Semantic Evaluation Contract](semantic_evaluation_contract.md)  
+  Required consumer interpretation of Metrics, contexts, missing values and supported aggregation combinations.
+
+- [Grain and Identity Contracts](grain_and_identity.md)  
+  Structured observation levels, Grain Analyzer, key adoption and generated Bizcore keys.
 
 - [Metadata Health Check](health_check.md)  
   Built-in checks for incomplete or inconsistent metadata, and how to interpret them.
@@ -180,11 +189,14 @@ This will give you a mental model for how metadata flows through the platform an
 If you want to understand how elevata models advanced business logic while remaining metadata-native and deterministic, continue with:
 
 1. [Bizcore - Business Semantics Layer](bizcore.md)  
-2. [Query Builder & Query Tree](query_builder_and_query_tree.md)  
-3. [Determinism & Execution Semantics](determinism_and_execution_semantics.md)  
-4. [Architecture Control Plane](architecture_control_plane.md)  
-5. [Lineage Model & Logical Plan](logical_plan.md)  
-6. [SQL Preview & Rendering Pipeline](sql_preview_pipeline.md)
+2. [Grain and Identity Contracts](grain_and_identity.md)  
+3. [Semantic Layer & Catalog](semantic_layer.md)  
+4. [Semantic Evaluation Contract](semantic_evaluation_contract.md)  
+5. [Query Builder & Query Tree](query_builder_and_query_tree.md)  
+6. [Determinism & Execution Semantics](determinism_and_execution_semantics.md)  
+7. [Architecture Control Plane](architecture_control_plane.md)  
+8. [Lineage Model & Logical Plan](logical_plan.md)  
+9. [SQL Preview & Rendering Pipeline](sql_preview_pipeline.md)  
 
 ---
 
@@ -202,7 +214,7 @@ A personal open-source initiative exploring how data architecture can be defined
 
 ---
 
-_Last updated: 2026-08-15_
+_Last updated: 2026-12-05_
 
 © 2025-2026 elevata - Technical Documentation  
 Built with purpose. Rendered with precision. 🪶

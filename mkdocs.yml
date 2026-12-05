@@ -94,6 +94,9 @@ nav:
       - ⚙️ Hashing Architecture: hashing_architecture.md
       - ⚙️ SQL Preview & Rendering Pipeline: sql_preview_pipeline.md
       - ⚙️ Bizcore - Business Semantics Layer: bizcore.md
+      - ⚙️ Grain and Identity Contracts: grain_and_identity.md
+      - ⚙️ Semantic Layer & Catalog: semantic_layer.md
+      - ⚙️ Semantic Evaluation Contract: semantic_evaluation_contract.md
       - ⚙️ Metadata Health Check: health_check.md
 
   - Source Integration:

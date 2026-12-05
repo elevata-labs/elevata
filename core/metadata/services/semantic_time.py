@@ -28,7 +28,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 
 from metadata.services.calendar_contracts import (
-  validate_calendar_relationship, validate_calendar_hierarchy,
+  CALENDAR_PATHS, validate_calendar_relationship, validate_calendar_hierarchy,
 )
 
 from metadata.models import (
@@ -40,6 +40,27 @@ RANGE_STRATEGIES = frozenset({
   "current", "year_to_date", "quarter_to_date", "month_to_date", "rolling",
 })
 SHIFT_STRATEGIES = frozenset({"none", "previous_period", "previous_year"})
+
+
+def required_time_period(range_strategy: str, calendar_kind: str) -> str | None:
+  """The period required by a cumulative range; current and rolling are independent."""
+  period = {
+    "year_to_date": "year", "quarter_to_date": "quarter", "month_to_date": "month",
+  }.get(range_strategy)
+  return f"fiscal_{period}" if period and calendar_kind == "fiscal" else period
+
+
+def supported_time_ranges(hierarchy: SemanticHierarchy) -> frozenset[str]:
+  """Offer only ranges with the necessary declared periods, without asserting readiness."""
+  path = CALENDAR_PATHS.get(hierarchy.calendar_kind)
+  if not path:
+    return frozenset()
+  periods = set(hierarchy.levels.values_list("calendar_period", flat=True))
+  return frozenset(strategy for strategy in RANGE_STRATEGIES if (
+    (strategy == "rolling" and bool(periods.intersection(path))) or
+    (strategy != "rolling" and (required_time_period(strategy, hierarchy.calendar_kind) is None
+      or required_time_period(strategy, hierarchy.calendar_kind) in periods))
+  ))
 
 
 @dataclass(frozen=True)
@@ -104,20 +125,12 @@ def validate_time_context(context: SemanticMetricTimeContext) -> TimeContextVali
   if context.hierarchy_id:
     for issue in validate_calendar_hierarchy(context.hierarchy):
       add(issue.code, issue.message)
-  if context.range_strategy in {'year_to_date', 'quarter_to_date', 'month_to_date'} and context.hierarchy_id:
-    periods = set(context.hierarchy.levels.values_list('calendar_period', flat=True))
-    required = {
-      'year_to_date': 'fiscal_year' if context.hierarchy.calendar_kind == 'fiscal' else 'year',
-      'quarter_to_date': 'fiscal_quarter' if context.hierarchy.calendar_kind == 'fiscal' else 'quarter',
-      'month_to_date': 'fiscal_month' if context.hierarchy.calendar_kind == 'fiscal' else 'month',
-    }[context.range_strategy]
-    if required not in periods:
+  if context.hierarchy_id:
+    required = required_time_period(context.range_strategy, context.hierarchy.calendar_kind)
+    if required and not context.hierarchy.levels.filter(calendar_period=required).exists():
       add('TIME_PERIOD_UNSUPPORTED', f'The selected Calendar hierarchy does not define {required}.')
-  if context.range_strategy == 'rolling' and context.rolling_level_id:
-    if context.rolling_level.calendar_period not in {
-      'date', 'month', 'quarter', 'year', 'iso_week', 'iso_week_year',
-      'fiscal_month', 'fiscal_quarter', 'fiscal_year',
-    }:
+  if context.range_strategy == 'rolling' and context.rolling_level_id and context.hierarchy_id:
+    if context.rolling_level.calendar_period not in CALENDAR_PATHS.get(context.hierarchy.calendar_kind, ()):
       add('ROLLING_PERIOD_INVALID', 'Choose a typed Calendar level for ROLLING.')
 
   return TimeContextValidationResult(not issues, tuple(issues))
@@ -143,9 +156,9 @@ def validate_time_context_structure(context: SemanticMetricTimeContext) -> tuple
   calendar_codes = {
     'NO_CALENDAR', 'CALENDAR_NOT_READY', 'NOT_SERVING', 'INVALID_BIZCORE',
     'SERVING_LINEAGE', 'CALENDAR_INACTIVE', 'CALENDAR_GRAIN', 'CALENDAR_DIMENSION_KEY',
-    'CALENDAR_KIND', 'FISCAL_DISABLED',
+    'FISCAL_DISABLED',
     'CALENDAR_LEVELS', 'CALENDAR_LEVEL_KEY', 'CALENDAR_CARDINALITY',
-    'CALENDAR_KEYS', 'TIME_PERIOD_UNSUPPORTED', 'ROLLING_PERIOD_INVALID',
+    'CALENDAR_KEYS',
   }
   return tuple(issue for issue in result.issues if issue.code not in calendar_codes)
 
@@ -158,6 +171,16 @@ def set_metric_time_context(*, metric_reference: SemanticMetricExpressionNode,
     rolling_level: SemanticHierarchyLevel | None = None) -> SemanticMetricTimeContext:
   """Maintain one Time Context per Metric Reference without replacing its identity."""
   metric_reference = SemanticMetricExpressionNode.objects.select_for_update().get(pk=metric_reference.pk)
+  relationship = SemanticRelationship.objects.select_for_update().filter(pk=relationship.pk).first()
+  if relationship is None:
+    raise ValidationError("The selected Relationship Role no longer exists.")
+  hierarchy = SemanticHierarchy.objects.select_for_update().filter(pk=hierarchy.pk).first()
+  if hierarchy is None:
+    raise ValidationError("The selected Calendar Hierarchy no longer exists.")
+  if rolling_level is not None:
+    rolling_level = SemanticHierarchyLevel.objects.filter(pk=rolling_level.pk).first()
+    if rolling_level is None:
+      raise ValidationError("The selected Calendar Level no longer exists.")
   candidate = SemanticMetricTimeContext(
     metric_reference=metric_reference, relationship=relationship, hierarchy=hierarchy,
     range_strategy=range_strategy, shift_strategy=shift_strategy,

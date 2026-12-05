@@ -35,11 +35,12 @@ from metadata.models import (
   SemanticDomain, SemanticModel, SemanticDimension, SemanticHierarchy,
   SemanticHierarchyLevel, SemanticRelationship, SemanticMetric, SemanticMetricExpressionNode, TargetDataset, TargetColumn,
   SemanticMetricContextOverride, SemanticMetricTimeContext, CalendarDefinition,
+  SemanticMetricRollupBehavior,
 )
 from metadata.services.calendar_authoring import (
   create_calendar_architecture, calendar_delete_blockers, delete_calendar_architecture,
 )
-from metadata.services.calendar_contracts import resolve_calendar_source, validate_calendar_dimension
+from metadata.services.calendar_contracts import CALENDAR_PATHS, resolve_calendar_source, validate_calendar_dimension
 import calendar as calendar_months
 from metadata.services.semantic_dimensions import (
   suggest_dimension_initialization, initialize_semantic_dimension,
@@ -47,31 +48,39 @@ from metadata.services.semantic_dimensions import (
 )
 from metadata.services.semantic_hierarchies import (
   add_hierarchy_level, remove_hierarchy_level, reorder_hierarchy_levels,
-  set_hierarchy_level_keys,
+  initialize_calendar_hierarchy, edit_hierarchy_level, delete_hierarchy, hierarchy_is_referenced,
+  hierarchy_required_by_ordered_rollup,
 )
 from metadata.constants import (
   SEMANTIC_AGGREGATION_CHOICES, SEMANTIC_ROLLUP_STRATEGY_CHOICES,
   SEMANTIC_CONTEXT_STATE_CHOICES, SEMANTIC_TIME_RANGE_CHOICES,
   SEMANTIC_TIME_SHIFT_CHOICES,
 )
+from metadata.services.semantic_metric_presentation import (
+  METRIC_FORMAT_CHOICES, resolve_metric_presentation,
+)
 from metadata.services.semantic_metrics import (
   create_base_metric, set_metric_rollup, validate_base_metric,
-  derive_base_metric_additivity,
+  derive_base_metric_additivity, validate_metric_rollup,
 )
 from metadata.services.semantic_derived_metrics import (
-  create_derived_metric, validate_derived_metric, update_metric_reference,
+  create_derived_metric, update_metric_reference,
 )
 from metadata.services.semantic_context import set_metric_context_override
 from metadata.services.semantic_time import (
-  set_metric_time_context, clear_metric_time_context,
+  set_metric_time_context, clear_metric_time_context, supported_time_ranges,
 )
 from metadata.constants import RELATIONSHIP_TYPE_CHOICES
 from metadata.services.semantic_relationships import (
   create_semantic_relationship, set_semantic_relationship_mapping,
   validate_semantic_relationship,
 )
+from metadata.services.semantic_lifecycle import (
+  metric_delete_blockers, model_delete_blockers, delete_semantic_metric, delete_semantic_model,
+  relationship_delete_blockers, delete_semantic_relationship,
+)
 from metadata.services.semantic_validation import (
-  validate_semantic_model_contract,
+  validate_semantic_model_contract, validate_semantic_metric,
 )
 
 
@@ -365,12 +374,33 @@ def semantic_model_detail(request, pk):
   return render(request, "metadata/semantic/model_detail.html", {
     "semantic_model": model,
     "report": report,
+    "can_delete": request.user.has_perm("metadata.delete_semanticmodel") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+    "delete_blockers": model_delete_blockers(model),
     "relationships": model.relationships.select_related("dimension").order_by("role"),
     "can_add_relationship": request.user.has_perm("metadata.add_semanticrelationship") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "metrics": model.metrics.order_by("name"),
     "can_add_metric": request.user.has_perm("metadata.add_semanticmetric") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "can_edit": request.user.has_perm("metadata.change_semanticmodel") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
   })
+
+
+@login_required
+@require_http_methods(["POST"])
+def semantic_model_delete(request, pk):
+  _require_authoring()
+  if not request.user.has_perm("metadata.delete_semanticmodel"):
+    raise PermissionDenied
+  model = get_object_or_404(SemanticModel, pk=pk)
+  try:
+    delete_semantic_model(model)
+  except ValidationError as exc:
+    messages.error(request, " ".join(exc.messages))
+    return redirect("semantic_model_detail", pk=pk)
+  except (ProtectedError, IntegrityError):
+    messages.error(request, "Semantic Model cannot be deleted while its metadata is referenced.")
+    return redirect("semantic_model_detail", pk=pk)
+  messages.success(request, "Semantic Model deleted.")
+  return redirect("semantic_catalog")
 
 
 # Dimension and hierarchy editing is intentionally separate from ELEVATA_CRUD.
@@ -613,8 +643,21 @@ def semantic_dimension_detail(request, pk):
 class SemanticHierarchyForm(forms.ModelForm):
   class Meta:
     model = SemanticHierarchy
-    fields = ("name", "description")
+    fields = ("name", "description", "calendar_kind")
     widgets = {"description": forms.Textarea(attrs={"rows": 2})}
+
+  def __init__(self, *args, dimension, allow_calendar=False, **kwargs):
+    super().__init__(*args, **kwargs)
+    source = resolve_calendar_source(dimension.source_dataset)
+    if self.instance.pk or not source.definitions or not allow_calendar:
+      self.fields.pop("calendar_kind")
+    else:
+      field = self.fields["calendar_kind"]
+      field.label = "Hierarchy type"
+      field.help_text = "Calendar hierarchies initialize their period levels from the generated Calendar."
+      field.choices = [(value, label if value else "Custom hierarchy")
+        for value, label in field.choices
+        if value != "fiscal" or (source.definition and source.definition.fiscal_enabled)]
 
 
 @login_required
@@ -626,17 +669,25 @@ def semantic_hierarchy_editor(request, dimension_pk, pk=None):
     raise PermissionDenied
   dimension = get_object_or_404(SemanticDimension, pk=dimension_pk)
   hierarchy = get_object_or_404(SemanticHierarchy, pk=pk, dimension=dimension) if pk else None
-  form = SemanticHierarchyForm(request.POST or None, instance=hierarchy)
+  allow_calendar = request.user.has_perm("metadata.add_semantichierarchylevel") and request.user.has_perm(
+    "metadata.add_semantichierarchylevelkeycomponent")
+  form = SemanticHierarchyForm(request.POST or None, instance=hierarchy,
+    dimension=dimension, allow_calendar=allow_calendar)
   if request.method == "POST" and form.is_valid():
-    with transaction.atomic():
-      obj = form.save(commit=False)
-      obj.dimension = dimension
-      obj.full_clean()
-      obj.save()
-    return redirect("semantic_hierarchy_detail", pk=obj.pk)
+    try:
+      with transaction.atomic():
+        obj = form.save(commit=False)
+        obj.dimension = dimension
+        obj.full_clean()
+        obj.save()
+        if hierarchy is None and obj.calendar_kind:
+          initialize_calendar_hierarchy(obj)
+      return redirect("semantic_hierarchy_detail", pk=obj.pk)
+    except ValidationError as exc:
+      form.add_error(None, ValidationError(exc.messages))
   return render(request, "metadata/semantic/editor.html", {
     "form": _field_styles(form), "heading": "Edit Hierarchy" if hierarchy else "Create Hierarchy",
-    "back_url": reverse("semantic_dimension_detail", args=[dimension.pk]),
+    "back_url": reverse("semantic_hierarchy_detail", args=[hierarchy.pk]) if hierarchy else reverse("semantic_dimension_detail", args=[dimension.pk]),
     "guidance": "Levels run from detail to coarser grouping. Their order is managed automatically.",
   })
 
@@ -660,6 +711,8 @@ class SemanticHierarchyLevelForm(forms.Form):
     ]
     if level:
       self.fields.pop("after_level")
+      if hierarchy.calendar_kind or hierarchy_is_referenced(hierarchy):
+        self.fields.pop("key_columns")
       self.initial.update({
         "name": level.name,
         "label_column": level.label_column_id or "",
@@ -671,16 +724,29 @@ class SemanticHierarchyLevelForm(forms.Form):
 @permission_required("metadata.view_semantichierarchy", raise_exception=True)
 def semantic_hierarchy_detail(request, pk):
   hierarchy = get_object_or_404(SemanticHierarchy.objects.select_related("dimension"), pk=pk)
+  referenced = hierarchy_is_referenced(hierarchy)
+  authoring = getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
   return render(request, "metadata/semantic/hierarchy_detail.html", {
+    "referenced": referenced,
+    "required_by_ordered_rollup": hierarchy_required_by_ordered_rollup(hierarchy),
+    "can_delete": authoring and request.user.has_perm("metadata.delete_semantichierarchy"),
+    "can_edit_level": authoring and request.user.has_perm("metadata.change_semantichierarchylevel"),
     "hierarchy": hierarchy,
-    "levels": hierarchy.levels.prefetch_related("key_components__target_column").order_by("ordinal_position", "pk"),
+    "levels": hierarchy.levels.select_related("label_column").prefetch_related("key_components__target_column").order_by("ordinal_position", "pk"),
     "can_edit": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
       and request.user.has_perm("metadata.change_semantichierarchy"),
-    "can_reorder": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+    # Visibility reflects applicability and permission; availability reflects the contract.
+    "show_reorder": not hierarchy.calendar_kind and authoring
       and request.user.has_perm("metadata.change_semantichierarchylevel"),
-    "can_add_level": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+    "show_add_level": not hierarchy.calendar_kind and authoring
       and request.user.has_perm("metadata.add_semantichierarchylevel"),
-    "can_remove_level": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+    "show_remove_level": not hierarchy.calendar_kind and authoring
+      and request.user.has_perm("metadata.delete_semantichierarchylevel"),
+    "can_reorder": not hierarchy.calendar_kind and not referenced and authoring
+      and request.user.has_perm("metadata.change_semantichierarchylevel"),
+    "can_add_level": not hierarchy.calendar_kind and not referenced and authoring
+      and request.user.has_perm("metadata.add_semantichierarchylevel"),
+    "can_remove_level": not hierarchy.calendar_kind and not referenced and authoring
       and request.user.has_perm("metadata.delete_semantichierarchylevel"),
   })
 
@@ -692,6 +758,11 @@ def semantic_hierarchy_add_level(request, pk):
   if not request.user.has_perm("metadata.add_semantichierarchylevel"):
     raise PermissionDenied
   hierarchy = get_object_or_404(SemanticHierarchy, pk=pk)
+  if hierarchy.calendar_kind:
+    raise PermissionDenied("Calendar hierarchy levels follow the generated period path.")
+  if request.method == "GET" and hierarchy_is_referenced(hierarchy):
+    messages.error(request, "This Hierarchy is used by a Metric context. Its level path is protected.")
+    return redirect("semantic_hierarchy_detail", pk=pk)
   form = SemanticHierarchyLevelForm(request.POST or None, hierarchy=hierarchy)
   if request.method == "POST" and form.is_valid():
     data = form.cleaned_data
@@ -713,26 +784,55 @@ def semantic_hierarchy_add_level(request, pk):
 
 @login_required
 @require_http_methods(["POST"])
+def semantic_hierarchy_delete(request, pk):
+  _require_authoring()
+  if not request.user.has_perm("metadata.delete_semantichierarchy"):
+    raise PermissionDenied
+  hierarchy = get_object_or_404(SemanticHierarchy, pk=pk)
+  dimension_pk = hierarchy.dimension_id
+  try:
+    delete_hierarchy(hierarchy)
+  except ValidationError as exc:
+    messages.error(request, " ".join(exc.messages))
+    return redirect("semantic_hierarchy_detail", pk=pk)
+  except ProtectedError:
+    messages.error(request, "This Hierarchy cannot be deleted while referenced.")
+    return redirect("semantic_hierarchy_detail", pk=pk)
+  messages.success(request, "Hierarchy deleted.")
+  return redirect("semantic_dimension_detail", pk=dimension_pk)
+
+
+@login_required
+@require_http_methods(["POST"])
 def semantic_hierarchy_level_action(request, pk, level_pk):
   _require_authoring()
   hierarchy = get_object_or_404(SemanticHierarchy, pk=pk)
-  level = get_object_or_404(SemanticHierarchyLevel, pk=level_pk, hierarchy=hierarchy)
+  if hierarchy.calendar_kind:
+    raise PermissionDenied("Calendar hierarchy levels follow the generated period path.")
   action = request.POST.get("action")
-  if action == "delete":
-    if not request.user.has_perm("metadata.delete_semantichierarchylevel"):
-      raise PermissionDenied
-    remove_hierarchy_level(level)
-  elif action in ("up", "down"):
-    if not request.user.has_perm("metadata.change_semantichierarchylevel"):
-      raise PermissionDenied
-    ids = list(hierarchy.levels.order_by("ordinal_position", "pk").values_list("pk", flat=True))
-    index = ids.index(level.pk)
-    next_index = index + (-1 if action == "up" else 1)
-    if 0 <= next_index < len(ids):
-      ids[index], ids[next_index] = ids[next_index], ids[index]
-      reorder_hierarchy_levels(hierarchy, level_ids=ids)
-  else:
-    raise ValidationError("Unsupported hierarchy action.")
+  try:
+    with transaction.atomic():
+      hierarchy = get_object_or_404(SemanticHierarchy.objects.select_for_update(), pk=pk)
+      level = get_object_or_404(SemanticHierarchyLevel, pk=level_pk, hierarchy=hierarchy)
+      if action == "delete":
+        if not request.user.has_perm("metadata.delete_semantichierarchylevel"):
+          raise PermissionDenied
+        remove_hierarchy_level(level)
+      elif action in ("up", "down"):
+        if not request.user.has_perm("metadata.change_semantichierarchylevel"):
+          raise PermissionDenied
+        ids = list(hierarchy.levels.order_by("ordinal_position", "pk").values_list("pk", flat=True))
+        index = ids.index(level.pk)
+        next_index = index + (-1 if action == "up" else 1)
+        if 0 <= next_index < len(ids):
+          ids[index], ids[next_index] = ids[next_index], ids[index]
+          reorder_hierarchy_levels(hierarchy, level_ids=ids)
+      else:
+        raise ValidationError("Unsupported hierarchy action.")
+  except ValidationError as exc:
+    messages.error(request, " ".join(exc.messages))
+  except ProtectedError:
+    messages.error(request, "This Hierarchy level cannot be removed while referenced.")
   return redirect("semantic_hierarchy_detail", pk=pk)
 
 
@@ -748,20 +848,21 @@ def semantic_hierarchy_edit_level(request, pk, level_pk):
   if request.method == "POST" and form.is_valid():
     data = form.cleaned_data
     try:
-      with transaction.atomic():
-        label_id = int(data["label_column"]) if data["label_column"] else None
-        level.name = data["name"].strip()
-        level.label_column_id = label_id
-        level.full_clean()
-        level.save(update_fields=["name", "label_column"])
-        set_hierarchy_level_keys(level, column_ids=data["key_columns"])
+      edit_hierarchy_level(
+        level, name=data["name"],
+        label_column_id=int(data["label_column"]) if data["label_column"] else None,
+        key_column_ids=data.get("key_columns"),
+      )
       return redirect("semantic_hierarchy_detail", pk=pk)
     except ValidationError as exc:
       form.add_error(None, exc)
   return render(request, "metadata/semantic/editor.html", {
     "form": _field_styles(form), "heading": "Edit Hierarchy Level",
     "back_url": reverse("semantic_hierarchy_detail", args=[pk]),
-    "guidance": "Change the key fields or label without changing this level's identity or position.",
+    "show_protected_level_keys": "key_columns" not in form.fields,
+    "protected_level_keys": list(level.key_components.select_related("target_column").values_list(
+      "target_column__target_column_name", flat=True)) if "key_columns" not in form.fields else None,
+    "guidance": "Change the name or label. The level key and path are protected." if "key_columns" not in form.fields else "Change the name, key fields or label without changing this level's identity or position.",
   })
 
 
@@ -913,12 +1014,34 @@ def semantic_relationship_detail(request, model_pk, pk):
   result = validate_semantic_relationship(relationship)
   return render(request, "metadata/semantic/relationship_detail.html", {
     "relationship": relationship, "validation": result,
+    "can_delete": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+      and request.user.has_perm("metadata.delete_semanticrelationship"),
+    "delete_blockers": relationship_delete_blockers(relationship),
     "components": relationship.components.select_related(
       "source_column", "target_column",
     ).order_by("target_column__ordinal_position", "target_column_id"),
     "can_edit": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
       and request.user.has_perm("metadata.change_semanticrelationship"),
   })
+
+
+@login_required
+@require_http_methods(["POST"])
+def semantic_relationship_delete(request, model_pk, pk):
+  _require_authoring()
+  if not request.user.has_perm("metadata.delete_semanticrelationship"):
+    raise PermissionDenied
+  relationship = get_object_or_404(SemanticRelationship, pk=pk, semantic_model_id=model_pk)
+  try:
+    delete_semantic_relationship(relationship)
+  except ValidationError as exc:
+    messages.error(request, " ".join(exc.messages))
+    return redirect("semantic_relationship_detail", model_pk=model_pk, pk=pk)
+  except (ProtectedError, IntegrityError):
+    messages.error(request, "Relationship cannot be deleted while referenced.")
+    return redirect("semantic_relationship_detail", model_pk=model_pk, pk=pk)
+  messages.success(request, "Relationship deleted.")
+  return redirect("semantic_model_detail", pk=model_pk)
 
 
 # Metric UI: guarded, guided metadata mutations only. No generic Semantic CRUD.
@@ -932,13 +1055,35 @@ def _metric_reference_permission(request):
     raise PermissionDenied
 
 
-class BaseMetricForm(forms.Form):
+class MetricPresentationForm(forms.Form):
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    derived = not isinstance(self, BaseMetricForm)
+    choices = [("", "Inherit where possible" if derived else "Not specified"), *METRIC_FORMAT_CHOICES]
+    existing = self.initial.get("format")
+    if existing and existing not in dict(choices):
+      choices.append((existing, existing))
+    self.fields["format"].widget.choices = choices
+    self.fields["unit"].widget.attrs["list"] = "metric-unit-suggestions"
+    self.fields["format"].help_text = "Preferred presentation of the Metric value."
+    if derived:
+      self.fields["unit"].help_text += " Leave empty to inherit where possible."
+
+  def clean_format(self):
+    value = self.cleaned_data["format"]
+    if value not in dict(self.fields["format"].widget.choices):
+      raise ValidationError("Choose a supported presentation format.")
+    return value
+
+
+class BaseMetricForm(MetricPresentationForm):
   name = forms.CharField(max_length=100)
   description = forms.CharField(max_length=255, required=False, widget=forms.Textarea(attrs={"rows": 2}))
   source_column = forms.ModelChoiceField(queryset=TargetColumn.objects.none(), label="Fact Serving Field")
   base_aggregation = forms.ChoiceField(choices=SEMANTIC_AGGREGATION_CHOICES)
-  format = forms.CharField(max_length=50, required=False)
-  unit = forms.CharField(max_length=50, required=False)
+  format = forms.CharField(max_length=50, required=False, widget=forms.Select)
+  unit = forms.CharField(max_length=50, required=False, help_text="Business unit, e.g. EUR, kg or days.")
   active = forms.BooleanField(required=False, initial=True)
 
   def __init__(self, *args, semantic_model, **kwargs):
@@ -946,17 +1091,17 @@ class BaseMetricForm(forms.Form):
     self.fields["source_column"].queryset = _published_columns(semantic_model.fact_dataset)
 
 
-class DerivedMetricForm(forms.Form):
+class DerivedMetricForm(MetricPresentationForm):
   name = forms.CharField(max_length=100)
   description = forms.CharField(max_length=255, required=False, widget=forms.Textarea(attrs={"rows": 2}))
-  operator = forms.ChoiceField(choices=[
-    ("divide", "Divide"), ("add", "Add"), ("subtract", "Subtract"),
+  operator = forms.ChoiceField(label="Expression", choices=[
+    ("metric_reference", "Single Metric Reference"), ("divide", "Divide"), ("add", "Add"), ("subtract", "Subtract"),
     ("multiply", "Multiply"),
   ])
   left_metric = forms.ModelChoiceField(queryset=SemanticMetric.objects.none(), label="First Metric")
-  right_metric = forms.ModelChoiceField(queryset=SemanticMetric.objects.none(), label="Second Metric")
-  format = forms.CharField(max_length=50, required=False)
-  unit = forms.CharField(max_length=50, required=False)
+  right_metric = forms.ModelChoiceField(queryset=SemanticMetric.objects.none(), label="Second Metric", required=False)
+  format = forms.CharField(max_length=50, required=False, widget=forms.Select)
+  unit = forms.CharField(max_length=50, required=False, help_text="Business unit, e.g. EUR, kg or days.")
 
   def __init__(self, *args, semantic_model, **kwargs):
     super().__init__(*args, **kwargs)
@@ -965,6 +1110,15 @@ class DerivedMetricForm(forms.Form):
     ).order_by("name")
     self.fields["left_metric"].queryset = available
     self.fields["right_metric"].queryset = available
+
+  def clean(self):
+    data = super().clean()
+    if data.get("operator") == "metric_reference":
+      if data.get("right_metric"):
+        self.add_error("right_metric", "A single Metric Reference does not use a second Metric.")
+    elif data.get("operator") and not data.get("right_metric"):
+      self.add_error("right_metric", "Choose a second Metric for this arithmetic expression.")
+    return data
 
 
 def _base_metric_initial(metric):
@@ -1036,10 +1190,10 @@ def semantic_derived_metric_editor(request, model_pk):
   form = DerivedMetricForm(request.POST or None, semantic_model=model)
   if request.method == "POST" and form.is_valid():
     data = form.cleaned_data
-    expression = {
+    first = {"type": "metric_reference", "metric_id": data["left_metric"].pk}
+    expression = first if data["operator"] == "metric_reference" else {
       "type": data["operator"], "operands": [
-        {"type": "metric_reference", "metric_id": data["left_metric"].pk},
-        {"type": "metric_reference", "metric_id": data["right_metric"].pk},
+        first, {"type": "metric_reference", "metric_id": data["right_metric"].pk},
       ],
     }
     try:
@@ -1053,8 +1207,44 @@ def semantic_derived_metric_editor(request, model_pk):
   return render(request, "metadata/semantic/metric_editor.html", {
     "form": _field_styles(form), "semantic_model": model, "metric": None,
     "heading": "Create Derived Metric",
-    "guidance": "Combine two Metrics using structured arithmetic. On the detail page, set a Context or Time transformation for each reference. Complex nested expressions remain supported by the metadata contract but are not editable in this initial UI.",
+    "guidance": "Reference a single Metric for a context-specific calculation, or combine two Metrics using arithmetic. On the detail page, set a Context or Time transformation for each reference.",
+    "derived_expression_editor": True,
   })
+
+
+def _metric_expression_rows(nodes):
+  """Present the expression in operand order without exposing storage ordinals."""
+  children = {}
+  for node in nodes:
+    children.setdefault(node.parent_id, []).append(node)
+  for siblings in children.values():
+    siblings.sort(key=lambda node: (node.ordinal_position, node.pk))
+  rows, visited = [], set()
+  symbols = {"divide": "÷", "add": "+", "subtract": "−", "multiply": "×", "negate": "−"}
+  def visit(node, label, depth):
+    if node.pk in visited:
+      return
+    visited.add(node.pk)
+    rows.append({"node": node, "label": label, "depth": depth,
+      "symbol": symbols.get(node.node_type, ""), "operation": node.get_node_type_display()})
+    for index, child in enumerate(children.get(node.pk, ()), 1):
+      operand = ({1: "Numerator", 2: "Denominator"}.get(index)
+        if node.node_type == "divide" else None)
+      visit(child, operand or f"Operand {index}", depth + 1)
+  for root in children.get(None, ()):
+    visit(root, "Metric" if root.node_type == "metric_reference" else "Expression", 0)
+  # Keep malformed or disconnected nodes visible for diagnostics and repair.
+  for node in nodes:
+    if node.pk not in visited:
+      visit(node, "Disconnected expression", 0)
+  if (len(rows) == 3 and rows[0]["node"].node_type in {"add", "subtract", "multiply", "divide"}
+      and all(row["depth"] == 1 and row["node"].node_type in {"metric_reference", "literal"} for row in rows[1:])):
+    # A simple binary expression reads naturally as two operands and an operator.
+    first, second = rows[1:]
+    first["depth"] = second["depth"] = 0
+    second["preceding_operator"] = rows[0]["symbol"]
+    return [first, second]
+  return rows
 
 
 @login_required
@@ -1064,44 +1254,115 @@ def semantic_metric_detail(request, model_pk, pk):
     SemanticMetric.objects.select_related("semantic_model", "source_column"),
     pk=pk, semantic_model_id=model_pk,
   )
-  validation = validate_base_metric(metric) if metric.metric_type == "base" else validate_derived_metric(metric)
-  nodes = metric.expression_nodes.select_related("referenced_metric").prefetch_related("context_overrides__relationship", "time_context__relationship", "time_context__hierarchy").order_by("id") if metric.metric_type == "derived" else ()
+  validation = validate_semantic_metric(metric)
+  nodes = metric.expression_nodes.select_related("referenced_metric").prefetch_related("context_overrides__relationship", "context_overrides__target_level", "context_overrides__hierarchy", "time_context__relationship", "time_context__hierarchy", "time_context__rolling_level").order_by("id") if metric.metric_type == "derived" else ()
   return render(request, "metadata/semantic/metric_detail.html", {
     "metric": metric, "validation": validation, "nodes": nodes,
+    "can_delete": request.user.has_perm("metadata.delete_semanticmetric") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+    "delete_blockers": metric_delete_blockers(metric),
+    "expression_rows": _metric_expression_rows(list(nodes)),
+    "presentation": resolve_metric_presentation(metric),
     "rollups": metric.rollup_behaviors.select_related("relationship").order_by("relationship__role"),
+    "can_add_override": metric.metric_type == "base" and metric.semantic_model.relationships.exclude(
+      pk__in=metric.rollup_behaviors.values("relationship_id")).exists(),
     "relationships": metric.semantic_model.relationships.order_by("role") if metric.metric_type == "base" else (),
     "additivity": derive_base_metric_additivity(metric) if metric.metric_type == "base" else "derived",
     "can_edit": getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring" and request.user.has_perm("metadata.change_semanticmetric"),
   })
 
 
-class MetricRollupForm(forms.Form):
-  relationship = forms.ModelChoiceField(queryset=SemanticRelationship.objects.none(), label="Relationship Role")
-  strategy = forms.ChoiceField(choices=SEMANTIC_ROLLUP_STRATEGY_CHOICES)
+@login_required
+@require_http_methods(["POST"])
+def semantic_metric_delete(request, model_pk, pk):
+  _require_authoring()
+  _metric_permission(request, "delete")
+  metric = get_object_or_404(SemanticMetric, pk=pk, semantic_model_id=model_pk)
+  try:
+    delete_semantic_metric(metric)
+  except ValidationError as exc:
+    messages.error(request, " ".join(exc.messages))
+    return redirect("semantic_metric_detail", model_pk=model_pk, pk=pk)
+  except (ProtectedError, IntegrityError):
+    messages.error(request, "Metric cannot be deleted while referenced.")
+    return redirect("semantic_metric_detail", model_pk=model_pk, pk=pk)
+  messages.success(request, "Metric deleted.")
+  return redirect("semantic_model_detail", pk=model_pk)
 
-  def __init__(self, *args, metric, **kwargs):
+
+class MetricRollupForm(forms.Form):
+  relationship = forms.ModelChoiceField(queryset=SemanticRelationship.objects.none(), label="Relationship Role",
+    help_text="Select the analysis axis for which the Base Aggregation should be overridden.")
+  strategy = forms.ChoiceField(label="Aggregation", choices=[
+    (value, label) for value, label in SEMANTIC_ROLLUP_STRATEGY_CHOICES if value != "default"
+  ])
+
+  def __init__(self, *args, metric, override=None, **kwargs):
     super().__init__(*args, **kwargs)
-    self.fields["relationship"].queryset = metric.semantic_model.relationships.order_by("role")
+    roles = metric.semantic_model.relationships.order_by("role")
+    if override is not None:
+      roles = roles.filter(pk=override.relationship_id)
+      self.initial.update(relationship=override.relationship_id, strategy=override.strategy)
+      self.fields["relationship"].disabled = True
+    else:
+      roles = roles.exclude(pk__in=metric.rollup_behaviors.values("relationship_id"))
+    self.fields["relationship"].queryset = roles
+    self.options = {}
+    for role in roles:
+      self.options[str(role.pk)] = [value for value, _ in self.fields["strategy"].choices
+        if validate_metric_rollup(SemanticMetricRollupBehavior(
+          metric=metric, relationship=role, strategy=value)).valid]
+
+  def clean(self):
+    data = super().clean()
+    role, strategy = data.get("relationship"), data.get("strategy")
+    if role and strategy and strategy not in self.options.get(str(role.pk), ()):
+      self.add_error("strategy", "This aggregation is not supported for the selected Relationship Role.")
+    return data
 
 
 @login_required
 @require_http_methods(["GET", "POST"])
-def semantic_metric_rollup_editor(request, model_pk, pk):
+def semantic_metric_rollup_editor(request, model_pk, pk, override_pk=None):
   _require_authoring()
   _metric_reference_permission(request)
   metric = get_object_or_404(SemanticMetric, pk=pk, semantic_model_id=model_pk, metric_type="base")
-  form = MetricRollupForm(request.POST or None, metric=metric)
+  override = get_object_or_404(metric.rollup_behaviors, pk=override_pk) if override_pk is not None else None
+  form = MetricRollupForm(request.POST or None, metric=metric, override=override)
   if request.method == "POST" and form.is_valid():
     try:
-      set_metric_rollup(metric=metric, **form.cleaned_data)
+      with transaction.atomic():
+        locked = SemanticMetric.objects.select_for_update().get(pk=metric.pk)
+        existing = locked.rollup_behaviors.filter(relationship=form.cleaned_data["relationship"]).first()
+        if (override is None and existing is not None) or (override is not None and (existing is None or existing.pk != override.pk)):
+          raise ValidationError("The aggregation override has changed. Reopen the Metric and try again.")
+        set_metric_rollup(metric=locked, **form.cleaned_data)
       return redirect("semantic_metric_detail", model_pk=model_pk, pk=pk)
     except ValidationError as exc:
       form.add_error(None, exc)
   return render(request, "metadata/semantic/metric_editor.html", {
     "form": _field_styles(form), "semantic_model": metric.semantic_model,
-    "metric": metric, "heading": "Set Relationship Rollup",
-    "guidance": "DEFAULT removes an override. LAST_AVAILABLE and FIRST_AVAILABLE require verified Calendar semantics.",
+    "metric": metric, "heading": "Edit Aggregation Override" if override else "Add Aggregation Override",
+    "guidance": "Override the Base Aggregation for a specific analysis axis.",
+    "aggregation_override_editor": True, "aggregation_options": form.options,
   })
+
+
+@login_required
+@require_http_methods(["POST"])
+def semantic_metric_rollup_remove(request, model_pk, pk, override_pk):
+  _require_authoring()
+  _metric_reference_permission(request)
+  with transaction.atomic():
+    metric = get_object_or_404(SemanticMetric.objects.select_for_update(), pk=pk,
+      semantic_model_id=model_pk, metric_type="base")
+    override = get_object_or_404(metric.rollup_behaviors.select_related("relationship"), pk=override_pk)
+    try:
+      set_metric_rollup(metric=metric, relationship=override.relationship, strategy="default")
+    except ValidationError as exc:
+      messages.error(request, " ".join(exc.messages))
+    else:
+      messages.success(request, "Aggregation override removed.")
+  return redirect("semantic_metric_detail", model_pk=model_pk, pk=pk)
 
 
 class MetricReferenceForm(forms.Form):
@@ -1139,7 +1400,7 @@ def semantic_metric_reference_editor(request, model_pk, pk, node_pk):
 
 class MetricContextForm(forms.Form):
   relationship = forms.ModelChoiceField(queryset=SemanticRelationship.objects.none(), label="Relationship Role")
-  state = forms.ChoiceField(choices=SEMANTIC_CONTEXT_STATE_CHOICES)
+  state = forms.ChoiceField(choices=SEMANTIC_CONTEXT_STATE_CHOICES, label="Evaluation Context", initial="current")
   hierarchy = forms.ModelChoiceField(queryset=SemanticHierarchy.objects.none(), required=False)
   target_level = forms.ModelChoiceField(queryset=SemanticHierarchyLevel.objects.none(), required=False)
 
@@ -1153,6 +1414,22 @@ class MetricContextForm(forms.Form):
     self.fields["target_level"].queryset = SemanticHierarchyLevel.objects.filter(
       hierarchy__dimension__relationships__semantic_model=model,
     ).distinct().order_by("hierarchy__name", "ordinal_position")
+    self.fields["relationship"].label_from_instance = lambda role: role.analytical_name
+    self.fields["hierarchy"].label_from_instance = lambda hierarchy: f"{hierarchy.dimension.name} · {hierarchy.name}"
+    self.fields["target_level"].label_from_instance = lambda level: level.name
+    overrides = list(node.context_overrides.all())
+    self.context_options = {
+      "roles": {str(role.pk): role.dimension_id for role in self.fields["relationship"].queryset},
+      "hierarchies": {str(h.pk): h.dimension_id for h in self.fields["hierarchy"].queryset.select_related("dimension")},
+      "levels": {str(level.pk): str(level.hierarchy_id) for level in self.fields["target_level"].queryset},
+      "overrides": {str(o.relationship_id): {"state": o.state,
+        "hierarchy": str(o.hierarchy_id or ""), "level": str(o.target_level_id or "")}
+        for o in overrides},
+    }
+    if not self.is_bound and len(overrides) == 1:
+      o = overrides[0]
+      self.initial.update(relationship=o.relationship_id, state=o.state,
+        hierarchy=o.hierarchy_id, target_level=o.target_level_id)
 
   def clean(self):
     data = super().clean()
@@ -1189,7 +1466,8 @@ def semantic_metric_context_editor(request, model_pk, pk, node_pk):
   return render(request, "metadata/semantic/metric_editor.html", {
     "form": _field_styles(form), "semantic_model": node.metric.semantic_model,
     "metric": node.metric, "heading": "Evaluation Context",
-    "guidance": "CURRENT preserves this Role; REMOVE omits its grouping/filters; ROLL_UP selects an ancestor. Other Roles remain unchanged.",
+    "guidance": "Choose how this Metric Reference is evaluated for one Relationship Role. Other Roles remain unchanged.",
+    "context_options": form.context_options,
   })
 
 
@@ -1214,20 +1492,50 @@ class MetricTimeForm(forms.Form):
         source_by_dimension[relationship.dimension_id] = resolve_calendar_source(relationship.dimension.source_dataset)
       if source_by_dimension[relationship.dimension_id].definition is not None:
         role_ids.append(relationship.pk)
-    relationships = model.relationships.filter(pk__in=role_ids).order_by("role")
+    relationships = model.relationships.filter(pk__in=role_ids).select_related(
+      "semantic_model", "dimension",
+    ).order_by("role", "pk")
+    hierarchies = SemanticHierarchy.objects.filter(
+      dimension__relationships__in=relationships, calendar_kind__in=CALENDAR_PATHS,
+    ).select_related("dimension").distinct().order_by("dimension__name", "name", "pk")
+    levels = SemanticHierarchyLevel.objects.filter(
+      hierarchy__in=hierarchies,
+    ).exclude(calendar_period="").select_related("hierarchy__dimension").order_by(
+      "hierarchy__name", "ordinal_position", "pk",
+    )
     self.fields["relationship"].queryset = relationships
-    self.fields["hierarchy"].queryset = SemanticHierarchy.objects.filter(
-      dimension__relationships__in=relationships,
-    ).distinct().order_by("name")
-    self.fields["rolling_level"].queryset = SemanticHierarchyLevel.objects.filter(
-      hierarchy__dimension__relationships__in=relationships,
-    ).distinct().order_by("hierarchy__name", "ordinal_position")
+    self.fields["relationship"].label_from_instance = lambda role: role.analytical_name
+    self.fields["hierarchy"].queryset = hierarchies
+    self.fields["rolling_level"].queryset = levels
+    self.fields["rolling_level"].label_from_instance = lambda level: (
+      f"{level.hierarchy.dimension.name} · {level.hierarchy.name} · {level.name}"
+    )
+    self.fields["rolling_count"].label = "Number of periods"
+    self.fields["rolling_level"].label = "Rolling period"
+    self.fields["rolling_count"].help_text = "Used only for a Rolling time range."
+    self.fields["rolling_level"].help_text = "Choose a period from the selected Calendar Hierarchy."
+    self.fields["range_strategy"].initial = "current"
+    self.fields["shift_strategy"].initial = "none"
+    # The browser only narrows already-authorized choices. The service validates
+    # the submitted combination independently, including direct POST requests.
+    self.time_options = {
+      "roles": {str(role.pk): role.dimension_id for role in relationships},
+      "hierarchies": {str(hierarchy.pk): {
+        "dimension": hierarchy.dimension_id,
+        "ranges": sorted(supported_time_ranges(hierarchy)),
+        "periods": list(CALENDAR_PATHS[hierarchy.calendar_kind]),
+      } for hierarchy in hierarchies},
+      "levels": {str(level.pk): {"hierarchy": str(level.hierarchy_id), "period": level.calendar_period}
+        for level in levels},
+    }
 
   def clean(self):
     data = super().clean()
     relationship, hierarchy = data.get("relationship"), data.get("hierarchy")
     if relationship and hierarchy and relationship.dimension_id != hierarchy.dimension_id:
       self.add_error("hierarchy", "Choose a Calendar Hierarchy on the selected Role.")
+    if hierarchy and data.get("range_strategy") and data["range_strategy"] not in supported_time_ranges(hierarchy):
+      self.add_error("range_strategy", "Choose a time range supported by this Calendar Hierarchy.")
     if data.get("range_strategy") == "rolling":
       if not data.get("rolling_count") or not data.get("rolling_level"):
         raise forms.ValidationError("ROLLING requires a count and a Calendar period Level.")
@@ -1263,7 +1571,7 @@ def semantic_metric_time_editor(request, model_pk, pk, node_pk):
     "form": _field_styles(form), "semantic_model": node.metric.semantic_model,
     "metric": node.metric, "heading": "Time Intelligence",
     "guidance": "The selected Calendar Role and hierarchy define the time basis. Range and Shift are independent semantic choices.",
-    "can_clear_time": bool(existing), "time_node": node,
+    "can_clear_time": bool(existing), "time_node": node, "time_options": form.time_options,
   })
 
 
@@ -1279,11 +1587,11 @@ def semantic_metric_time_clear(request, model_pk, pk, node_pk):
   return redirect("semantic_metric_detail", model_pk=model_pk, pk=pk)
 
 
-class DerivedMetricMetadataForm(forms.Form):
+class DerivedMetricMetadataForm(MetricPresentationForm):
   name = forms.CharField(max_length=100)
   description = forms.CharField(max_length=255, required=False, widget=forms.Textarea(attrs={"rows": 2}))
-  format = forms.CharField(max_length=50, required=False)
-  unit = forms.CharField(max_length=50, required=False)
+  format = forms.CharField(max_length=50, required=False, widget=forms.Select)
+  unit = forms.CharField(max_length=50, required=False, help_text="Business unit, e.g. EUR, kg or days.")
   active = forms.BooleanField(required=False)
 
 
@@ -1310,5 +1618,6 @@ def semantic_derived_metric_metadata_editor(request, model_pk, pk):
   return render(request, "metadata/semantic/metric_editor.html", {
     "form": _field_styles(form), "semantic_model": metric.semantic_model,
     "metric": metric, "heading": "Edit Derived Metric",
+    "presentation": resolve_metric_presentation(metric),
     "guidance": "Edit business metadata without replacing the expression or its stable references.",
   })

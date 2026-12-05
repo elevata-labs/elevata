@@ -374,6 +374,8 @@ This makes the dataset structure inspectable without replacing dedicated lineage
 
 ---
 
+The [Semantic Catalog](semantic_layer.md) is a separate analytical authoring workspace over published Serving datasets. Architecture Catalog discovery and readiness evidence do not replace the Semantic Model's publication validation.
+
 ## 🔧 14. Governance Boundary
 
 The Architecture Catalog is a discovery surface.

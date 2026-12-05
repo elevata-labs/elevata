@@ -23,9 +23,38 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% block title %}{{ heading }} · elevata{% endblock %}
 {% block content %}
 <div class="mb-3"><a class="small" href="{{ back_url }}">Back</a><h1 class="h4 mt-2">{{ heading }}</h1>{% if guidance %}<p class="text-muted small">{{ guidance }}</p>{% endif %}</div>
-<div class="card"><div class="card-body"><form method="post">{% csrf_token %}
+<div class="card"><div class="card-body"><form method="post" class="dimension-editor">{% csrf_token %}
   {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
-  {% for field in form %}<div class="mb-3">{% if field.field.widget.input_type == 'checkbox' %}<div class="form-check">{{ field }} <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label></div>{% else %}<label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% endif %}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}</div>{% endfor %}
+  {% for field in form %}
+    <div class="mb-3">
+      {% if field.field.widget.input_type == 'checkbox' and field.field.widget.allow_multiple_selected %}
+        <fieldset>
+          <legend class="h6">{{ field.label }}</legend>
+          {% if field.help_text %}<p class="form-text">{{ field.help_text }}</p>{% endif %}
+          <div class="row row-cols-1 row-cols-lg-2 g-2">
+            {% for choice in field %}
+              <div class="col"><label class="dimension-field-option" for="{{ choice.id_for_label }}">{{ choice.tag }} <span>{{ choice.choice_label }}</span></label></div>
+            {% empty %}<div class="col text-muted small">No eligible fields available.</div>{% endfor %}
+          </div>
+        </fieldset>
+      {% elif field.field.widget.input_type == 'checkbox' %}
+        <div class="form-check">{{ field }} <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label></div>
+      {% else %}
+        <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+      {% endif %}
+      {% if field.help_text %}{% if field.field.widget.input_type != 'checkbox' or not field.field.widget.allow_multiple_selected %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% endif %}
+      {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+    </div>
+  {% endfor %}
+  {% if show_protected_level_keys %}
+    <div class="mb-3">
+      <div class="form-label">Level key fields</div>
+      <div class="border rounded bg-body-tertiary p-2" aria-label="Protected level key fields">
+        {% for key in protected_level_keys %}<div>{{ key }}</div>{% empty %}<span class="text-muted">Not set</span>{% endfor %}
+      </div>
+      <div class="form-text">The level key is protected and cannot be changed here.</div>
+    </div>
+  {% endif %}
   <button class="btn btn-primary" type="submit">Save</button> <a class="btn btn-outline-secondary" href="{{ back_url }}">Cancel</a>
 </form></div></div>
 {% endblock %}

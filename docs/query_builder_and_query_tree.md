@@ -234,6 +234,10 @@ Duplicate names are de-duplicated deterministically with left-side precedence. T
 
 ---
 
+The guarded compatible JOIN and output-evolution workflows protect existing downstream contracts. See [Bizcore](bizcore.md) for the supported change scope and declared-cardinality limitations. A dataset Query Tree defines executable relational transformations; a Semantic Metric expression is a separate analytical contract described in [Semantic Layer & Catalog](semantic_layer.md).
+
+---
+
 ## 🔧 8. Determinism and validation
 
 Query logic is validated as architecture, not as arbitrary SQL text.

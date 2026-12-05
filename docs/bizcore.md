@@ -2,7 +2,7 @@
 
 Bizcore is elevata’s dedicated layer for modeling **business meaning, rules, and calculations** as first-class metadata.
 
-It enables teams to define business logic *inside the data platform* - without introducing a BI semantic layer, metric store, or query-time abstraction.
+It enables teams to define business logic *inside the data platform* - without depending on a BI tool or query-time calculation engine. The separate [Semantic Layer](semantic_layer.md) describes how published datasets are used analytically.
 
 ---
 
@@ -25,7 +25,7 @@ Bizcore takes a different approach.
 **Serving** - Presentation Logic & Consumer Hand-off  
 Serving is the **presentation-facing** layer. Serving datasets typically expose Bizcore datasets 1:1 (often as views), while allowing **consumer-specific shaping** such as naming, ordering, and lightweight joins where required.
 
-Serving is intended as the **hand-off layer to BI tools / semantic layers / frontend use cases** - without moving business logic out of Bizcore.
+Serving is intended as the **hand-off layer to the Semantic Catalog and downstream consumer tools** - without moving business logic out of Bizcore.
 
 ---
 
@@ -61,13 +61,11 @@ All Bizcore definitions are:
 
 There is no semantic shortcut.
 
-### 🧩 Generated Calendars
+### 🧩 Generated Calendars and analytical contracts
 
-A Calendar Definition owns a generated Bizcore table. Its Serving view publishes the Calendar through ordinary dataset and column lineage. The definition controls the generated date range, retention and optional fiscal configuration.
+Calendar Definitions generate managed Bizcore tables and their Serving views. Grain, keys and analytical metadata describe the resulting datasets without replacing their executable definitions.
 
-A Semantic Dimension uses the published Serving dataset. For a generated Calendar, the existing lineage identifies its Calendar Definition; no separate Calendar association is authored or stored on the Dimension.
-
-Calendar-specific contracts require a confirmed daily Grain and a direct, unchanged Date or Calendar Code identity. Calendar hierarchies and time contexts validate this contract rather than relying on dataset names or DATE datatypes alone. An ambiguous or incomplete source does not establish a valid Calendar contract.
+See [Grain and Identity Contracts](grain_and_identity.md) and [Semantic Layer & Catalog](semantic_layer.md) for the corresponding authoring contracts and lifecycle.
 
 ---
 
@@ -97,7 +95,7 @@ This allows modeling business concepts like:
 - Account + Person + Address relationships  
 - Business entities spanning domains or sources  
 
-without introducing a separate semantic modeling layer.
+without requiring a query-time abstraction for the underlying business transformation.
 
 ### 🧩 JOIN structure and guided authoring
 
@@ -195,9 +193,7 @@ By design, Bizcore is **not**:
 - a query-time calculation engine  
 - a macro or templating system  
 
-There is no late binding.  
-There is no runtime resolution.  
-There is no hidden logic.
+Bizcore transformation logic is compiled into explicit dataset SQL. Analytical evaluation contracts are modeled separately in the Semantic Catalog.
 
 What you define is what executes.
 

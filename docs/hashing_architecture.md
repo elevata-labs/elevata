@@ -214,6 +214,8 @@ All platforms produce **byte-identical SHA-256 outputs**.
 
 ---
 
+For optional generated Bizcore keys and adopted upstream identities, see [Grain and Identity Contracts](grain_and_identity.md). Adoption does not compute a new hash.
+
 ## 🔧 8. Null Semantics
 
 All BK values are wrapped in:

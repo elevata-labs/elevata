@@ -22,10 +22,132 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% extends "base.html" %}
 {% block title %}{{ heading }} · elevata{% endblock %}
 {% block content %}
-<div class="mb-3"><a class="small" href="{% if metric %}{% url 'semantic_metric_detail' semantic_model.pk metric.pk %}{% else %}{% url 'semantic_model_detail' semantic_model.pk %}{% endif %}">Back to {{ semantic_model.name }}</a><h1 class="h4 mt-2">{{ heading }}</h1><p class="text-muted small">{{ guidance }}</p></div>
+{% if metric %}{% url 'semantic_metric_detail' semantic_model.pk metric.pk as metric_back_url %}{% else %}{% url 'semantic_model_detail' semantic_model.pk as metric_back_url %}{% endif %}
+<div class="mb-3"><a class="small" href="{{ metric_back_url }}">Back to {% if metric %}{{ metric.name }}{% else %}{{ semantic_model.name }}{% endif %}</a><h1 class="h4 mt-2">{{ heading }}</h1><p class="text-muted small">{{ guidance }}</p></div>
 <form method="post" class="card card-body"><div class="row g-3">{% csrf_token %}
+{% if aggregation_override_editor %}<div class="col-12"><div class="border rounded p-3 bg-light"><div class="small text-muted">Metric: {{ metric.name }}</div><strong>Base Aggregation: {{ metric.get_base_aggregation_display }}</strong></div></div>{% endif %}
 {% if form.non_field_errors %}<div class="col-12 text-danger small">{{ form.non_field_errors }}</div>{% endif %}
-{% for field in form %}<div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors }}</div>{% endif %}</div>{% endfor %}
-<div class="col-12"><button class="btn btn-primary" type="submit">Save</button></div></div></form>
+{% for field in form %}<div class="{% if time_options or context_options or aggregation_override_editor %}col-12{% else %}col-md-6{% endif %}" data-metric-field="{{ field.name }}">{% if field.field.widget.input_type == "checkbox" %}<div class="form-check">{{ field }}<label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label></div>{% else %}<label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% endif %}{% if presentation and field.name == "format" %}<div class="form-text">Current effective format: {{ presentation.format.value|default:"—" }} ({{ presentation.format.origin }})</div>{% elif presentation and field.name == "unit" %}<div class="form-text">Current effective unit: {{ presentation.unit.value|default:"—" }} ({{ presentation.unit.origin }})</div>{% endif %}{% if context_options and field.name == "state" %}<div id="metric-context-help" class="form-text"></div>{% endif %}{% if aggregation_override_editor and field.name == "strategy" %}<div id="aggregation-help" class="form-text"></div>{% endif %}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors }}</div>{% endif %}</div>{% endfor %}
+<div class="col-12"><button class="btn btn-primary" type="submit">Save</button> <a class="btn btn-outline-secondary" href="{{ metric_back_url }}">Cancel</a></div></div></form>
+{% if form.unit %}<datalist id="metric-unit-suggestions"><option value="EUR"><option value="USD"><option value="GBP"><option value="kg"><option value="g"><option value="m"><option value="days"><option value="hours"></datalist>{% endif %}
 {% if can_clear_time %}<form class="mt-3" method="post" action="{% url 'semantic_metric_time_clear' semantic_model.pk metric.pk time_node.pk %}">{% csrf_token %}<button type="submit" class="btn btn-outline-danger">Remove Time Context</button></form>{% endif %}
+{% if aggregation_override_editor %}
+{{ aggregation_options|json_script:"aggregation-options" }}
+<script>
+(() => {
+  const options = JSON.parse(document.getElementById('aggregation-options').textContent);
+  const role = document.getElementById('id_relationship');
+  const aggregation = document.getElementById('id_strategy');
+  const original = Array.from(aggregation.options, option => option.cloneNode(true));
+  const help = document.getElementById('aggregation-help');
+  const describe = () => {
+    help.textContent = ({first_available: 'Use the earliest available observation within the selected period.',
+      last_available: 'Use the latest available observation within the selected period.',
+      average: 'Use the arithmetic mean of the values being aggregated.'})[aggregation.value] ||
+      (role.value ? 'Choose an aggregation supported for this analysis axis.' : 'Select a Relationship Role first.');
+  };
+  const update = () => {
+    const previous = aggregation.value;
+    const allowed = options[role.value] || [];
+    aggregation.replaceChildren(new Option('— Select an option —', ''),
+      ...original.filter(option => allowed.includes(option.value)).map(option => option.cloneNode(true)));
+    aggregation.value = allowed.includes(previous) ? previous : '';
+    aggregation.disabled = !allowed.length;
+    describe();
+  };
+  role.addEventListener('change', update);
+  aggregation.addEventListener('change', describe);
+  update();
+})();
+</script>
+{% endif %}
+{% if derived_expression_editor or time_options or context_options %}
+{% if context_options %}{{ context_options|json_script:"metric-context-options" }}{% endif %}
+{% if time_options %}{{ time_options|json_script:"metric-time-options" }}{% endif %}
+<script>
+(() => {
+  const field = name => document.getElementById('id_' + name);
+  const show = (name, visible) => {
+    const input = field(name);
+    input.closest('[data-metric-field]').hidden = !visible;
+    input.disabled = !visible;
+  };
+  const operator = field('operator');
+  if (operator && field('right_metric')) {
+    const update = () => show('right_metric', operator.value !== 'metric_reference');
+    operator.addEventListener('change', update);
+    update();
+  }
+  const contextPayload = document.getElementById('metric-context-options');
+  if (contextPayload) {
+    const config = JSON.parse(contextPayload.textContent);
+    const role = field('relationship'), state = field('state');
+    const hierarchy = field('hierarchy'), level = field('target_level');
+    const originals = new Map([hierarchy, level].map(select => [select,
+      Array.from(select.options, option => option.cloneNode(true))]));
+    const restrict = (select, allowed, desired, preserveInvalid) => {
+      select.replaceChildren(...originals.get(select).filter(option =>
+        !option.value || allowed(option.value) || (preserveInvalid && option.value === desired)
+      ).map(option => option.cloneNode(true)));
+      select.value = Array.from(select.options).some(option => option.value === desired) ? desired : '';
+    };
+    const updateContext = (initial = false, loadRole = false) => {
+      const saved = config.overrides[role.value];
+      if (loadRole) state.value = saved?.state || 'current';
+      const desiredHierarchy = loadRole ? saved?.hierarchy || '' : hierarchy.value;
+      const desiredLevel = loadRole ? saved?.level || '' : level.value;
+      const rollup = state.value === 'roll_up';
+      const dimension = config.roles[role.value];
+      restrict(hierarchy, value => config.hierarchies[value] === dimension, desiredHierarchy, initial);
+      restrict(level, value => config.levels[value] === hierarchy.value, desiredLevel, initial);
+      show('hierarchy', rollup);
+      show('target_level', rollup);
+      hierarchy.disabled = !rollup || !dimension;
+      level.disabled = !rollup || !hierarchy.value;
+      if (!rollup && !initial) { hierarchy.value = ''; level.value = ''; }
+      document.getElementById('metric-context-help').textContent = {
+        current: 'Preserve the current grouping and filters for this Role.',
+        remove: 'Remove grouping and filters for this Role. Other Roles remain unchanged.',
+        roll_up: 'Evaluate at a coarser level of the selected Hierarchy.'
+      }[state.value] || '';
+    };
+    role.addEventListener('change', () => updateContext(false, true));
+    [state, hierarchy].forEach(select => select.addEventListener('change', () => updateContext()));
+    updateContext(true);
+  }
+  const payload = document.getElementById('metric-time-options');
+  if (!payload) return;
+  const config = JSON.parse(payload.textContent);
+  const role = field('relationship'), hierarchy = field('hierarchy');
+  const range = field('range_strategy'), level = field('rolling_level');
+  const originals = new Map([hierarchy, range, level].map(select => [select,
+    Array.from(select.options, option => option.cloneNode(true))]));
+  const restrict = (select, allowed, initial) => {
+    const previous = select.value;
+    select.replaceChildren(...originals.get(select).filter(option =>
+      !option.value || allowed(option.value) || (initial && option.value === previous)
+    ).map(option => option.cloneNode(true)));
+    if (Array.from(select.options).some(option => option.value === previous)) select.value = previous;
+    else if (select === range && Array.from(select.options).some(option => option.value === 'current')) select.value = 'current';
+    else select.value = '';
+  };
+  const update = (initial = false) => {
+    const dimension = config.roles[role.value];
+    restrict(hierarchy, value => config.hierarchies[value]?.dimension === dimension, initial);
+    const selected = config.hierarchies[hierarchy.value];
+    restrict(range, value => selected?.ranges.includes(value), initial);
+    restrict(level, value => config.levels[value]?.hierarchy === hierarchy.value &&
+      selected?.periods.includes(config.levels[value].period), initial);
+    hierarchy.disabled = !dimension;
+    range.disabled = !selected;
+    field('shift_strategy').disabled = !selected;
+    const rolling = range.value === 'rolling';
+    show('rolling_count', rolling);
+    show('rolling_level', rolling);
+  };
+  [role, hierarchy, range].forEach(select => select.addEventListener('change', () => update()));
+  update(true);
+})();
+</script>
+{% endif %}
 {% endblock %}

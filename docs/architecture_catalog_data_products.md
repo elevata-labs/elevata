@@ -153,6 +153,8 @@ Data Products are not declared separately from architecture. They are recognized
 
 ---
 
+Dataset consumption readiness is distinct from analytical model readiness. The [Semantic Catalog](semantic_layer.md) defines and validates reusable analytical contracts over Serving datasets; a Data Product readiness card does not certify consumer Metric results.
+
 ## 🔧 8. Relationship to Architecture Catalog Portfolio
 
 Architecture Catalog Portfolio uses Data Product readiness as one portfolio-level signal among ownership, contracts, health, review state, execution evidence and layer distribution.

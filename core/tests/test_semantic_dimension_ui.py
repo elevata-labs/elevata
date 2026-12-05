@@ -36,6 +36,7 @@ class SemanticDimensionRoutesTests(SimpleTestCase):
       ("semantic_hierarchy_create", [1]),
       ("semantic_hierarchy_edit", [1, 2]),
       ("semantic_hierarchy_detail", [2]),
+      ("semantic_hierarchy_delete", [2]),
       ("semantic_hierarchy_add_level", [2]),
       ("semantic_hierarchy_edit_level", [2, 3]),
       ("semantic_hierarchy_level_action", [2, 3]),
@@ -239,3 +240,132 @@ class SemanticDimensionEditorTests(TestCase):
     response = self.client.get(reverse("semantic_dimension_catalog"))
     self.assertNotContains(response, "Customer · </div>")
     self.assertContains(response, "Customer</div></a>")
+
+
+  def test_hierarchy_level_editor_renders_checkbox_group(self):
+    from metadata.models import SemanticHierarchy
+    dimension = self._create_dimension_for_delete()
+    hierarchy = SemanticHierarchy.objects.create(dimension=dimension, name="Customer Hierarchy")
+    url = reverse("semantic_hierarchy_add_level", args=[hierarchy.pk])
+    response = self.client.get(url)
+    self.assertContains(response, '<legend class="h6">Level key fields</legend>', html=True)
+    self.assertContains(response, 'class="dimension-field-option"', count=3)
+    self.assertContains(response, 'name="key_columns"', count=3)
+    self.assertContains(response, 'class="dimension-editor"')
+    response = self.client.post(url, {"name": "Customer", "key_columns": [self.sk.pk], "label_column": self.label.pk})
+    self.assertRedirects(response, reverse("semantic_hierarchy_detail", args=[hierarchy.pk]))
+    level = hierarchy.levels.get()
+    self.assertEqual(level.key_components.get().target_column_id, self.sk.pk)
+    edit = self.client.get(reverse("semantic_hierarchy_edit_level", args=[hierarchy.pk, level.pk]))
+    self.assertContains(edit, '<legend class="h6">Level key fields</legend>', html=True)
+    self.assertEqual(edit.context["form"]["key_columns"].value(), [self.sk.pk])
+
+  def test_custom_hierarchy_lifecycle(self):
+    from metadata.models import SemanticHierarchy
+    dimension = self._create_dimension_for_delete()
+    hierarchy = SemanticHierarchy.objects.create(dimension=dimension, name="Customer Hierarchy")
+    detail = reverse("semantic_hierarchy_detail", args=[hierarchy.pk])
+    add = reverse("semantic_hierarchy_add_level", args=[hierarchy.pk])
+    for name, key in (("Customer", self.sk), ("Customer Name", self.label)):
+      self.assertRedirects(self.client.post(add, {"name": name, "key_columns": [key.pk]}), detail)
+    first, second = hierarchy.levels.all()
+    self.assertRedirects(self.client.post(reverse("semantic_hierarchy_level_action", args=[hierarchy.pk, second.pk]),
+      {"action": "up"}), detail)
+    self.assertEqual(list(hierarchy.levels.values_list("pk", flat=True)), [second.pk, first.pk])
+    self.assertRedirects(self.client.post(reverse("semantic_hierarchy_edit_level", args=[hierarchy.pk, first.pk]), {
+      "name": "Account", "label_column": self.label.pk, "key_columns": [self.bk.pk],
+    }), detail)
+    original_hierarchy_key = hierarchy.logical_key
+    self.assertRedirects(self.client.post(reverse("semantic_hierarchy_edit", args=[dimension.pk, hierarchy.pk]),
+      {"name": "Account Hierarchy", "description": "Customer grouping"}), detail)
+    hierarchy.refresh_from_db()
+    self.assertEqual(hierarchy.name, "Account Hierarchy")
+    self.assertEqual(hierarchy.logical_key, original_hierarchy_key)
+    original_key = first.logical_key
+    first.refresh_from_db()
+    self.assertEqual(first.logical_key, original_key)
+    self.assertEqual(first.name, "Account")
+    self.assertEqual(first.key_components.get().target_column_id, self.bk.pk)
+    self.assertRedirects(self.client.post(reverse("semantic_hierarchy_level_action", args=[hierarchy.pk, second.pk]),
+      {"action": "delete"}), detail)
+    self.assertEqual(list(hierarchy.levels.values_list("ordinal_position", flat=True)), [1])
+    delete = reverse("semantic_hierarchy_delete", args=[hierarchy.pk])
+    self.assertEqual(self.client.get(delete).status_code, 405)
+    self.assertRedirects(self.client.post(delete), reverse("semantic_dimension_detail", args=[dimension.pk]))
+    self.assertFalse(SemanticHierarchy.objects.filter(pk=hierarchy.pk).exists())
+    self.assertTrue(type(dimension).objects.filter(pk=dimension.pk).exists())
+
+  def test_referenced_custom_hierarchy_protects_path_but_allows_presentation_changes(self):
+    from django.core.exceptions import ValidationError
+    from metadata.models import (
+      SemanticHierarchy, SemanticModel, SemanticRelationship, SemanticMetric,
+      SemanticMetricExpressionNode, SemanticMetricContextOverride,
+    )
+    from metadata.services.semantic_hierarchies import (
+      add_hierarchy_level, reorder_hierarchy_levels, remove_hierarchy_level,
+      edit_hierarchy_level, delete_hierarchy,
+    )
+    dimension = self._create_dimension_for_delete()
+    hierarchy = SemanticHierarchy.objects.create(dimension=dimension, name="Customer Hierarchy")
+    first = add_hierarchy_level(hierarchy, name="Customer", key_column_ids=[self.sk.pk])
+    second = add_hierarchy_level(hierarchy, name="Group", key_column_ids=[self.label.pk])
+    model = SemanticModel.objects.create(name="Sales", fact_dataset=self.other)
+    relationship = SemanticRelationship.objects.create(semantic_model=model, dimension=dimension, cardinality="n_to_1")
+    base = SemanticMetric.objects.create(semantic_model=model, name="Customers", metric_type="base",
+      source_column=self.number, base_aggregation="count")
+    metric = SemanticMetric.objects.create(semantic_model=model, name="Total Customers", metric_type="derived")
+    node = SemanticMetricExpressionNode.objects.create(metric=metric, node_type="metric_reference", referenced_metric=base)
+    context = SemanticMetricContextOverride.objects.create(metric_reference=node, relationship=relationship,
+      state="roll_up", hierarchy=hierarchy, target_level=second)
+    detail = reverse("semantic_hierarchy_detail", args=[hierarchy.pk])
+    response = self.client.get(detail)
+    self.assertTrue(response.context["referenced"])
+    self.assertFalse(response.context["can_add_level"])
+    self.assertFalse(response.context["can_reorder"])
+    self.assertFalse(response.context["can_remove_level"])
+    self.assertTrue(response.context["show_add_level"])
+    self.assertTrue(response.context["show_reorder"])
+    self.assertTrue(response.context["show_remove_level"])
+    self.assertContains(response, '<button type="button" class="btn btn-sm btn-primary" disabled>Add Level</button>', html=True)
+    self.assertContains(response, '<button class="btn btn-sm btn-outline-secondary" name="action" value="up" disabled title="Move toward detail">↑</button>', count=2, html=True)
+    self.assertContains(response, '<button class="btn btn-sm btn-outline-secondary" name="action" value="down" disabled title="Move toward coarser level">↓</button>', count=2, html=True)
+    self.assertContains(response, '<button class="btn btn-sm btn-outline-danger" name="action" value="delete" disabled>Remove</button>', count=2, html=True)
+    edit = reverse("semantic_hierarchy_edit_level", args=[hierarchy.pk, first.pk])
+    edit_page = self.client.get(edit)
+    self.assertNotIn("key_columns", edit_page.context["form"].fields)
+    self.assertTrue(edit_page.context["show_protected_level_keys"])
+    self.assertEqual(edit_page.context["protected_level_keys"], [self.sk.target_column_name])
+    self.assertContains(edit_page, 'aria-label="Protected level key fields"')
+    self.assertRedirects(self.client.post(edit, {"name": "Account", "label_column": self.bk.pk}), detail)
+    first.refresh_from_db()
+    self.assertEqual(first.name, "Account")
+    self.assertEqual(first.label_column_id, self.bk.pk)
+    with self.assertRaises(ValidationError):
+      edit_hierarchy_level(first, name="Wrong", label_column_id=None, key_column_ids=[self.bk.pk])
+    with self.assertRaises(ValidationError):
+      add_hierarchy_level(hierarchy, name="Third", key_column_ids=[self.bk.pk])
+    with self.assertRaises(ValidationError):
+      reorder_hierarchy_levels(hierarchy, level_ids=[second.pk, first.pk])
+    with self.assertRaises(ValidationError):
+      remove_hierarchy_level(first)
+    with self.assertRaises(ValidationError):
+      delete_hierarchy(hierarchy)
+    response = self.client.post(reverse("semantic_hierarchy_level_action", args=[hierarchy.pk, first.pk]),
+      {"action": "delete"}, follow=True)
+    self.assertContains(response, "Remove the context reference")
+    response = self.client.post(reverse("semantic_hierarchy_delete", args=[hierarchy.pk]), follow=True)
+    self.assertContains(response, "cannot be deleted while referenced")
+    first.refresh_from_db()
+    self.assertEqual(first.name, "Account")
+    self.assertEqual(first.key_components.get().target_column_id, self.sk.pk)
+    self.assertEqual(list(hierarchy.levels.values_list("pk", flat=True)), [first.pk, second.pk])
+    context.delete()
+    page = self.client.get(detail)
+    self.assertTrue(page.context["can_add_level"])
+    self.assertTrue(page.context["can_reorder"])
+    self.assertTrue(page.context["can_remove_level"])
+    self.assertContains(page, reverse("semantic_hierarchy_add_level", args=[hierarchy.pk]))
+    self.assertIn("key_columns", self.client.get(edit).context["form"].fields)
+    remove_hierarchy_level(first)
+    delete_hierarchy(hierarchy)
+    self.assertFalse(SemanticHierarchy.objects.filter(pk=hierarchy.pk).exists())

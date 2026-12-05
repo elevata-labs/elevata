@@ -709,6 +709,12 @@ Fingerprints are derived from canonical JSON representations and allow CI, revie
 
 ---
 
+### 🧩 Semantic contract fingerprints
+
+Architecture state includes a deterministic semantic contract representation for Grain, Calendar Definitions, Domains, Dimensions, hierarchies, Models, Relationships, Metrics and contexts. Scoped change reports include the relevant semantic dependents and expose semantic fingerprints and change status independently of physical dataset differences. A semantic-only change is reviewable without inventing a DDL action. Generated Calendar changes also carry explicit Calendar change evidence for execution-impact decisions.
+
+See [Semantic Layer & Catalog](semantic_layer.md).
+
 ## 🔧 14. Operational Smoke Checks
  
 The following commands provide a compact validation set for architecture artifacts.

@@ -100,6 +100,9 @@ def set_metric_context_override(*, metric_reference: SemanticMetricExpressionNod
     raise ValidationError("Choose CURRENT, ROLL_UP or REMOVE.")
   if metric_reference.node_type != "metric_reference":
     raise ValidationError("Only Metric References can have context overrides.")
+  relationship = SemanticRelationship.objects.select_for_update().filter(pk=relationship.pk).first()
+  if relationship is None:
+    raise ValidationError("The selected Relationship Role no longer exists.")
   if metric_reference.metric.semantic_model_id != relationship.semantic_model_id:
     raise ValidationError("Choose a Relationship Role from the Derived Metric's Model.")
   if state == "current":
@@ -109,6 +112,14 @@ def set_metric_context_override(*, metric_reference: SemanticMetricExpressionNod
       metric_reference=metric_reference, relationship=relationship,
     ).delete()
     return None
+  if hierarchy is not None:
+    hierarchy = SemanticHierarchy.objects.select_for_update().filter(pk=hierarchy.pk).first()
+    if hierarchy is None:
+      raise ValidationError("The selected Hierarchy no longer exists.")
+  if target_level is not None:
+    target_level = SemanticHierarchyLevel.objects.filter(pk=target_level.pk).first()
+    if target_level is None:
+      raise ValidationError("The selected Hierarchy Level no longer exists.")
   candidate = SemanticMetricContextOverride(
     metric_reference=metric_reference, relationship=relationship, state=state,
     hierarchy=hierarchy, target_level=target_level,

@@ -394,7 +394,7 @@ Bizcore datasets express:
 - KPIs and domain logic as dataset fields
 
 ### 🧩 What Bizcore is *not*
-- No BI semantic layer  
+- Not the analytical Semantic Catalog  
 - No metric store  
 - No query-time metric resolution  
 - No tool-specific abstraction
@@ -402,11 +402,17 @@ Bizcore datasets express:
 Bizcore logic is compiled into the same logical plans and SQL as technical datasets, preserving elevata’s guarantees around **determinism, transparency, and reproducibility**.
 
 ### 🧩 Serving - Presentation Logic & Consumer Hand-off
-Serving is the **presentation-facing** layer. Serving datasets typically expose Bizcore datasets 1:1 (often as views), while allowing **consumer-specific shaping** such as naming, ordering, and lightweight joins where required. Serving is intended as the **hand-off layer to BI tools / semantic layers / frontend use cases** - without moving business logic out of Bizcore.
+Serving is the **presentation-facing** layer. Serving datasets typically expose Bizcore datasets 1:1 (often as views), while allowing **consumer-specific shaping** such as naming, ordering, and lightweight joins where required. Serving is intended as the **hand-off layer to the Semantic Catalog and downstream consumer tools** - without moving business logic out of Bizcore.
+
+### 🧩 Semantic Layer - Analytical Contracts
+
+The Semantic Catalog adds a logical analytical model over Serving datasets, not an additional physical materialization layer. A Model binds one Fact Dataset with confirmed Grain to reusable Dimensions through explicitly named Relationship Roles. Hierarchies, Metrics and evaluation contexts define analytical intent. Generated Calendars establish a verified date contract through ordinary lineage.
+
+See [Semantic Layer & Catalog](semantic_layer.md) and [Grain and Identity Contracts](grain_and_identity.md).
 
 ### 🧩 Custom Query Logic (Query Tree)
 
-Most datasets are generated directly from dataset inputs, joins, TargetColumns, lineage, and portable expressions. Semantic layers (`bizcore`, `serving`) can additionally define an explicit **Query Tree** when the transformation requires relational steps that must remain visible as architecture.
+Most datasets are generated directly from dataset inputs, joins, TargetColumns, lineage, and portable expressions. Curated dataset layers (`bizcore`, `serving`) can additionally define an explicit **Query Tree** when the transformation requires relational steps that must remain visible as architecture.
 
 The Query Tree supports FILTER, AGGREGATE, UNION, and WINDOW operations on top of the Base select. Calculated values and predicates use Portable Expression contracts, while joins remain explicit dataset relationships for lineage and execution dependency semantics.
 

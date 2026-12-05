@@ -103,6 +103,10 @@ Ensures:
 
 ---
 
+Structured [Grain and Identity Contracts](grain_and_identity.md) provide additional authoring evidence. Semantic Model, Dimension, Relationship and Metric validation is available in the [Semantic Catalog](semantic_layer.md); it is distinct from the dataset metadata health check and from physical data-quality verification.
+
+---
+
 ## 🔧 4. Where the Health Check Appears in the UI
 
 - Each **TargetDataset → Lineage** page displays a highlighted warning box  
