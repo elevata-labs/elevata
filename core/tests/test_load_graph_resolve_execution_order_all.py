@@ -216,7 +216,7 @@ def test_resolve_execution_order_all_propagates_history_contract_errors(monkeypa
   rawcore = DummySchema("rawcore")
   base = DummyTD(rawcore, "rc_customer")
 
-  def fail(_root):
+  def fail(_root, **kwargs):
     raise lg.ExecutionGraphError("missing history companion")
 
   monkeypatch.setattr(lg, "build_load_graph", fail)
@@ -389,3 +389,59 @@ def test_execution_plan_keeps_history_base_upstream_key(monkeypatch):
   assert plan.steps[0].upstream_keys == ()
   assert plan.steps[1].dataset_key == "rawcore.rc_customer_hist"
   assert plan.steps[1].upstream_keys == ("rawcore.rc_customer",)
+
+
+def test_multi_root_resolution_reuses_shared_nodes_without_changing_order(monkeypatch):
+  from collections import Counter
+
+  raw = DummyTD(DummySchema("raw"), "r")
+  stage = DummyTD(DummySchema("stage"), "s")
+  base = DummyTD(DummySchema("rawcore"), "b")
+  hist = DummyTD(DummySchema("rawcore"), "b_hist")
+  left = DummyTD(DummySchema("bizcore"), "left")
+  right = DummyTD(DummySchema("bizcore"), "right")
+  deps = {raw: set(), stage: {raw}, base: {stage}, hist: {base},
+          left: {base}, right: {base}}
+  upstream_calls = Counter()
+  companion_calls = Counter()
+
+  def upstream(td):
+    upstream_calls[td] += 1
+    return deps[td]
+
+  def companion(td):
+    companion_calls[td] += 1
+    return hist if td == base else None
+
+  monkeypatch.setattr(lg, "resolve_execution_upstream_datasets", upstream)
+  monkeypatch.setattr(lg, "resolve_hist_companion_for_base", companion)
+  roots = [right, left, stage]
+  legacy = {}
+  for root in roots:
+    legacy.update(lg.build_load_graph(root))
+  expected = lg.topological_sort(legacy)
+  assert upstream_calls[raw] > 1
+  upstream_calls.clear()
+  companion_calls.clear()
+  assert lg.resolve_execution_order_all(roots) == expected
+  assert upstream_calls == companion_calls == Counter({td: 1 for td in deps})
+
+  # A separate resolution must read fresh relationships.
+  deps[right] = {raw}
+  upstream_calls.clear()
+  assert lg.resolve_execution_order_all([right]) == [raw, right]
+  assert upstream_calls == Counter({raw: 1, right: 1})
+
+
+def test_shared_resolution_does_not_cache_failed_companion(monkeypatch):
+  base = DummyTD(DummySchema("rawcore"), "b")
+  resolved = {}
+  monkeypatch.setattr(lg, "resolve_execution_upstream_datasets", lambda td: set())
+
+  def fail(td):
+    raise lg.ExecutionGraphError("missing companion")
+
+  monkeypatch.setattr(lg, "resolve_hist_companion_for_base", fail)
+  with pytest.raises(lg.ExecutionGraphError, match="missing companion"):
+    lg.build_load_graph(base, resolved_nodes=resolved)
+  assert resolved == {}

@@ -935,6 +935,41 @@ class BigQueryDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 7. Introspection hooks
   # ---------------------------------------------------------------------------
+  def probe_view_exists(self, *, schema_name, view_name, exec_engine=None):
+    client = getattr(exec_engine, "client", None)
+    project = getattr(exec_engine, "project_id", None) or getattr(client, "project", None)
+    if client is None or not project or not schema_name or not view_name:
+      return None
+    try:
+      relation = client.get_table(f"{project}.{schema_name}.{view_name}")
+    except Exception as exc:
+      # Only a native NotFound is evidence of absence; access and transport
+      # errors must not authorize a rebuild.
+      not_found = globals().get("NotFound")
+      return False if not_found is not None and isinstance(exc, not_found) else None
+    return True if str(getattr(relation, "table_type", "")).upper() == "VIEW" else None
+
+
+  def external_landing_column_name_matches(self, *, expected, actual):
+    return isinstance(actual, str) and expected.lower() == actual.lower()
+
+  def _external_landing_type_signature(self, physical_type):
+    value = " ".join(str(physical_type or "").upper().split())
+    base, sep, params = value.partition("(")
+    base = self._normalize_bigquery_physical_type(base)
+    value = super()._external_landing_type_signature(base + sep + params)
+    if value.startswith("DECIMAL("):
+      value = "NUMERIC" + value[len("DECIMAL"):]
+    if value == "DECIMAL":
+      value = "NUMERIC"
+    if value in {"NUMERIC(38,9)", "NUMERIC"}:
+      return "NUMERIC"
+    # Keep parameterized BIGNUMERIC distinct from its unparameterized form.
+    if value.startswith("BIGNUMERIC(") and value.endswith(")") and value[11:-1].isdigit():
+      return value[:-1] + ",0)"
+    return value
+
+
   def introspect_table(
     self,
     *,
@@ -1012,13 +1047,17 @@ class BigQueryDialect(SqlDialect):
       if ft.upper() in ("NUMERIC", "BIGNUMERIC") and p is not None and s is not None:
         ft = f"{ft.upper()}({int(p)},{int(s)})"
 
-      cols[nm.lower()] = {
-        "name": nm,
-        "type": ft,
-      }
+      length = getattr(f, "max_length", None)
+      if ft.upper() in ("STRING", "BYTES") and length is not None:
+        ft = f"{ft}({int(length)})"
+      mode = str(getattr(f, "mode", "") or "").upper()
+      cols[nm.lower()] = {"name": nm, "type": ft}
+      if mode in {"REQUIRED", "NULLABLE"}:
+        cols[nm.lower()]["nullable"] = mode == "NULLABLE"
 
     return {
       "table_exists": True,
       "physical_table": table_name,
+      "physical_object_type": str(getattr(t, "table_type", "") or "").lower(),
       "actual_cols_by_norm_name": cols,
     }

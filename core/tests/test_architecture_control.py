@@ -232,7 +232,7 @@ def _patch_control_context(
   monkeypatch.setattr(
     control,
     "build_architecture_control_context",
-    lambda scope, *, approval_store=None, artifact_context=None: context,
+    lambda scope, *, approval_store=None, artifact_context=None, **kwargs: context,
   )
 
 
@@ -681,6 +681,10 @@ def test_build_architecture_control_context_uses_shared_state_and_impact_plan(
     fake_build_impact,
   )
 
+  monkeypatch.setattr(control, "_resolve_control_execution_scope", lambda *args: SimpleNamespace(
+    execution_dataset_keys=("bizcore.bc_customer", "serving.Customer"),
+  ))
+
   context = control.build_architecture_control_context(
     scope,
     approval_store=store,
@@ -688,6 +692,7 @@ def test_build_architecture_control_context_uses_shared_state_and_impact_plan(
 
   assert calls["state_build_count"] == 1
   assert calls["report_current_state"] is current_state
+  assert calls["impact"]["execution_dataset_keys"] == ("bizcore.bc_customer", "serving.Customer")
   assert calls["review"]["baseline_resolution"] is baseline_resolution
   assert calls["impact"]["current_state"] is current_state
   assert calls["impact"]["baseline_resolution"] is baseline_resolution
@@ -778,6 +783,7 @@ def test_execution_impact_plan_context_integration_passes_runtime_inputs(
     "id",
   )
   assert calls["store_context"] is artifact_context
+  assert callable(calls["service"].pop("view_availability_resolver"))
   assert calls["service"] == {
     "scope_key": scope.key,
     "current_state": current_state,
@@ -1103,3 +1109,43 @@ def test_check_architecture_control_approval_validates_loaded_artifact(
   assert store.loaded_report_fingerprint == "report-1"
   assert calls["report_payload"]["report_fingerprint"] == "report-1"
   assert calls["approval_payload"] == approval_payload
+
+@pytest.mark.parametrize("execution_keys", [
+  ("bizcore.bc_calendar", "serving.Customer"),
+  ("serving.Customer",),
+])
+def test_control_report_reviews_resolved_execution_scope(monkeypatch, execution_keys):
+  """The review and physical baseline include the effective execution scope only."""
+  state = SimpleNamespace(datasets_by_key={})
+  previous = object()
+  report = FakeReport()
+  seen = {}
+
+  def baseline(**kwargs):
+    seen["baseline"] = kwargs["relevant_dataset_keys"]
+    return _baseline_resolution(previous_state=previous)
+
+  def build_report(**kwargs):
+    seen["report"] = kwargs["relevant_dataset_keys"]
+    return report
+
+  monkeypatch.setattr(control, "resolve_architecture_baseline", baseline)
+  monkeypatch.setattr(control, "build_architecture_change_report", build_report)
+  monkeypatch.setattr(control, "load_materialization_policy", object)
+  result, _ = control.build_architecture_control_report_with_baseline(
+    control.ArchitectureControlScope.from_target_dataset(_target_dataset()),
+    artifact_context=_artifact_context(), state_store=_state_store(),
+    current_state=state, execution_dataset_keys=execution_keys,
+  )
+  assert result is report
+  assert seen["baseline"] == seen["report"] == set(execution_keys)
+
+
+def test_control_approval_rejects_stale_displayed_report(monkeypatch):
+  scope = control.ArchitectureControlScope.from_target_dataset(_target_dataset())
+  context = SimpleNamespace(report=FakeReport(report_fingerprint="new-report"))
+  _patch_control_context(monkeypatch, context)
+  with pytest.raises(control.ArchitectureControlError, match="report changed"):
+    control.create_architecture_control_approval(
+      scope, approved_by="reviewer", expected_report_fingerprint="old-report",
+    )

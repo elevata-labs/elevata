@@ -20,6 +20,8 @@ along with elevata. If not, see <https://www.gnu.org/licenses/>.
 Contact: <https://github.com/elevata-labs/elevata>.
 -->
 
+{% load generation_review %}
+
 {% if scope_mode == "all" %}
   <div id="target-generation" class="card mb-4">
     <div class="card-body">
@@ -27,8 +29,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
         <div>
           <div class="fw-semibold mb-1">Controlled Target Generation</div>
           <p class="text-muted small mb-0">
-            Review the complete generated-layer sequence before controlled
-            Source-to-Target metadata mutation.
+            Synchronize target metadata with your source definitions.
+            Physical database changes are reviewed separately.
           </p>
         </div>
         {% if generation_sequence and generation_sequence.all_up_to_date %}
@@ -57,8 +59,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
         <div>
           <div class="fw-semibold mb-1">Controlled Target Generation</div>
           <p class="text-muted small mb-0">
-            Preview and apply deterministic Source-to-Target metadata changes for
-            the complete <code>{{ selected_schema_short }}</code> generation scope.
+            Review and apply {{ selected_schema_short|upper }} metadata changes.
+            This step does not modify physical database objects.
           </p>
         </div>
         {% if generation_context %}
@@ -75,21 +77,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
           {% elif generation_context.approval_required %}
             <span class="badge text-bg-warning">Generation approval required</span>
           {% else %}
-            <span class="badge text-bg-info">Guarded apply available</span>
+            <span class="badge text-bg-info">Ready to apply metadata changes</span>
           {% endif %}
         {% else %}
           <span class="badge text-bg-secondary">Generation preview</span>
         {% endif %}
-      </div>
-
-      <div class="alert alert-light border small">
-        <div class="fw-semibold">Separate control decisions</div>
-        <div class="mt-1">
-          Generation Approval authorizes metadata mutation for one exact
-          Target Generation Review. Architecture Approval remains a separate
-          decision for later physical execution of the resulting Architecture
-          Change Report.
-        </div>
       </div>
 
       {% if generation_sequence_error %}
@@ -102,8 +94,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
       {% endif %}
 
       {% if generation_error %}
-        <div class="alert alert-danger mb-0">
-          <div class="fw-semibold">Target Generation preview failed</div>
+        <div class="alert {% if generation_readiness_blocked %}alert-warning{% else %}alert-danger{% endif %} mb-0">
+          <div class="fw-semibold">{% if generation_readiness_blocked %}Action required before generation{% else %}Target Generation preview failed{% endif %}</div>
           <div class="small mt-1">{{ generation_error }}</div>
         </div>
       {% elif generation_context %}
@@ -120,15 +112,15 @@ Contact: <https://github.com/elevata-labs/elevata>.
         {% endif %}
         {% if last_generation_result %}
           <div class="alert {% if last_generation_result.converged %}alert-success{% else %}alert-warning{% endif %} small">
-            <div class="fw-semibold">Last guarded generation result</div>
-            <div class="mt-1">{{ last_generation_result.summary_text }}</div>
+            <div class="fw-semibold">Last metadata generation result</div>
+            <div class="mt-1">{% if last_generation_result.converged %}All planned changes have been applied. No further changes are required for this layer.{% else %}Metadata changes have been applied, but further changes remain.{% endif %}</div>
             <div class="row g-2 mt-1">
               <div class="col-lg-3 col-md-6">
-                <span class="text-muted">Consumed actions:</span>
-                {{ last_generation_result.consumed_action_count }}
+                <span class="text-muted">Applied changes:</span>
+                {{ last_generation_result.consumed_action_count }} / {{ last_generation_result.planned_action_count }}
               </div>
               <div class="col-lg-3 col-md-6">
-                <span class="text-muted">Residual actions:</span>
+                <span class="text-muted">Remaining changes:</span>
                 {{ last_generation_result.residual_action_count }}
               </div>
               <div class="col-lg-3 col-md-6">
@@ -140,6 +132,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
                 {{ last_generation_result.processed_column_count }}
               </div>
             </div>
+            <details class="mt-2"><summary>Applied plan and approval details</summary>
             <div class="row g-2 mt-1">
               <div class="col-lg-4">
                 <span class="text-muted">Applied plan:</span>
@@ -159,56 +152,297 @@ Contact: <https://github.com/elevata-labs/elevata>.
               </div>
             </div>
             {% if not last_generation_result.converged %}
+              <div class="mt-1">Remaining plan: <code>{{ last_generation_result.residual_plan_fingerprint|slice:":12" }}</code></div>
+            {% endif %}
+            </details>
+            {% if not last_generation_result.converged %}
               <div class="mt-2">
-                The current preview below is the residual plan
-                <code>{{ last_generation_result.residual_plan_fingerprint|slice:":12" }}</code>.
-                It requires a separate review and, where applicable, a new
-                Generation Approval.
+                Review the remaining changes below. A new Generation Approval may be required.
               </div>
             {% endif %}
           </div>
         {% endif %}
 
+        {% if generation_context.has_actions %}
         <div class="row g-3 small mb-3">
-          <div class="col-lg-2 col-md-4 col-6">
+          <div class="col-md-4 col-12">
             <div class="border rounded p-3 h-100 bg-light">
               <div class="text-muted">Actions</div>
               <div class="fs-5">{{ generation_context.review.action_count }}</div>
             </div>
           </div>
-          <div class="col-lg-2 col-md-4 col-6">
+          <div class="col-md-4 col-12">
             <div class="border rounded p-3 h-100 bg-light">
-              <div class="text-muted">Breaking</div>
+              <div class="text-muted">Breaking changes</div>
               <div class="fs-5">{{ generation_context.classification_counts.BREAKING }}</div>
             </div>
           </div>
-          <div class="col-lg-2 col-md-4 col-6">
+          <div class="col-md-4 col-12">
             <div class="border rounded p-3 h-100 bg-light">
-              <div class="text-muted">Additive</div>
-              <div class="fs-5">{{ generation_context.classification_counts.ADDITIVE }}</div>
-            </div>
-          </div>
-          <div class="col-lg-2 col-md-4 col-6">
-            <div class="border rounded p-3 h-100 bg-light">
-              <div class="text-muted">Neutral</div>
-              <div class="fs-5">{{ generation_context.classification_counts.NEUTRAL }}</div>
-            </div>
-          </div>
-          <div class="col-lg-2 col-md-4 col-6">
-            <div class="border rounded p-3 h-100 bg-light">
-              <div class="text-muted">Sources</div>
-              <div class="fs-5">{{ generation_context.source_count }}</div>
-            </div>
-          </div>
-          <div class="col-lg-2 col-md-4 col-6">
-            <div class="border rounded p-3 h-100 bg-light">
-              <div class="text-muted">Targets</div>
+              <div class="text-muted">Affected datasets</div>
               <div class="fs-5">{{ generation_context.target_dataset_count }}</div>
             </div>
           </div>
         </div>
 
-        <div class="row g-3 small mb-3">
+        <div class="fw-semibold mb-2">Proposed changes</div>
+        {% if generation_context.dataset_impact_preview %}
+          <div class="table-responsive mb-3">
+            <table class="table table-sm align-middle mb-0">
+              <thead>
+                <tr>
+                  <th>Target dataset</th>
+                  <th>Sources</th>
+                  <th class="text-end">Actions</th>
+                  <th>Classification</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for impact in generation_context.dataset_impact_preview %}
+                  <tr>
+                    <td class="fw-semibold">
+                      {{ impact.target_dataset_label }}
+                    </td>
+                    <td class="small">
+                      {% if impact.sources %}
+                        {% for source in impact.sources %}
+                          <div{% if not forloop.last %} class="mb-1"{% endif %}>
+                            {{ source.label }}
+                          </div>
+                        {% endfor %}
+                      {% else %}
+                        –
+                      {% endif %}
+                    </td>
+                    <td class="text-end">{{ impact.action_count }}</td>
+                    <td>
+                      {% if impact.change_classification == "BREAKING" %}
+                        <span class="badge text-bg-danger">BREAKING</span>
+                      {% elif impact.change_classification == "ADDITIVE" %}
+                        <span class="badge text-bg-success">ADDITIVE</span>
+                      {% else %}
+                        <span class="badge text-bg-secondary">NEUTRAL</span>
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% endif %}
+
+        {% if generation_context.action_preview %}
+          <details class="border rounded p-3 mb-3">
+            <summary class="fw-semibold small">
+              Review proposed actions ({{ generation_context.review.action_count }})
+            </summary>
+            <div class="mt-2">
+              {% for action in generation_context.action_preview %}
+                <div class="border-bottom py-2 small">
+                  <div class="d-flex flex-wrap justify-content-between gap-2">
+                    <div><strong>{{ action.action_type_label }}</strong> · {{ action.object_label }}</div>
+                    {% if action.change_classification == "BREAKING" %}
+                      <span class="badge text-bg-danger">BREAKING</span>
+                    {% elif action.change_classification == "ADDITIVE" %}
+                      <span class="badge text-bg-success">ADDITIVE</span>
+                    {% else %}
+                      <span class="badge text-bg-secondary">NEUTRAL</span>
+                    {% endif %}
+                  </div>
+                  <div class="text-muted">{{ action.reason }}</div>
+                  {% with summary=action|generation_creation_summary %}
+                    {% if summary %}<div>{{ summary }}</div>{% endif %}
+                  {% endwith %}
+                  {% with changes=action|generation_property_changes %}
+                    {% if changes %}
+                      <div class="table-responsive mt-2">
+                        <table class="table table-sm mb-1">
+                          <thead><tr><th>Property</th><th>Before</th><th>After</th></tr></thead>
+                          <tbody>
+                            {% for change in changes %}
+                              <tr><td>{{ change.label }}</td><td class="text-break">{{ change.before }}</td><td class="text-break">{{ change.after }}</td></tr>
+                            {% endfor %}
+                          </tbody>
+                        </table>
+                      </div>
+                    {% endif %}
+                  {% endwith %}
+                  <details class="mt-1">
+                    <summary class="text-muted">Technical details</summary>
+                    <div class="small text-muted mt-2">Effect: {{ action.effect_origin }}</div>
+                    <div class="row g-2 mt-1">
+                      {% if action.before_json != "–" %}
+                        <div class="col-lg"><strong>Before</strong><pre class="small border rounded p-2 mb-0">{{ action.before_json }}</pre></div>
+                      {% endif %}
+                      {% if action.after_json != "–" %}
+                        <div class="col-lg"><strong>After</strong><pre class="small border rounded p-2 mb-0">{{ action.after_json }}</pre></div>
+                      {% endif %}
+                    </div>
+                  </details>
+                </div>
+              {% endfor %}
+              {% if generation_context.remaining_action_count %}
+                <div class="text-muted small mt-2">
+                  Showing the first {{ generation_context.action_preview_limit }} actions.
+                  {{ generation_context.remaining_action_count }} more in the downloadable plan JSON.
+                </div>
+              {% endif %}
+            </div>
+          </details>
+        {% endif %}
+
+        {% endif %}
+        {% if generation_context.has_actions %}
+          <div class="border-top pt-3">
+            <div class="fw-semibold mb-1">Apply metadata changes</div>
+            <p class="small text-muted mb-2">Only target metadata will change. Physical database changes require a separate Architecture Review and controlled execution.</p>
+            {% if generation_context.approval_required and not generation_context.approval_valid %}
+              <p class="small text-danger mb-2">Breaking changes require Generation Approval before you can apply.</p>
+            {% elif generation_context.can_apply and not generation_context.approval_valid %}
+              <p class="small text-success mb-2">No breaking changes. Generation Approval is optional.</p>
+            {% endif %}
+          </div>
+          <div class="row g-3">
+            <div class="col-lg-7">
+              {% if perms.metadata.change_targetdataset %}
+                {% if generation_context.approval_valid %}
+                  <div class="alert alert-success small mb-0">
+                    The required approval is in place for this review.
+                  </div>
+                {% elif generation_context.upstream_pending_schema_short_name %}
+                  <div class="alert alert-warning small mb-0">
+                    Generation Approval is unavailable until
+                    {{ generation_context.upstream_pending_schema_short_name|upper }}
+                    generation has converged and this preview has been recalculated.
+                  </div>
+                {% elif generation_context.can_approve %}
+                  {% if not generation_context.approval_required and not generation_context.approval_invalid %}
+                    <details><summary class="small">Optional Generation Approval</summary>
+                  {% endif %}
+                  <form
+                    method="post"
+                    action="{% url 'architecture_control_generation_approve' %}"
+                    id="target-generation-approval-form"
+                  >
+                    {% csrf_token %}
+                    <input type="hidden" name="scope_mode" value="schema">
+                    <input type="hidden" name="schema_short" value="{{ selected_schema_short }}">
+                    <input
+                      type="hidden"
+                      name="generation_review_fingerprint"
+                      value="{{ generation_context.review.review_fingerprint }}"
+                    >
+                    <label for="generation-approval-note" class="form-label small fw-semibold">
+                      Generation Approval note
+                    </label>
+                    <textarea
+                      id="generation-approval-note"
+                      name="note"
+                      rows="2"
+                      class="form-control form-control-sm mb-2"
+                      placeholder="Optional review note"
+                    ></textarea>
+                    <button
+                      type="submit"
+                      class="btn btn-sm {% if generation_context.approval_required or generation_context.approval_invalid %}btn-primary{% else %}btn-outline-primary{% endif %}"
+                      id="target-generation-approval-button"
+                    >
+                      <span
+                        class="spinner-border spinner-border-sm me-2 d-none"
+                        id="target-generation-approval-spinner"
+                        role="status"
+                        aria-hidden="true"
+                      ></span>
+                      <span id="target-generation-approval-idle-text">
+                        <i class="bi bi-shield-plus"></i> Create Generation Approval
+                      </span>
+                      <span class="d-none" id="target-generation-approval-running-text">
+                        Creating Generation Approval...
+                      </span>
+                    </button>
+                    <div
+                      class="form-text d-none"
+                      id="target-generation-approval-status"
+                    >
+                      Generation Approval is being created. Please wait…
+                    </div>
+                  </form>
+                  {% if not generation_context.approval_required and not generation_context.approval_invalid %}</details>{% endif %}
+                {% endif %}
+              {% endif %}
+            </div>
+            <div class="col-lg-5">
+              {% if perms.metadata.change_targetdataset %}
+                <form
+                  method="post"
+                  action="{% url 'architecture_control_generation_apply' %}"
+                  id="target-generation-apply-form"
+                >
+                  {% csrf_token %}
+                  <input type="hidden" name="scope_mode" value="schema">
+                  <input type="hidden" name="schema_short" value="{{ selected_schema_short }}">
+                  <input
+                    type="hidden"
+                    name="generation_review_fingerprint"
+                    value="{{ generation_context.review.review_fingerprint }}"
+                  >
+                  <button
+                    type="submit"
+                    class="btn btn-sm {% if generation_context.can_apply %}btn-primary{% else %}btn-outline-secondary{% endif %} w-100"
+                    id="target-generation-apply-button"
+                    {% if not generation_context.can_apply %}disabled{% endif %}
+                  >
+                    <span
+                      class="spinner-border spinner-border-sm me-2 d-none"
+                      id="target-generation-apply-spinner"
+                      role="status"
+                      aria-hidden="true"
+                    ></span>
+                    <span id="target-generation-apply-idle-text">
+                      <i class="bi bi-diagram-3"></i> Apply {{ selected_schema_short|upper }} metadata changes
+                    </span>
+                    <span class="d-none" id="target-generation-apply-running-text">
+                      Applying metadata changes...
+                    </span>
+                  </button>
+                  <div
+                    class="form-text d-none"
+                    id="target-generation-apply-status"
+                  >
+                    Target generation is running. Please wait…
+                  </div>
+                </form>
+                <div class="small text-muted mt-2">
+                  {% if generation_context.upstream_pending_schema_short_name %}
+                    Apply is disabled until
+                    {{ generation_context.upstream_pending_schema_short_name|upper }}
+                    generation converges and this plan is recalculated.
+                  {% elif generation_context.approval_invalid %}
+                    The stored Generation Approval is invalid. Create a new exact
+                    approval before applying metadata changes.
+                  {% elif generation_context.approval_required and not generation_context.approval_valid %}
+                    Breaking generation changes require an exact Generation Approval.
+                  {% elif generation_context.approval_valid %}
+                    The reviewed plan and its approval are checked again before changes are applied.
+                  {% else %}
+                    The reviewed plan is checked again before changes are applied.
+                  {% endif %}
+                </div>
+              {% endif %}
+            </div>
+          </div>
+        {% else %}
+          <div class="alert alert-success small mb-0">
+            No metadata changes are needed for this layer. Generation Approval is not required.
+          </div>
+        {% endif %}
+        <details class="border rounded p-3 mt-3">
+          <summary class="small fw-semibold">Plan and approval details</summary>
+          <div class="mt-3">
+          <button type="button" class="btn btn-sm btn-outline-primary" onclick="window.location.reload()">
+            <i class="bi bi-arrow-repeat"></i> Refresh generation preview
+          </button>
+        <div class="row g-3 small mb-3 mt-2">
           <div class="col-lg-4">
             <div class="text-muted">Plan fingerprint</div>
             <code class="small text-break">{{ generation_context.plan.plan_fingerprint }}</code>
@@ -266,250 +500,10 @@ Contact: <https://github.com/elevata-labs/elevata>.
               </button>
             </form>
           {% endif %}
-          <a
-            href="{% url 'architecture_control' %}?{{ scope_querystring }}#target-generation"
-            class="btn btn-sm btn-outline-primary"
-            data-generation-navigation
-          >
-            <i class="bi bi-arrow-repeat"></i> Refresh generation preview
-          </a>
         </div>
 
-        {% if generation_context.dataset_impact_preview %}
-          <div class="table-responsive mb-3">
-            <table class="table table-sm align-middle mb-0">
-              <thead>
-                <tr>
-                  <th>Target dataset</th>
-                  <th>Sources</th>
-                  <th class="text-end">Actions</th>
-                  <th>Classification</th>
-                  <th>Effects</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for impact in generation_context.dataset_impact_preview %}
-                  <tr>
-                    <td class="fw-semibold">
-                      {{ impact.target_dataset_label }}
-                    </td>
-                    <td class="small">
-                      {% if impact.sources %}
-                        {% for source in impact.sources %}
-                          <div{% if not forloop.last %} class="mb-1"{% endif %}>
-                            {{ source.label }}
-                          </div>
-                        {% endfor %}
-                      {% else %}
-                        –
-                      {% endif %}
-                    </td>
-                    <td class="text-end">{{ impact.action_count }}</td>
-                    <td>
-                      {% if impact.change_classification == "BREAKING" %}
-                        <span class="badge text-bg-danger">BREAKING</span>
-                      {% elif impact.change_classification == "ADDITIVE" %}
-                        <span class="badge text-bg-success">ADDITIVE</span>
-                      {% else %}
-                        <span class="badge text-bg-secondary">NEUTRAL</span>
-                      {% endif %}
-                    </td>
-                    <td class="small">{{ impact.effect_origins|join:", " }}</td>
-                  </tr>
-                {% endfor %}
-              </tbody>
-            </table>
           </div>
-        {% endif %}
-
-        {% if generation_context.action_preview %}
-          <details class="border rounded p-3 mb-3">
-            <summary class="fw-semibold small">
-              Inspect planned actions
-              {% if generation_context.remaining_action_count %}
-                (first {{ generation_context.action_preview_limit }} of
-                {{ generation_context.review.action_count }})
-              {% else %}
-                ({{ generation_context.review.action_count }})
-              {% endif %}
-            </summary>
-            <div class="mt-3">
-              {% for action in generation_context.action_preview %}
-                <div class="border rounded p-3 mb-2 small bg-light">
-                  <div class="d-flex align-items-start justify-content-between gap-2">
-                    <div>
-                      <div class="fw-semibold">{{ action.action_type_label }}</div>
-                      <div>{{ action.object_label }}</div>
-                    </div>
-                    <div class="d-flex gap-1">
-                      <span class="badge text-bg-secondary">{{ action.effect_origin }}</span>
-                      {% if action.change_classification == "BREAKING" %}
-                        <span class="badge text-bg-danger">BREAKING</span>
-                      {% elif action.change_classification == "ADDITIVE" %}
-                        <span class="badge text-bg-success">ADDITIVE</span>
-                      {% else %}
-                        <span class="badge text-bg-secondary">NEUTRAL</span>
-                      {% endif %}
-                    </div>
-                  </div>
-                  <div class="text-muted mt-2">{{ action.reason }}</div>
-                  <div class="row g-3 mt-1">
-                    <div class="col-lg-6">
-                      <div class="fw-semibold mb-1">Before</div>
-                      <pre class="small border rounded p-2 mb-0 bg-white">{{ action.before_json }}</pre>
-                    </div>
-                    <div class="col-lg-6">
-                      <div class="fw-semibold mb-1">After</div>
-                      <pre class="small border rounded p-2 mb-0 bg-white">{{ action.after_json }}</pre>
-                    </div>
-                  </div>
-                </div>
-              {% endfor %}
-              {% if generation_context.remaining_action_count %}
-                <div class="text-muted small">
-                  {{ generation_context.remaining_action_count }} additional action(s)
-                  are available in the downloadable plan JSON.
-                </div>
-              {% endif %}
-            </div>
-          </details>
-        {% endif %}
-
-        {% if generation_context.has_actions %}
-          <div class="row g-3 border-top pt-3">
-            <div class="col-lg-7">
-              {% if perms.metadata.change_targetdataset %}
-                {% if generation_context.approval_valid %}
-                  <div class="alert alert-success small mb-0">
-                    Exact Generation Approval
-                    <code>{{ generation_context.approval.approval_id }}</code>
-                    matches this review.
-                  </div>
-                {% elif generation_context.upstream_pending_schema_short_name %}
-                  <div class="alert alert-warning small mb-0">
-                    Generation Approval is unavailable until
-                    {{ generation_context.upstream_pending_schema_short_name|upper }}
-                    generation has converged and this preview has been recalculated.
-                  </div>
-                {% elif generation_context.can_approve %}
-                  <form
-                    method="post"
-                    id="target-generation-approval-form"
-                  >
-                    {% csrf_token %}
-                    <input type="hidden" name="scope_mode" value="schema">
-                    <input type="hidden" name="schema_short" value="{{ selected_schema_short }}">
-                    <input
-                      type="hidden"
-                      name="generation_review_fingerprint"
-                      value="{{ generation_context.review.review_fingerprint }}"
-                    >
-                    <label for="generation-approval-note" class="form-label small fw-semibold">
-                      Generation Approval note
-                    </label>
-                    <textarea
-                      id="generation-approval-note"
-                      name="note"
-                      rows="2"
-                      class="form-control form-control-sm mb-2"
-                      placeholder="Optional review note"
-                    ></textarea>
-                    <button
-                      type="submit"
-                      class="btn btn-sm btn-outline-primary"
-                      id="target-generation-approval-button"
-                    >
-                      <span
-                        class="spinner-border spinner-border-sm me-2 d-none"
-                        id="target-generation-approval-spinner"
-                        role="status"
-                        aria-hidden="true"
-                      ></span>
-                      <span id="target-generation-approval-idle-text">
-                        <i class="bi bi-shield-plus"></i> Create Generation Approval
-                      </span>
-                      <span class="d-none" id="target-generation-approval-running-text">
-                        Creating Generation Approval...
-                      </span>
-                    </button>
-                    <div
-                      class="form-text d-none"
-                      id="target-generation-approval-status"
-                    >
-                      Generation Approval is being created. Please wait…
-                    </div>
-                  </form>
-                {% endif %}
-              {% endif %}
-            </div>
-            <div class="col-lg-5">
-              {% if perms.metadata.change_targetdataset %}
-                <form
-                  method="post"
-                  action="{% url 'architecture_control_generation_apply' %}"
-                  id="target-generation-apply-form"
-                >
-                  {% csrf_token %}
-                  <input type="hidden" name="scope_mode" value="schema">
-                  <input type="hidden" name="schema_short" value="{{ selected_schema_short }}">
-                  <input
-                    type="hidden"
-                    name="generation_review_fingerprint"
-                    value="{{ generation_context.review.review_fingerprint }}"
-                  >
-                  <button
-                    type="submit"
-                    class="btn btn-sm btn-primary w-100"
-                    id="target-generation-apply-button"
-                    {% if not generation_context.can_apply %}disabled{% endif %}
-                  >
-                    <span
-                      class="spinner-border spinner-border-sm me-2 d-none"
-                      id="target-generation-apply-spinner"
-                      role="status"
-                      aria-hidden="true"
-                    ></span>
-                    <span id="target-generation-apply-idle-text">
-                      <i class="bi bi-diagram-3"></i> Guarded apply
-                    </span>
-                    <span class="d-none" id="target-generation-apply-running-text">
-                      Applying guarded generation...
-                    </span>
-                  </button>
-                  <div
-                    class="form-text d-none"
-                    id="target-generation-apply-status"
-                  >
-                    Target generation is running. Please wait…
-                  </div>
-                </form>
-                <div class="small text-muted mt-2">
-                  {% if generation_context.upstream_pending_schema_short_name %}
-                    Apply is disabled until
-                    {{ generation_context.upstream_pending_schema_short_name|upper }}
-                    generation converges and this plan is recalculated.
-                  {% elif generation_context.approval_invalid %}
-                    The stored Generation Approval is invalid. Create a new exact
-                    approval before guarded apply.
-                  {% elif generation_context.approval_required and not generation_context.approval_valid %}
-                    Breaking generation changes require an exact Generation Approval.
-                  {% elif generation_context.approval_valid %}
-                    Apply will verify <code>{{ generation_context.approval.approval_id }}</code>
-                    and all plan fingerprints again before mutation.
-                  {% else %}
-                    No breaking change is present. Apply remains drift-guarded;
-                    Generation Approval is optional.
-                  {% endif %}
-                </div>
-              {% endif %}
-            </div>
-          </div>
-        {% else %}
-          <div class="alert alert-success small mb-0">
-            The schema-scoped Target Generation Plan is empty. No metadata mutation
-            or Generation Approval is required.
-          </div>
-        {% endif %}
+        </details>
       {% endif %}
     </div>
   </div>
@@ -578,7 +572,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
       idleTextId: 'target-generation-apply-idle-text',
       runningTextId: 'target-generation-apply-running-text',
       statusId: 'target-generation-apply-status',
-      confirmMessage: 'Apply this exact Target Generation Plan to metadata?',
+      confirmMessage: 'Apply the reviewed target metadata changes? No physical database objects will be modified.',
     });
   })();
 </script>

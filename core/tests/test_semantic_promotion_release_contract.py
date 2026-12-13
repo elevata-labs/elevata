@@ -153,3 +153,16 @@ def test_calendar_publication_uses_existing_transport_relationships():
     _item('SemanticDimension', 'calendar-dimension', source_dataset='calendar-serving'),
   )
   assert _validate_semantic_transport_graph(bundle) == []
+
+
+
+def test_release_rejects_nullable_semantic_keys_but_not_attributes():
+  bundle = _bundle(
+    _item('TargetColumn', 'field', nullable=True),
+    _item('SemanticDimension', 'dimension', source_dataset=None, label_column='field'),
+    _item('SemanticDimensionAttribute', 'attribute', dimension='dimension', target_column='field'),
+    _item('SemanticDimensionKeyComponent', 'key', dimension='dimension', target_column='field'),
+  )
+  assert [(issue.code, issue.object_key) for issue in _validate_semantic_transport_graph(bundle)] == [
+    ('semantic_key_nullable', 'key'),
+  ]

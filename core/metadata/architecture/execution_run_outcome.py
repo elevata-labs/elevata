@@ -44,6 +44,7 @@ _OUTCOME_FIELDS = (
   "rows_affected",
   "attempt_no",
   "status_reason",
+  "external_contract_verified",
   "blocked_by",
   "started_at",
   "finished_at",

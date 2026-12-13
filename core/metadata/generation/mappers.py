@@ -137,13 +137,18 @@ def build_surrogate_key_column_draft(
     if str(col or "").strip()
   ]
 
-  expr = build_surrogate_expression(
-    natural_key_cols=clean_natural_key_colnames,
-    pepper=pepper,
-    null_token=null_token,
-    pair_sep=pair_sep,
-    comp_sep=comp_sep,
-  )
+  # An empty key has no valid deterministic identity expression. Preserve the
+  # system-managed column so the existing execution readiness checks can report
+  # the missing contract without inventing a hash of the runtime pepper alone.
+  expr = None
+  if clean_natural_key_colnames:
+    expr = build_surrogate_expression(
+      natural_key_cols=clean_natural_key_colnames,
+      pepper=pepper,
+      null_token=null_token,
+      pair_sep=pair_sep,
+      comp_sep=comp_sep,
+    )
 
   return TargetColumnDraft(
     target_column_name=sk_name,

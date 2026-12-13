@@ -123,8 +123,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
         </a>
       {% endif %}
 
-      <!-- SourceDataset changes enter the controlled generation workflow. -->
-      {% if model_name == "sourcedataset" %}
+      <!-- Review the integration selection before entering controlled generation. -->
+      {% if model_name == "sourcecolumn" %}
         <a
           id="target-generation-review-link"
           href="{% url 'architecture_control' %}?scope_mode=all#target-generation"
@@ -154,6 +154,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
       </button>
     </div>
   </div>
+
+  {% if model_name == "sourcedataset" %}
+    <div class="alert alert-info small">
+      <strong>Review Source Columns before generating target metadata.</strong>
+      Select the columns to integrate and verify the business key definitions for each integrated dataset.
+    </div>
+  {% endif %}
 
   <!-- UNION validation panel target (used by toolbar HTMX validate button) -->
   {% if union_parent_pk and model_name == "queryunionbranch" %}

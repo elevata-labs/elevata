@@ -55,7 +55,14 @@ from metadata.architecture.execution_run_plan_state import (
 )
 from metadata.architecture.migration_planner import MigrationPlanner
 from metadata.architecture.paths import resolve_architecture_artifact_context
-from metadata.architecture.physical_state import resolve_architecture_baseline
+from metadata.architecture.applied_state import (
+  AppliedRetirementSelection, applied_dataset_keys, merge_applied_architecture_state,
+  external_contract_needs_verification, is_external_ingestion_handoff,
+)
+from metadata.architecture.physical_state import (
+  probe_managed_view, resolve_architecture_baseline,
+  verify_initial_scoped_baseline, verify_external_raw_landing,
+)
 from metadata.architecture.service import ArchitectureStateService
 from metadata.architecture.store import ArchitectureStateStore
 from metadata.architecture.shadow_compare import (
@@ -3035,6 +3042,25 @@ def _ensure_external_raw_landing(
   return True
 
 
+def _apply_external_landing_evidence(
+  *, result, target_dataset, dialect, engine, current_state, recorded_state, stdout,
+):
+  """Attach structural evidence to a skipped external ingestion, if required."""
+  if not isinstance(result, dict) or not is_external_ingestion_handoff(result) or current_state is None:
+    return result
+  key = result["dataset"]
+  if not external_contract_needs_verification(
+    dataset_key=key, recorded_state=recorded_state, current_state=current_state,
+  ):
+    return result
+  try:
+    verify_external_raw_landing(target_dataset=target_dataset, dialect=dialect, exec_engine=engine)
+  except Exception as exc:
+    raise CommandError(f"External RAW contract not applied: {exc}") from exc
+  stdout.write(f"-- Verified external RAW landing contract: {key} (data population not verified).")
+  return {**result, "external_contract_verified": True}
+
+
 def execute_raw_via_ingestion(
   *,
   target_dataset,
@@ -3077,13 +3103,13 @@ def execute_raw_via_ingestion(
         f"[WARNING] RAW ingestion is external for "
         f"'{target_dataset.target_dataset_name}'. Elevata applied "
         "non-destructive ensure-only provisioning. External ingestion is not "
-        "invoked or verified yet; continuing under the assumption that RAW is ready."
+        "invoked; external data population is not verified."
       )
     else:
       print(
         f"[INFO] RAW ingestion is external for '{target_dataset.target_dataset_name}'. "
-        "The RAW landing table exists. External ingestion is not invoked or "
-        "verified yet; assuming RAW is populated by an external tool."
+        "The RAW landing table exists. External ingestion is not invoked; "
+        "external data population is not verified."
       )
 
     return {"status": "skipped", "reason": "external_ingest"}
@@ -3150,6 +3176,7 @@ class Command(BaseCommand):
     "execution_outcome_collector",
     "expected_partial_load_root_keys",
     "expected_merge_delete_dataset_keys",
+    "approved_retirement_selection",
   )
 
   help = (
@@ -3592,6 +3619,12 @@ class Command(BaseCommand):
       str(options.get("run_plan_path") or "").strip()
       or None
     )
+    approved_retirement = options.get("approved_retirement_selection")
+    if approved_retirement is not None and (
+      not execute or not isinstance(approved_retirement, AppliedRetirementSelection)
+      or options.get("execution_impact_selection") is None
+    ):
+      raise CommandError("Retirement requires a bound controlled execute-mode review.")
     expected_merge_delete_keys = options.get("expected_merge_delete_dataset_keys")
     if expected_merge_delete_keys is not None:
       expected_merge_delete_keys = frozenset(expected_merge_delete_keys)
@@ -3965,7 +3998,7 @@ class Command(BaseCommand):
               f"Merge delete policy changed for {key}. Refresh Architecture Control."
             )
 
-        return run_single_target_dataset(
+        result = run_single_target_dataset(
           stdout=self.stdout,
           style=self.style,
           target_dataset=target_dataset,
@@ -3994,7 +4027,15 @@ class Command(BaseCommand):
           load_run_snapshot_ensure_state=runtime_state.load_run_snapshot_ensure_state,
           materialization_schema_ensure_sql_state=runtime_state.materialization_schema_ensure_sql_state,
         )
- 
+        if execute:
+          result = _apply_external_landing_evidence(
+            result=result, target_dataset=target_dataset, dialect=dialect, engine=engine,
+            current_state=current_state,
+            recorded_state=previous_state if baseline_was_recorded else None,
+            stdout=self.stdout,
+          )
+        return result
+
       # --- Architecture State (best effort, scope-aware) ---
       arch_service = None
       previous_state = None
@@ -4006,6 +4047,9 @@ class Command(BaseCommand):
       relevant_dataset_keys = set()
       migration_plan = None
       arch_state_store = None
+      baseline_was_recorded = False
+      initial_scope_verified = False
+      complete_scope = bool(all_datasets and not schema_short and not no_deps and not partial_load_name)
 
       try:
         arch_service = ArchitectureStateService()
@@ -4037,6 +4081,35 @@ class Command(BaseCommand):
           raise CommandError(baseline_resolution.message)
 
         previous_state = baseline_resolution.previous_state
+        baseline_was_recorded = baseline_resolution.source == "recorded_state"
+        if execute and execution_run_plan is None and not baseline_was_recorded:
+          if state_store.state_file_path().exists():
+            raise CommandError(
+              "An Architecture State file exists but no recorded baseline was resolved. "
+              "Recover the recorded baseline or refresh Architecture Control before executing."
+            )
+          # Keep scoped discovery in the review path. A first local scoped
+          # execution also checks the remaining managed objects before mutation.
+          complete_scope = complete_scope and relevant_dataset_keys == set(current_state.datasets_by_key)
+          if not complete_scope:
+            try:
+              verify_initial_scoped_baseline(
+                baseline=baseline_resolution, current_state=current_state,
+                relevant_dataset_keys=relevant_dataset_keys, artifact_context=artifact_context,
+                profile=profile, target_system=system, dialect=dialect,
+              )
+            except Exception as exc:
+              raise CommandError(f"Initial scoped Architecture State cannot be established: {exc}") from exc
+            initial_scope_verified = True
+          else:
+            initial_scope_verified = previous_state is not None and not previous_state.datasets
+        if approved_retirement is not None:
+          try:
+            if baseline_resolution.source != "recorded_state":
+              raise ValueError("Retirement requires a recorded Architecture State.")
+            approved_retirement.validate(previous_state=previous_state, current_state=current_state)
+          except ValueError as exc:
+            raise CommandError(str(exc)) from exc
         arch_diff = diff_architecture_states(previous_state, current_state)
  
         relevant_dataset_changes = [
@@ -4061,6 +4134,10 @@ class Command(BaseCommand):
       except CommandError:
         raise
       except Exception as exc:
+        if approved_retirement is not None:
+          raise CommandError(f"Approved retirement state could not be verified: {exc}") from exc
+        if initial_scope_verified:
+          raise CommandError(f"Initial Applied Architecture State could not be planned: {exc}") from exc
         # Architecture State is additive only and must never break the
         # existing load flow or tests.
         arch_service = None
@@ -4152,11 +4229,11 @@ class Command(BaseCommand):
               for ds_key in sorted(relevant_dataset_keys or set()):
                 if "." not in ds_key:
                   continue
-                schema_short, ds_name = ds_key.split(".", 1)
+                migration_schema_short, ds_name = ds_key.split(".", 1)
                 td = (
                   TargetDataset.objects
                   .select_related("target_schema")
-                  .filter(target_schema__short_name=schema_short, target_dataset_name=ds_name)
+                  .filter(target_schema__short_name=migration_schema_short, target_dataset_name=ds_name)
                   .first()
                 )
                 if td is None:
@@ -4480,6 +4557,9 @@ class Command(BaseCommand):
         run_dataset_fn=_run_dataset_fn,
         logger=logger,
         impact_decisions=impact_decisions,
+        verify_reuse_fn=lambda td: probe_managed_view(
+          target_dataset=td, dialect=dialect, exec_engine=engine,
+        ),
       )
 
       if isinstance(execution_outcome_collector, list):
@@ -4488,26 +4568,85 @@ class Command(BaseCommand):
           for result in results
         )
 
-      # --- persist architecture state (best effort) ---
-      # Default: persist only after a successful execute-run.
-      # Rationale: architecture_state.json represents the last *applied* architecture.
-      # Persisting after a dry-run would advance the baseline even though no physical
-      # remediation was executed.
-      persist_on_dry_run = _get_bool_env("ELEVATA_PERSIST_ARCH_STATE_ON_DRY_RUN", False)
+      # Advance from successful physical outcomes and approved metadata-only retirements.
+      # Scheduler-managed steps leave persistence to their finalizer.
       if (
         arch_service is not None
         and current_state is not None
         and not had_error
-        and (execute or persist_on_dry_run)
+        and execute
         and execution_run_plan is None
+        and arch_state_store is not None
       ):
         try:
-          if arch_state_store is not None:
-            arch_state_store.save(current_state)
-          else:
-            arch_service.persist_state(current_state)
-        except Exception:
-          pass
+          applied_keys = applied_dataset_keys(results)
+          retired_keys = set(approved_retirement.dataset_keys) if approved_retirement else set()
+          recorded = arch_state_store.load()
+          if approved_retirement is not None:
+            approved_retirement.validate(previous_state=recorded, current_state=current_state)
+          if baseline_was_recorded != (recorded is not None) or (
+            recorded is not None and (
+              previous_state is None
+              or recorded.fingerprint != previous_state.fingerprint
+              or recorded.semantic_fingerprint != previous_state.semantic_fingerprint
+            )
+          ) or (recorded is None and arch_state_store.state_file_path().exists()):
+            raise ValueError("Recorded Architecture State changed during execution.")
+          # Initial deployment may establish a partial record from successful
+          # outcomes alone. Nonempty-target recovery retains its full-coverage
+          # requirement; physical discovery must never be copied into the record.
+          if recorded is None and not initial_scope_verified and not (
+            complete_scope and applied_keys == set(current_state.datasets_by_key)
+          ):
+            self.stdout.write(self._style_warning(
+              "-- Architecture State not advanced: recovery of an existing target requires complete applied dataset coverage."
+            ))
+          elif applied_keys or retired_keys:
+            applied_state = merge_applied_architecture_state(
+              previous_state=recorded,
+              current_state=current_state,
+              dataset_keys=applied_keys,
+              complete_scope=complete_scope,
+              retired_dataset_keys=retired_keys,
+            )
+            arch_state_store.save(applied_state)
+            if recorded is None:
+              self.stdout.write(self.style.NOTICE(
+                f"-- Initial Applied Architecture State established: "
+                f"{len(applied_state.datasets)}/{len(current_state.datasets)} dataset contract(s)."
+              ))
+            if retired_keys:
+              self.stdout.write(self.style.NOTICE(
+                "-- Applied metadata-only retirements: " + ", ".join(sorted(retired_keys))
+              ))
+          elif recorded is None:
+            self.stdout.write(self._style_warning(
+              "-- Architecture State not advanced: no applied dataset outcomes."
+            ))
+          if complete_scope:
+            retained_external = {
+              row["dataset"] for row in results if is_external_ingestion_handoff(row)
+              and recorded is not None and not external_contract_needs_verification(
+                dataset_key=row["dataset"], recorded_state=recorded, current_state=current_state,
+              )
+            }
+            uncovered = set(current_state.datasets_by_key) - applied_keys - retained_external
+            if uncovered:
+              outcomes_by_key = {row.get("dataset"): row for row in results}
+              details = []
+              for key in sorted(uncovered):
+                row = outcomes_by_key.get(key, {})
+                reason = row.get("status_reason") or row.get("message") or "no outcome"
+                details.append(f"{key} ({row.get('status', 'missing')}: {reason})")
+              self.stdout.write(self._style_warning(
+                "-- Architecture State: no applied dataset outcome for " + ", ".join(details)
+              ))
+        except Exception as exc:
+          if approved_retirement is not None:
+            raise CommandError(f"Approved retirement could not be recorded in Architecture State: {exc}") from exc
+          if initial_scope_verified:
+            raise CommandError(f"Initial Applied Architecture State could not be recorded: {exc}") from exc
+          self.stdout.write(self._style_warning(f"-- Architecture State not advanced: {exc}"))
 
       # 8.0) Build + persist load_run_snapshot (best-effort)
       root_dataset_key = f"{root_td.target_schema.short_name}.{root_td.target_dataset_name}"

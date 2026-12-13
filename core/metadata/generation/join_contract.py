@@ -215,3 +215,84 @@ def assess_join_structure(inputs, joins) -> JoinStructureAssessment:
     names = ', '.join(label(i) for i in missing)
     issue('uncovered_inputs', f'Not all active upstream inputs are covered by joins. Connect: {names}.')
   return JoinStructureAssessment(tuple(issues), frozenset(used), base if base in active else None)
+
+
+def null_extended_upstream_dataset_ids(dataset):
+  """Return upstream datasets that may be null-extended by the base JOIN chain.
+
+  Later matching conditions do not establish a non-null guarantee. RIGHT and
+  FULL joins extend the entire accumulated left relation, not just an endpoint.
+  """
+  if dataset is None or not dataset.pk or dataset.target_schema.short_name not in {"bizcore", "serving"}:
+    return set()
+  inputs = dict(dataset.input_links.filter(active=True, upstream_target_dataset__isnull=False)
+                .values_list("pk", "upstream_target_dataset_id"))
+  if len(inputs) < 2:
+    return set()
+  joins = list(dataset.joins.order_by("join_order", "pk"))
+  if not joins:
+    return set()
+  visible = {joins[0].left_input_id}
+  extended = set()
+  for join in joins:
+    if join.left_input_id not in visible or join.right_input_id in visible or not {join.left_input_id, join.right_input_id} <= inputs.keys():
+      # An incomplete chain is not executable; do not infer from invalid edges.
+      break
+    if join.join_type in {"right", "full"}:
+      extended.update(visible)
+    if join.join_type in {"left", "full"}:
+      extended.add(join.right_input_id)
+    visible.add(join.right_input_id)
+  return {inputs[i] for i in extended if i in inputs}
+
+
+def direct_projection_requires_nullable(dataset, source):
+  """A direct source reference inherits source and outer-JOIN nullability."""
+  return bool(source.nullable or source.target_dataset_id in null_extended_upstream_dataset_ids(dataset))
+
+
+def direct_projection_nullability_issue(dataset, source, nullable):
+  """Reject only a known contradiction in a direct projection."""
+  if (not nullable and source is not None and dataset is not None
+      and dataset.target_schema.short_name in {"bizcore", "serving"}
+      and direct_projection_requires_nullable(dataset, source)):
+    return ("This direct projection may contain NULL (source or outer JOIN). "
+            "Enable Nullable or define an explicit expression and take responsibility for its NOT NULL result.")
+  return None
+
+
+def same_name_projection_source(dataset, name):
+  """Resolve the renderer's same-name base fallback only for a known input."""
+  if not dataset.pk or not name:
+    return None
+  inputs = list(dataset.input_links.filter(active=True, upstream_target_dataset__isnull=False)
+                .select_related("upstream_target_dataset"))
+  if not inputs:
+    return None
+  if len(inputs) == 1:
+    base = inputs[0]
+  else:
+    assessment = assess_join_structure(inputs, list(dataset.joins.prefetch_related("predicates")))
+    if assessment.issues:
+      return None
+    base = next((item for item in inputs if item.pk == assessment.base_input_id), None)
+  if base is None:
+    return None
+  return base.upstream_target_dataset.target_columns.filter(active=True, target_column_name=name).first()
+
+
+def persisted_projection_nullability_issue(column, nullable):
+  """Apply the same direct contract check when toggling an existing column."""
+  dataset = column.target_dataset
+  if (nullable or dataset.target_schema.short_name not in {"bizcore", "serving"}
+      or column.is_system_managed or column.lineage_origin == "query_derived"
+      or column.portable_expression is not None or column.surrogate_expression):
+    return None
+  links = list(column.input_links.filter(active=True).select_related("upstream_target_column"))
+  if not links:
+    source = same_name_projection_source(dataset, column.target_column_name)
+  elif len(links) == 1 and links[0].portable_expression is None:
+    source = links[0].upstream_target_column
+  else:
+    return None
+  return direct_projection_nullability_issue(dataset, source, nullable)

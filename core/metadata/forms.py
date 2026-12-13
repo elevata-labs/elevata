@@ -26,6 +26,7 @@ from django.apps import apps
 from django.core.exceptions import ValidationError
 from metadata.models import (
   SourceDataset,
+  SourceColumn,
   TargetDataset,
   TargetColumn,
   TargetColumnInput,
@@ -244,6 +245,21 @@ class QueryFilterAuthoringForm(forms.Form):
         + "."
       )
     return contract
+
+
+class SourceColumnForm(forms.ModelForm):
+  """Default newly declared source key components to integration."""
+
+  class Meta:
+    model = SourceColumn
+    fields = "__all__"
+
+  def clean(self):
+    cleaned = super().clean()
+    if (cleaned.get("primary_key_column") and "integrate" in cleaned
+        and (not self.instance.pk or not self.instance.primary_key_column)):
+      cleaned["integrate"] = True
+    return cleaned
 
 
 class SourceDatasetForm(forms.ModelForm):
@@ -755,8 +771,31 @@ class TargetColumnForm(PortableExpressionFormMixin, forms.ModelForm):
       [getattr(col, "target_column_name", "") for col in upstream_list],
     )
 
-    portable_expr = cleaned.get("portable_expression_editor")
-    if portable_expr is not None or len(upstream_list) != 1:
+    dataset = cleaned.get("target_dataset") or getattr(self.instance, "target_dataset", None)
+    if self.instance.pk and not self.instance.nullable and cleaned.get("nullable") is True:
+      from metadata.services.query_output_contract_guard import ordinary_nullable_widening_block_reason
+      reason = ordinary_nullable_widening_block_reason(self.instance)
+      if reason:
+        self.add_error("nullable", reason)
+
+    expression_field = self.fields.get("portable_expression_editor")
+    portable_expr = (cleaned.get("portable_expression_editor") if expression_field is not None and not expression_field.disabled
+                     else self.instance.portable_expression)
+    if portable_expr is not None:
+      return cleaned
+    if len(upstream_list) != 1:
+      # The renderer also supports a known same-name base projection without
+      # an explicit mapping. Do not infer a source for ambiguous mappings.
+      if (not upstream_list and "upstream_columns" in cleaned and dataset is not None
+          and dataset.target_schema.short_name in {"bizcore", "serving"}
+          and cleaned.get("nullable") is False and self.instance.lineage_origin != "query_derived"
+          and not self.instance.is_system_managed and not self.instance.surrogate_expression
+          and not (self.instance.pk and self.instance.input_links.filter(active=True, source_column__isnull=False).exists())):
+        from metadata.generation.join_contract import same_name_projection_source, direct_projection_nullability_issue
+        source = same_name_projection_source(dataset, cleaned.get("target_column_name"))
+        reason = direct_projection_nullability_issue(dataset, source, False)
+        if reason:
+          self.add_error("nullable", reason)
       return cleaned
 
     src = upstream_list[0]
@@ -771,6 +810,20 @@ class TargetColumnForm(PortableExpressionFormMixin, forms.ModelForm):
       cleaned["decimal_scale"] = src.decimal_scale
     if cleaned.get("nullable") is None:
       cleaned["nullable"] = src.nullable
+
+    # Explicit expressions are author-owned contracts. Direct projections
+    # cannot promise more than their source and JOIN context guarantee.
+    if (dataset is not None and dataset.target_schema.short_name in {"bizcore", "serving"}
+        and "nullable" in self.fields and cleaned.get("nullable") is False
+        and self.instance.lineage_origin != "query_derived" and not self.instance.is_system_managed):
+      from metadata.generation.join_contract import direct_projection_nullability_issue
+      reason = direct_projection_nullability_issue(dataset, src, cleaned["nullable"])
+      if reason:
+        calculated_input = self.instance.pk and self.instance.input_links.filter(
+          active=True, upstream_target_column=src, portable_expression__isnull=False,
+        ).exists()
+        if not calculated_input and not getattr(self.instance, "surrogate_expression", None):
+          self.add_error("nullable", reason)
 
     return cleaned
 
@@ -830,4 +883,16 @@ class TargetColumnInputForm(PortableExpressionFormMixin, forms.ModelForm):
       names.append(getattr(upstream, "target_column_name", ""))
     if source is not None:
       names.append(getattr(source, "source_column_name", ""))
-    return self._validate_expression_columns(cleaned, names)
+    cleaned = self._validate_expression_columns(cleaned, names)
+    target = cleaned.get("target_column") or getattr(self.instance, "target_column", None)
+    if (target is not None and upstream is not None and cleaned.get("active", True)
+        and target.target_dataset.target_schema.short_name in {"bizcore", "serving"}
+        and not target.nullable and not target.is_system_managed and target.lineage_origin != "query_derived"
+        and target.portable_expression is None and not target.surrogate_expression
+        and cleaned.get("portable_expression_editor") is None
+        and not target.input_links.filter(active=True).exclude(pk=self.instance.pk).exists()):
+      from metadata.generation.join_contract import direct_projection_nullability_issue
+      reason = direct_projection_nullability_issue(target.target_dataset, upstream, target.nullable)
+      if reason:
+        self.add_error(None, reason)
+    return cleaned

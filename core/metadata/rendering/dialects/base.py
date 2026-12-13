@@ -2390,6 +2390,154 @@ class SqlDialect(ABC):
     return []
 
 
+  def probe_view_exists(
+    self,
+    *,
+    schema_name: str,
+    view_name: str,
+    exec_engine: Optional["BaseExecutionEngine"] = None,
+  ) -> bool | None:
+    """Probe a managed view in the target catalog without reading its data.
+
+    True means a visible view of the expected name, False means no visible
+    relation, and None means unknown or a conflicting relation kind. A
+    failed catalog query is never evidence of absence.
+    """
+    return self._probe_information_schema_view(
+      schema_name=schema_name, view_name=view_name, exec_engine=exec_engine,
+    )
+
+  def _view_catalog_literal(self, value: str) -> str:
+    return self.render_literal(value)
+
+  def _probe_information_schema_view(
+    self,
+    *,
+    schema_name: str,
+    view_name: str,
+    exec_engine: Optional["BaseExecutionEngine"],
+    case_insensitive: bool = False,
+    current_catalog_only: bool = False,
+  ) -> bool | None:
+    """Use a single read-only catalog query for ordinary SQL views."""
+    if not schema_name or not view_name or exec_engine is None:
+      return None
+    fetch = getattr(exec_engine, "fetch_all", None)
+    if not callable(fetch):
+      return None
+    schema_expr = "TABLE_SCHEMA"
+    name_expr = "TABLE_NAME"
+    if case_insensitive:
+      schema_expr = "LOWER(TABLE_SCHEMA)"
+      name_expr = "LOWER(TABLE_NAME)"
+      schema_name = schema_name.lower()
+      view_name = view_name.lower()
+    sql = (
+      "SELECT TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES "
+      f"WHERE {schema_expr} = {self._view_catalog_literal(schema_name)} "
+      f"AND {name_expr} = {self._view_catalog_literal(view_name)}"
+    )
+    if current_catalog_only:
+      sql += " AND TABLE_CATALOG = current_database()"
+    try:
+      rows = fetch(sql)
+      if rows is None:
+        return None
+      if not rows:
+        return False
+      if len(rows) == 1 and str(rows[0][0]).strip().upper() == "VIEW":
+        return True
+    except Exception:
+      return None
+    return None
+
+
+  def introspect_external_landing(self, *, schema_name, table_name, exec_engine):
+    """Read physical evidence for an external RAW table, never provision it."""
+    return self.introspect_table(
+      schema_name=schema_name, table_name=table_name,
+      introspection_engine=None, exec_engine=exec_engine, debug_plan=True,
+    )
+
+  def _introspect_information_schema_landing(
+    self, *, schema_name, table_name, exec_engine,
+    case_insensitive=False, current_catalog_only=False, full_data_type=False,
+  ):
+    """Read relation kind, column types and NULL guarantees from one catalog query."""
+    if exec_engine is None:
+      raise ValueError("Landing contract discovery requires an execution engine.")
+    schema_expr, name_expr = "t.TABLE_SCHEMA", "t.TABLE_NAME"
+    if case_insensitive:
+      schema_expr, name_expr = "LOWER(t.TABLE_SCHEMA)", "LOWER(t.TABLE_NAME)"
+      schema_name, table_name = schema_name.lower(), table_name.lower()
+    type_expr = "c.FULL_DATA_TYPE" if full_data_type else "c.DATA_TYPE"
+    sql = (
+      f"SELECT t.TABLE_TYPE, c.COLUMN_NAME, {type_expr}, "
+      "c.CHARACTER_MAXIMUM_LENGTH, c.NUMERIC_PRECISION, c.NUMERIC_SCALE, c.IS_NULLABLE "
+      "FROM INFORMATION_SCHEMA.TABLES t JOIN INFORMATION_SCHEMA.COLUMNS c "
+      "ON t.TABLE_CATALOG = c.TABLE_CATALOG AND t.TABLE_SCHEMA = c.TABLE_SCHEMA "
+      "AND t.TABLE_NAME = c.TABLE_NAME "
+      f"WHERE {schema_expr} = {self._view_catalog_literal(schema_name)} "
+      f"AND {name_expr} = {self._view_catalog_literal(table_name)}"
+    )
+    if current_catalog_only:
+      sql += " AND t.TABLE_CATALOG = current_database()"
+    rows = exec_engine.fetch_all(sql)
+    if rows is None:
+      raise ValueError("Landing catalog query returned no usable result.")
+    kinds, cols = set(), {}
+    for kind, name, dtype, length, precision, scale, nullable in rows:
+      kinds.add(str(kind or "").strip().lower())
+      if not name or not dtype:
+        raise ValueError("Incomplete landing column catalog metadata.")
+      name = str(name)
+      key = name.lower()
+      if key in cols:
+        raise ValueError(f"Ambiguous landing column name: {name}.")
+      dtype = str(dtype).strip()
+      if dtype.lower() in {"varchar", "character varying", "char", "character", "text", "binary", "varbinary"} and length is not None:
+        dtype += f"({int(length)})"
+      elif dtype.lower() in {"decimal", "numeric", "number"} and precision is not None and scale is not None:
+        dtype += f"({int(precision)},{int(scale)})"
+      flag = str(nullable or "").strip().upper()
+      cols[key] = {"name": name, "type": dtype,
+                   "nullable": {"YES": True, "NO": False}.get(flag)}
+    if len(kinds) > 1:
+      raise ValueError("Ambiguous landing relation kind.")
+    return {"table_exists": bool(rows), "physical_object_type": next(iter(kinds), None),
+            "actual_cols_by_norm_name": cols}
+
+  def external_landing_is_table(self, relation_kind):
+    """Only a catalog-confirmed table may establish a RAW landing contract."""
+    return str(relation_kind or "").strip().lower() in {"table", "base table"}
+
+  def external_landing_column_name_matches(self, *, expected, actual):
+    return isinstance(actual, str) and actual == expected
+
+  def _external_landing_type_signature(self, physical_type):
+    """Normalize native type spelling, preserving capacity and precision.
+
+    This is stricter than the logical ingestion type mapper, which intentionally
+    collapses source types (e.g. SMALLINT and INT) to a common logical family.
+    Only known native aliases are treated as identical evidence.
+    """
+    value = " ".join(str(physical_type or "").upper().split())
+    value = re.sub(r"\s*([(),])\s*", r"\1", value)
+    base, sep, params = value.partition("(")
+    aliases = {"INTEGER": "INT", "NUMERIC": "DECIMAL",
+               "CHARACTER VARYING": "VARCHAR", "CHARACTER": "CHAR"}
+    base = aliases.get(base, base)
+    if base == "DECIMAL" and sep and params.endswith(")") and params[:-1].isdigit():
+      params = params[:-1] + ",0)"
+    return base + sep + params
+
+  def external_landing_types_match(self, *, expected, actual):
+    return bool(expected and actual) and (
+      self._external_landing_type_signature(expected)
+      == self._external_landing_type_signature(actual)
+    )
+
+
   def table_exists(
     self,
     *,

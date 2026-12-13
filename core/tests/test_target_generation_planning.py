@@ -263,8 +263,9 @@ def test_build_plan_reports_source_column_change_without_target_mutation() -> No
   assert target_column.nullable is False
 
 
-@pytest.mark.django_db
-def test_build_plan_is_empty_after_stable_rawcore_history_apply() -> None:
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("integrate_columns", [True, False])
+def test_build_plan_is_empty_after_stable_rawcore_history_apply(integrate_columns) -> None:
   raw_schema = _target_schema("raw")
   stage_schema = _target_schema(
     "stage",
@@ -278,6 +279,8 @@ def test_build_plan_is_empty_after_stable_rawcore_history_apply() -> None:
   source_dataset, _ = _source_dataset(
     system_short_name="plan_hist_parity",
   )
+  if not integrate_columns:
+    SourceColumn.objects.filter(source_dataset=source_dataset, primary_key_column=False).update(integrate=False)
   service = TargetGenerationService(pepper="test-pepper")
 
   service.apply_all_result([source_dataset], raw_schema)
@@ -301,39 +304,27 @@ def test_build_plan_is_empty_after_stable_rawcore_history_apply() -> None:
   assert repeated_plan.plan_fingerprint == initial_plan.plan_fingerprint
   assert _target_counts() == before_counts
 
-  service.apply_all_result([source_dataset], rawcore_schema)
+  result = service.apply_plan(initial_plan)
+  assert result.converged is True
+  assert result.residual_action_count == 0
 
-  convergence_plan = service.build_plan(
-    [source_dataset],
-    rawcore_schema,
+  base = TargetDataset.objects.exclude(incremental_strategy="historize").get(
+    target_schema=rawcore_schema,
+    lineage_key=service.build_lineage_key_for_bucket(rawcore_schema, [source_dataset]),
   )
-  assert convergence_plan.action_count > 0
-  assert all(
-    action.action_type == "UPDATE_TARGET_COLUMN"
-    for action in convergence_plan.actions
-  )
-
-  def _changed_fields(action) -> set[str]:
-    payload = action.to_dict()
-    before = payload["before"] or {}
-    after = payload["after"] or {}
-    return {
-      field_name
-      for field_name, before_value in before.items()
-      if before_value != after.get(field_name)
-    }
-
-  assert all(
-    _changed_fields(action) == {"ordinal_position"}
-    for action in convergence_plan.actions
-  )
-
-  service.apply_all_result([source_dataset], rawcore_schema)
-
-  stable_plan = service.build_plan(
-    [source_dataset],
-    rawcore_schema,
-  )
+  columns = list(base.target_columns.order_by("ordinal_position"))
+  assert [column.ordinal_position for column in columns] == list(range(1, len(columns) + 1))
+  planned_columns = {
+    action.to_dict()["after"]["target_column_name"]:
+      action.to_dict()["after"]["ordinal_position"]
+    for action in initial_plan.actions
+    if action.action_type == "CREATE_TARGET_COLUMN"
+    and action.effect_origin != "HISTORY_COMPANION"
+  }
+  assert planned_columns == {
+    column.target_column_name: column.ordinal_position for column in columns
+  }
+  stable_plan = service.build_plan([source_dataset], rawcore_schema)
   assert stable_plan.action_count == 0
 
 
@@ -578,3 +569,207 @@ def test_guarded_apply_empty_plan_skips_generation_replay(monkeypatch) -> None:
   assert result.processed_dataset_count == 0
   assert result.processed_column_count == 0
   assert _target_counts() == before_counts
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("schema_short", ["raw", "stage", "rawcore"])
+def test_generation_rejects_empty_integration_without_writes(schema_short):
+  schema = _target_schema(schema_short, surrogate_keys_enabled=schema_short == "rawcore")
+  source, _ = _source_dataset(system_short_name="empty_guard")
+  SourceColumn.objects.filter(source_dataset=source).update(integrate=False)
+  service = TargetGenerationService(pepper="test-pepper")
+  before = _target_counts()
+  with pytest.raises(ValueError, match="No source columns selected for integration"):
+    service.build_plan([source], schema)
+  with pytest.raises(ValueError, match="No source columns selected for integration"):
+    service.apply_all_result([source], schema)
+  assert _target_counts() == before
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("problem", ["missing_key", "excluded_key", "partial_key"])
+def test_incomplete_rawcore_identity_allows_generation_but_not_execution(problem):
+  from metadata.generation.validators import validate_surrogate_key_integrity
+
+  raw = _target_schema("raw")
+  stage = _target_schema("stage")
+  rawcore = _target_schema("rawcore", surrogate_keys_enabled=True)
+  source, key = _source_dataset(system_short_name="key_guard")
+  if problem == "missing_key":
+    SourceColumn.objects.filter(pk=key.pk).update(primary_key_column=False)
+  elif problem == "excluded_key":
+    SourceColumn.objects.filter(pk=key.pk).update(integrate=False)
+  else:
+    SourceColumn.objects.create(
+      source_dataset=source, source_column_name="client_id", ordinal_position=3,
+      datatype="INTEGER", primary_key_column=True, integrate=False,
+    )
+  service = TargetGenerationService(pepper="test-pepper")
+  service.apply_all_result([source], raw)
+  service.apply_all_result([source], stage)
+  plan = service.build_plan([source], rawcore)
+  assert plan.action_count > 0
+  assert service.rawcore_identity_warnings([source], rawcore)
+  result = service.apply_plan(plan)
+  assert result.converged
+  target = TargetDataset.objects.get(
+    target_schema=rawcore,
+    lineage_key=service.build_lineage_key_for_bucket(rawcore, [source]),
+  )
+  sk = target.target_columns.get(system_role="surrogate_key")
+  assert not sk.surrogate_expression
+  assert validate_surrogate_key_integrity(target)
+
+  # The existing source metadata authoring path can complete the key later.
+  SourceColumn.objects.filter(pk=key.pk).update(primary_key_column=True, integrate=True)
+  if problem == "partial_key":
+    SourceColumn.objects.filter(source_dataset=source, source_column_name="client_id").update(integrate=True)
+  service.apply_all_result([source], raw)
+  service.apply_all_result([source], stage)
+  service.apply_all_result([source], rawcore)
+  sk.refresh_from_db()
+  assert "{expr:customer_id}" in sk.surrogate_expression
+  if problem == "partial_key":
+    assert "{expr:client_id}" in sk.surrogate_expression
+  assert not validate_surrogate_key_integrity(target)
+  assert not service.rawcore_identity_warnings([source], rawcore)
+  assert service.build_plan([source], rawcore).action_count == 0
+
+
+@pytest.mark.django_db
+def test_source_column_authoring_defaults_new_key_but_respects_exclusion():
+  from metadata.forms import SourceColumnForm
+  from django.forms import model_to_dict
+
+  source, key = _source_dataset(system_short_name="key_authoring")
+  data = model_to_dict(key)
+  data.update(source_column_name="new_key", ordinal_position=3, integrate=False)
+  form = SourceColumnForm(data)
+  assert form.is_valid(), form.errors
+  new_key = form.save()
+  assert new_key.primary_key_column and new_key.integrate
+  data = model_to_dict(new_key)
+  data["integrate"] = False
+  form = SourceColumnForm(data, instance=new_key)
+  assert form.is_valid(), form.errors
+  new_key = form.save()
+  assert new_key.primary_key_column and not new_key.integrate
+  # Re-saving an intentionally excluded key does not silently re-include it.
+  form = SourceColumnForm(model_to_dict(new_key), instance=new_key)
+  assert form.is_valid(), form.errors
+  assert not form.save().integrate
+  data.update(primary_key_column=False, integrate=False)
+  form = SourceColumnForm(data, instance=new_key)
+  assert form.is_valid(), form.errors
+  new_key = form.save()
+  assert not new_key.primary_key_column and not new_key.integrate
+  data.update(primary_key_column=True, integrate=False)
+  form = SourceColumnForm(data, instance=new_key)
+  assert form.is_valid(), form.errors
+  new_key = form.save()
+  assert new_key.integrate
+  data = model_to_dict(new_key)
+  data["primary_key_column"] = False
+  form = SourceColumnForm(data, instance=new_key)
+  assert form.is_valid(), form.errors
+  assert form.save().integrate
+
+
+@pytest.mark.django_db
+def test_empty_integration_reports_existing_renamed_target_and_respects_scope():
+  rawcore = _target_schema("rawcore", surrogate_keys_enabled=True)
+  source, _ = _source_dataset(system_short_name="empty_renamed", dataset_name="Supplier")
+  other, _ = _source_dataset(system_short_name="empty_other")
+  service = TargetGenerationService(pepper="test-pepper")
+  target = TargetDataset.objects.create(
+    target_schema=rawcore,
+    target_dataset_name="rc_supplier_renamed",
+    lineage_key=service.build_lineage_key_for_bucket(rawcore, [source]),
+  )
+  SourceColumn.objects.filter(source_dataset=source).update(integrate=False)
+  before = _target_counts()
+  with pytest.raises(ValueError) as exc:
+    service.apply_all_result([other, source], rawcore)
+  assert "rawcore.rc_supplier_renamed" in str(exc.value)
+  assert "Supplier" in str(exc.value)
+  assert _target_counts() == before
+  assert service.build_plan([other], rawcore).action_count > 0
+
+
+@pytest.mark.django_db
+def test_fingerprint_batch_reads_preserve_plan_and_reduce_queries(monkeypatch):
+  from django.db import connection
+  from django.test.utils import CaptureQueriesContext
+  from metadata.generation.target_generation_planner import TargetGenerationPlanner
+
+  raw = _target_schema("raw")
+  stage = _target_schema("stage", surrogate_keys_enabled=True)
+  rawcore = _target_schema("rawcore", default_historize=True, surrogate_keys_enabled=True)
+  source, _ = _source_dataset(system_short_name="plan_batch_reads")
+  service = TargetGenerationService(pepper="test-pepper")
+  for schema in (raw, stage, rawcore):
+    service.apply_all_result([source], schema)
+
+  planner = TargetGenerationPlanner(service)
+  with CaptureQueriesContext(connection) as batched_queries:
+    batched = planner._target_metadata_fingerprint(target_schema=rawcore)
+  batched_plan = service.build_plan([source], rawcore)
+
+  def unbatched(self, schemas):
+    return list(
+      TargetDataset.objects.filter(target_schema__in=schemas)
+      .select_related("target_schema", "incremental_source")
+      .order_by("target_schema__short_name", "target_dataset_name", "id")
+    )
+
+  monkeypatch.setattr(TargetGenerationPlanner, "_fingerprint_datasets", unbatched)
+  with CaptureQueriesContext(connection) as unbatched_queries:
+    unbatched_fingerprint = planner._target_metadata_fingerprint(target_schema=rawcore)
+  unbatched_plan = service.build_plan([source], rawcore)
+  assert batched == unbatched_fingerprint
+  assert batched_plan.plan_fingerprint == unbatched_plan.plan_fingerprint
+  assert batched_plan.actions == unbatched_plan.actions
+  assert len(batched_queries) < len(unbatched_queries)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("changed", [False, True])
+def test_projection_batch_reads_preserve_plan_and_reduce_queries(monkeypatch, changed):
+  from django.db import connection
+  from django.test.utils import CaptureQueriesContext
+  from metadata.generation.target_generation_planner import TargetGenerationPlanner
+
+  raw = _target_schema("raw")
+  stage = _target_schema("stage", surrogate_keys_enabled=True)
+  rawcore = _target_schema("rawcore", default_historize=True, surrogate_keys_enabled=True)
+  source, _ = _source_dataset(system_short_name="projection_batch")
+  for position in range(3, 15):
+    SourceColumn.objects.create(
+      source_dataset=source, source_column_name=f"attribute_{position}",
+      ordinal_position=position, datatype="INTEGER", nullable=True,
+      integrate=True,
+    )
+  service = TargetGenerationService(pepper="test-pepper")
+  for schema in (raw, stage, rawcore):
+    service.apply_all_result([source], schema)
+  if changed:
+    SourceColumn.objects.filter(
+      source_dataset=source, source_column_name="attribute_3",
+    ).update(integrate=False)
+  with CaptureQueriesContext(connection) as batched_queries:
+    batched = service.build_plan([source], rawcore)
+
+  def unbatched(self, dataset):
+    if dataset.pk not in self._projection_column_cache:
+      self._projection_column_cache[dataset.pk] = list(
+        TargetColumn.objects.filter(target_dataset=dataset)
+        .order_by("ordinal_position", "id")
+      )
+    return self._projection_column_cache[dataset.pk]
+
+  monkeypatch.setattr(TargetGenerationPlanner, "_projection_columns", unbatched)
+  with CaptureQueriesContext(connection) as unbatched_queries:
+    unbatched_plan = service.build_plan([source], rawcore)
+  assert batched.plan_fingerprint == unbatched_plan.plan_fingerprint
+  assert batched.actions == unbatched_plan.actions
+  assert len(batched_queries) < len(unbatched_queries)

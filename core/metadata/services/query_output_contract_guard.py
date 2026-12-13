@@ -36,6 +36,7 @@ from metadata.rendering.builder import build_logical_select_for_target, _get_pla
 from metadata.services.calendar_authoring import calendar_managed_layer
 from metadata.services.query_contract_column_sync import QueryContractColumnSyncService
 from metadata.services.query_contract_sync_trigger import synchronous_query_contract_sync
+from metadata.services.semantic_nullability import NULLABLE_SEMANTIC_REFERENCES, semantic_key_usages
 from metadata.services.query_graph_mutation import QueryGraphMutationError
 
 
@@ -166,7 +167,97 @@ def _protected_output_ids(td, columns):
   return protected
 
 
-def _check_evolved_contract(before, after, before_output, after_output, protected):
+def _nullable_consumer_block_reason(column, visiting=None):
+  """Explain why widening cannot preserve existing direct consumer contracts."""
+  visiting = set() if visiting is None else visiting
+  td = column.target_dataset
+  label = f"{td.target_schema.short_name}.{td.target_dataset_name}.{column.target_column_name}"
+  if column.pk in visiting:
+    return f"Cyclic column dependency at {label}."
+  if column.system_role or column.is_system_managed:
+    return f"{label} has a protected identity or system-managed contract."
+  visiting = visiting | {column.pk}
+  roles = semantic_key_usages(column)
+  if roles:
+    return f"{label} is a {', '.join(roles)} and must be declared NOT NULL."
+  for relation in column._meta.related_objects:
+    if not (relation.one_to_many or relation.one_to_one):
+      continue
+    if relation.related_model is TargetColumnInput:
+      continue
+    if (td.target_schema.short_name == "serving" and
+        (relation.related_model.__name__, relation.field.name) in NULLABLE_SEMANTIC_REFERENCES):
+      continue
+    if relation.related_model._base_manager.filter(**{relation.field.name: column.pk}).exists():
+      return f"{label} has a protected {relation.related_model._meta.verbose_name} reference."
+  links = list(TargetColumnInput.objects.filter(upstream_target_column=column).select_related("target_column"))
+  seen_links = set()
+  for edge in TargetDatasetInput.objects.filter(upstream_target_dataset=td, active=True).select_related("target_dataset__target_schema"):
+    consumer = edge.target_dataset
+    consumer_label = f"{consumer.target_schema.short_name}.{consumer.target_dataset_name}"
+    if (consumer.query_root_id or consumer.query_head_id or
+        consumer.input_links.filter(active=True).count() != 1):
+      return f"Cannot establish direct projection compatibility for {consumer_label}."
+    try:
+      plan = build_logical_select_for_target(consumer)
+    except (ValidationError, ValueError, TypeError) as exc:
+      return f"Cannot resolve the projection of {consumer_label}: {exc}"
+    if not (isinstance(plan, LogicalSelect) and isinstance(plan.from_, SourceTable)
+            and plan.from_.schema == td.target_schema.schema_name
+            and plan.from_.name == td.target_dataset_name
+            and not plan.joins and not plan.where and not plan.group_by
+            and not plan.order_by and not plan.distinct
+            and all(isinstance(item.expr, ColumnRef) and
+                    item.expr.table_alias == plan.from_.alias for item in plan.select_list)):
+      return f"Cannot establish direct projection compatibility for {consumer_label}."
+    projected = {(item.alias or item.expr.column_name).casefold()
+                  for item in plan.select_list
+                  if item.expr.column_name.casefold() == column.target_column_name.casefold()}
+    mapped = set()
+    for link in links:
+      output = link.target_column
+      if output.target_dataset_id != consumer.pk:
+        continue
+      output_label = f"{consumer_label}.{output.target_column_name}"
+      if not output.nullable:
+        return f"{output_label} still declares NOT NULL. Establish a compatible downstream contract first."
+      if (not link.active or not output.active or link.portable_expression is not None
+          or output.portable_expression is not None or output.surrogate_expression
+          or output.input_links.filter(active=True).count() != 1):
+        return f"Cannot establish direct column mapping compatibility for {output_label}."
+      reason = _nullable_consumer_block_reason(output, visiting)
+      if reason:
+        return reason
+      mapped.add(output.target_column_name.casefold())
+      seen_links.add(link.pk)
+    if mapped != projected:
+      return f"The declared mappings do not match the direct projection in {consumer_label}."
+  if seen_links != {link.pk for link in links}:
+    return f"Not all column dependencies of {label} could be resolved."
+  return None
+
+
+def _nullable_consumers_compatible(column, visiting=None):
+  """Prove widening safe through unchanged, nullable direct projections only."""
+  return _nullable_consumer_block_reason(column, visiting) is None
+
+
+def ordinary_nullable_widening_block_reason(column):
+  """Reuse the JOIN widening proof for ordinary columns with structural consumers.
+
+  JOIN authoring already performs the proof in its transactional output guard.
+  Semantic key validation is also applied when a Serving column is saved.
+  """
+  td = column.target_dataset
+  if (td.target_schema.short_name not in {"bizcore", "serving"} or column.nullable
+      or td.joins.exists()):
+    return None
+  if (column.downstream_column_inputs.exists() or td.downstream_input_links.filter(active=True).exists()):
+    return _nullable_consumer_block_reason(column)
+  return None
+
+
+def _check_evolved_contract(before, after, before_output, after_output, protected, *, allow_nullable_widening=False):
   old_columns, old_inputs = before
   new_columns, new_inputs = after
   current = {c["pk"]: c for c in new_columns}
@@ -179,7 +270,18 @@ def _check_evolved_contract(before, after, before_output, after_output, protecte
   for pk, reason in protected.items():
     old = old_by_id[pk]
     new = current.get(pk)
-    if (new is None or any(old[k] != new[k] for k in interface_fields) or
+    changed = [k for k in interface_fields if new is not None and old[k] != new[k]]
+    nullable_block = None
+    if (allow_nullable_widening and changed == ["nullable"] and
+        old["active"] and old["nullable"] is False and new["nullable"] is True and
+        old["portable_expression"] is None and not old["surrogate_expression"] and
+        all(old[k] == new[k] for k in old if k != "nullable") and
+        [i for i in old_inputs if i["target_column_id"] == pk] ==
+        [i for i in new_inputs if i["target_column_id"] == pk]):
+      nullable_block = _nullable_consumer_block_reason(TargetColumn.objects.get(pk=pk))
+      if nullable_block is None:
+        changed = []
+    if (new is None or changed or
         (old["target_column_name"] in old_names and old["target_column_name"] not in output_names)):
       details = []
       if new is None:
@@ -202,6 +304,7 @@ def _check_evolved_contract(before, after, before_output, after_output, protecte
       raise QueryGraphMutationError(
         f"Column '{old['target_column_name']}' cannot change its existing output contract: {reason}. "
         f"Proposed changes (existing -> proposed): {'; '.join(details)}."
+        + (f" Reason: {nullable_block}" if nullable_block else "")
       )
     # Key expressions and mappings are identity contracts, not just output types.
     if old["system_role"] or old["is_system_managed"]:
@@ -226,7 +329,7 @@ def _union_output_schema(td):
 
 
 @contextmanager
-def evolve_query_output_contract(dataset, actor=None, *, allow_window=False, allow_aggregate=False, allow_union=False):
+def evolve_query_output_contract(dataset, actor=None, *, allow_window=False, allow_aggregate=False, allow_union=False, allow_nullable_widening=False):
   """Reconcile a supported query interface inside its metadata transaction."""
   try:
     with transaction.atomic():
@@ -267,7 +370,8 @@ def evolve_query_output_contract(dataset, actor=None, *, allow_window=False, all
           _protect_aggregate_identity(td)
           _validate_query_graph(td)
         after_output = _output_contract(td)
-        _check_evolved_contract(before, _metadata_contract(td), before_output, after_output, protected)
+        _check_evolved_contract(before, _metadata_contract(td), before_output, after_output, protected,
+                                allow_nullable_widening=allow_nullable_widening)
         # The explicit UNION output schema owns the published columns. A
         # branch-only edit does not need reconciliation of TargetColumns and
         # must not derive their types from intermediate branch aliases.
@@ -277,7 +381,8 @@ def evolve_query_output_contract(dataset, actor=None, *, allow_window=False, all
         if td.query_root_id and not unchanged_union_schema:
           QueryContractColumnSyncService(actor=actor).sync_for_dataset(td)
           td.refresh_from_db()
-          _check_evolved_contract(before, _metadata_contract(td), before_output, _output_contract(td), protected)
+          _check_evolved_contract(before, _metadata_contract(td), before_output, _output_contract(td), protected,
+                                  allow_nullable_widening=allow_nullable_widening)
   except QueryGraphMutationError:
     raise
   except (ValidationError, IntegrityError, ValueError, TypeError) as exc:

@@ -467,9 +467,30 @@ def test_controlled_execution_passes_impact_selection_and_records_outcomes(
       ),
     ),
   )
+  from metadata.architecture.state import ArchitectureState, DatasetState
+  retired = DatasetState(dataset_key="bizcore.retired", schema_short_name="bizcore",
+                         dataset_name="retired", materialization_type="table",
+                         incremental_strategy="full", historize=False, is_hist=False, active=True)
+  live_datasets = tuple(
+    DatasetState(dataset_key=key, schema_short_name=key.split(".")[0],
+                 dataset_name=key.split(".")[1], materialization_type="table",
+                 incremental_strategy="full", historize=False, is_hist=False, active=True)
+    for key in ("raw.a", "core.b")
+  )
+  previous_state = ArchitectureState(datasets=live_datasets + (retired,))
+  current_state = ArchitectureState(datasets=live_datasets)
   context = SimpleNamespace(
     scope=scope,
-    report=SimpleNamespace(report_fingerprint="report-1"),
+    baseline_resolution=SimpleNamespace(previous_state=previous_state),
+    current_state=current_state,
+    report=SimpleNamespace(report_fingerprint="report-1",
+      previous_fingerprint=previous_state.fingerprint,
+      current_fingerprint=current_state.fingerprint,
+      migration_actions=(SimpleNamespace(action_type="RETIRE_DATASET", strategy="METADATA_ONLY",
+                                          dataset_key="bizcore.retired"),),
+      policy_decisions=(SimpleNamespace(action_type="RETIRE_DATASET", status="METADATA_ONLY",
+                                         dataset_key="bizcore.retired"),),
+    ),
     execution_impact_plan=impact_plan,
     execution_impact_plan_error=None,
   )
@@ -513,6 +534,7 @@ def test_controlled_execution_passes_impact_selection_and_records_outcomes(
 
     assert isinstance(selection, ExecutionImpactSelection)
     captured["selection"] = selection
+    captured["retirement"] = options["approved_retirement_selection"]
     collector.extend((
       {
         "status": "skipped",
@@ -545,6 +567,8 @@ def test_controlled_execution_passes_impact_selection_and_records_outcomes(
     for outcome in result.execution_outcomes
   ) == ("raw.a", "core.b")
   assert store.saved_record.execution_outcomes == result.execution_outcomes
+  assert captured["retirement"].dataset_keys == ("bizcore.retired",)
+  assert "approved_retirement_selection" not in result.command_options
   assert "execution_impact_selection" not in result.command_options
   assert "execution_outcome_collector" not in result.command_options
 

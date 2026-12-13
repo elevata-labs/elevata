@@ -478,6 +478,30 @@ def test_join_attribute_evolution_through_column_editor(client, model, operator)
   assert response.get("HX-Reswap") != "none", response.content.decode()
   attribute = td.target_columns.get(target_column_name="model_label")
   assert attribute.input_links.get().upstream_target_column_id == source.pk
+  assert attribute.nullable
+  # A stale NOT NULL declaration cannot be saved unchanged. The author
+  # explicitly widens the contract or provides a replacement expression.
+  TargetColumn.objects.filter(pk=attribute.pk).update(nullable=False)
+  invalid = client.post(reverse("targetcolumn_row_edit", kwargs={"parent_pk": td.pk, "pk": attribute.pk}), {
+    "target_column_name": attribute.target_column_name, "ordinal_position": ordinal,
+    "upstream_columns": [source.pk], "datatype": "INTEGER",
+    "lineage_origin": "direct", "pii_level": "none", "sensitivity": "public", "active": "on",
+  }, HTTP_HX_REQUEST="true")
+  assert "This direct projection may contain NULL" in invalid.content.decode()
+  attribute.refresh_from_db()
+  assert not attribute.nullable
+  response = client.post(reverse("targetcolumn_row_edit", kwargs={"parent_pk": td.pk, "pk": attribute.pk}), {
+    "target_column_name": attribute.target_column_name, "ordinal_position": ordinal,
+    "upstream_columns": [source.pk], "datatype": "INTEGER", "nullable": "on",
+    "lineage_origin": "direct", "pii_level": "none", "sensitivity": "public", "active": "on",
+  }, HTTP_HX_REQUEST="true")
+  assert response.status_code == 200
+  assert response.get("HX-Reswap") != "none", response.content.decode()
+  attribute.refresh_from_db()
+  assert attribute.nullable
+  assert not source.nullable
+  meta = client.get(reverse("targetcolumn_upstream_meta"), {"upstream_column_id": source.pk, "target_dataset_id": td.pk})
+  assert meta.json()["nullable"] is True
   assert set(td.target_columns.values_list("pk", flat=True)) == before_ids | {attribute.pk}
   td.refresh_from_db()
   assert "model_label" in _get_plan_output_column_names(build_logical_select_for_target(td))
@@ -640,3 +664,157 @@ def test_join_predicate_suggests_next_ordinal(client, model):
   assert str(response.context["form"]["ordinal_position"].value()) == "25"
   response = client.get(reverse("targetdatasetjoinpredicate_row_edit", args=[join.pk, existing.pk]))
   assert response.context["form"]["ordinal_position"].value() == 4
+
+
+@pytest.mark.parametrize("consumer_nullabilities, indirect_nullable, allowed", [
+  ([False], None, False),
+  ([True], None, True),
+  ([True, False], None, False),
+  ([True, True], None, True),
+  ([True], False, False),
+  ([True], True, True),
+])
+def test_join_nullability_correction_respects_all_consumer_contracts(
+    client, model, consumer_nullabilities, indirect_nullable, allowed):
+  left, right, td, serving, primary = model
+  source, join = _complete_enrichment(client, model)
+  _enable_select(td)
+  ordinal = max(td.target_columns.values_list("ordinal_position", flat=True)) + 1
+  with evolve_join_column_contract(td):
+    attribute = TargetColumn.objects.create(target_dataset=td, target_column_name="model_label",
+      datatype="INTEGER", ordinal_position=ordinal, nullable=True)
+    TargetColumnInput.objects.create(target_column=attribute, upstream_target_column=source)
+  TargetColumn.objects.filter(pk=attribute.pk).update(nullable=False)
+  consumers = []
+  for index, nullable in enumerate(consumer_nullabilities):
+    if index == 0:
+      dataset = serving
+    else:
+      dataset = TargetDataset.objects.create(target_schema=serving.target_schema,
+        target_dataset_name=f"JoinGuardConsumer{index}")
+      TargetDatasetInput.objects.create(target_dataset=dataset, upstream_target_dataset=td, role="primary")
+    column = TargetColumn.objects.create(target_dataset=dataset, target_column_name="Model Label",
+      datatype="INTEGER", nullable=nullable, ordinal_position=3)
+    TargetColumnInput.objects.create(target_column=column, upstream_target_column=attribute)
+    consumers.append(column)
+  if indirect_nullable is not None:
+    dataset = TargetDataset.objects.create(target_schema=serving.target_schema,
+      target_dataset_name="JoinGuardIndirectConsumer")
+    TargetDatasetInput.objects.create(target_dataset=dataset, upstream_target_dataset=serving, role="primary")
+    column = TargetColumn.objects.create(target_dataset=dataset, target_column_name="Indirect Label",
+      datatype="INTEGER", nullable=indirect_nullable, ordinal_position=1)
+    TargetColumnInput.objects.create(target_column=column, upstream_target_column=consumers[0])
+    consumers.append(column)
+  consumer_contracts = {c.target_dataset_id: _metadata_contract(c.target_dataset) for c in consumers}
+  before = _metadata_contract(td)
+  response = client.post(reverse("targetcolumn_row_edit", kwargs={"parent_pk": td.pk, "pk": attribute.pk}), {
+    "target_column_name": attribute.target_column_name, "ordinal_position": ordinal,
+    "upstream_columns": [source.pk], "datatype": "INTEGER", "nullable": "on",
+    "lineage_origin": "direct", "pii_level": "none", "sensitivity": "public", "active": "on",
+  }, HTTP_HX_REQUEST="true")
+  attribute.refresh_from_db()
+  assert attribute.nullable is allowed, response.content.decode()
+  if not allowed:
+    assert response.get("HX-Reswap") == "none"
+    assert _metadata_contract(td) == before
+  else:
+    assert response.get("HX-Reswap") != "none", response.content.decode()
+  for column in consumers:
+    assert _metadata_contract(column.target_dataset) == consumer_contracts[column.target_dataset_id]
+  source.refresh_from_db()
+  assert source.nullable is False
+
+
+@pytest.mark.parametrize("hierarchy_key", [False, True])
+def test_join_nullability_respects_semantic_contract_boundary(client, model, hierarchy_key):
+  import json
+  from metadata.models import SemanticHierarchy, SemanticHierarchyLevel
+  from metadata.services.semantic_dimensions import initialize_semantic_dimension
+  from metadata.services.semantic_validation import validate_semantic_dimension
+
+  left, right, td, serving, primary = model
+  source, join = _complete_enrichment(client, model)
+  _enable_select(td)
+  _add_window(td, "customer_id")
+  ordinal = max(td.target_columns.values_list("ordinal_position", flat=True)) + 1
+  with evolve_join_column_contract(td):
+    attribute = TargetColumn.objects.create(target_dataset=td, target_column_name="model_label",
+      datatype="INTEGER", ordinal_position=ordinal, nullable=True)
+    TargetColumnInput.objects.create(target_column=attribute, upstream_target_column=source)
+  # Reproduce historical metadata that was authored before the direct JOIN check.
+  TargetColumn.objects.filter(pk=attribute.pk).update(nullable=False)
+  output = TargetColumn.objects.create(target_dataset=serving, target_column_name="Model Label",
+    datatype="INTEGER", nullable=not hierarchy_key, ordinal_position=3)
+  TargetColumnInput.objects.create(target_column=output, upstream_target_column=attribute)
+  dimension = initialize_semantic_dimension(name="Product", source_dataset=serving,
+    key_column_ids=[serving.target_columns.get(target_column_name="customer_id").pk],
+    attribute_column_ids=[output.pk])
+  hierarchy = SemanticHierarchy.objects.create(dimension=dimension, name="Product hierarchy")
+  level = SemanticHierarchyLevel.objects.create(hierarchy=hierarchy, name="Model", ordinal_position=1,
+    label_column=output)
+  # Attribute + label may be nullable. Only actual level keys require NOT NULL.
+  level.key_components.create(target_column=output if hierarchy_key else
+    serving.target_columns.get(target_column_name="customer_id"))
+  if hierarchy_key:
+    # Simulate a pre-existing invalid contract without bypassing normal authoring
+    # during creation of the otherwise valid hierarchy.
+    TargetColumn.objects.filter(pk=output.pk).update(nullable=True)
+    output.refresh_from_db()
+  before = _metadata_contract(td)
+  payload = {"target_column_name": attribute.target_column_name, "ordinal_position": ordinal,
+    "upstream_columns": [source.pk], "datatype": "INTEGER", "nullable": "on",
+    "lineage_origin": "direct", "pii_level": "none", "sensitivity": "public", "active": "on"}
+  url = reverse("targetcolumn_row_edit", kwargs={"parent_pk": td.pk, "pk": attribute.pk})
+  response = client.post(url, payload, HTTP_HX_REQUEST="true")
+  attribute.refresh_from_db()
+  if not hierarchy_key:
+    assert attribute.nullable, response.content.decode()
+    assert validate_semantic_dimension(dimension).valid
+    return
+
+  assert not attribute.nullable
+  assert response.get("HX-Reswap") == "none"
+  assert "Hierarchy level key" in response.content.decode()
+  assert _metadata_contract(td) == before
+  assert "HIERARCHY_KEY_NULLABLE" in {issue.code for issue in validate_semantic_dimension(dimension).issues}
+  # Repair the existing NOT NULL contract with an explicit replacement
+  # expression; the author owns its result, not a SQL-nullability analyzer.
+  payload.pop("nullable")
+  payload["portable_expression_editor"] = json.dumps({"version": 1, "expression": {
+    "type": "coalesce", "parts": [{"type": "column", "name": source.target_column_name},
+                                  {"type": "literal", "value": -1}],
+  }})
+  repaired = client.post(url, payload, HTTP_HX_REQUEST="true")
+  attribute.refresh_from_db()
+  assert attribute.portable_expression is not None, repaired.content.decode()
+  assert not attribute.nullable
+  assert attribute.input_links.get().upstream_target_column_id == source.pk
+  assert attribute.pk == output.input_links.get().upstream_target_column_id
+  # Now the existing Serving key can be repaired, without changing its identity.
+  serving_response = client.post(reverse("targetcolumn_row_toggle", kwargs={"parent_pk": serving.pk, "pk": output.pk}),
+    {"field": "nullable"}, HTTP_HX_REQUEST="true")
+  output.refresh_from_db()
+  assert not output.nullable, serving_response.content.decode()
+  assert validate_semantic_dimension(dimension).valid
+  assert dimension.attributes.filter(target_column=output).exists()
+  assert level.key_components.filter(target_column=output).exists()
+  # The same toggle may not subsequently widen the required semantic key.
+  blocked = client.post(reverse("targetcolumn_row_toggle", kwargs={"parent_pk": serving.pk, "pk": output.pk}),
+    {"field": "nullable"}, HTTP_HX_REQUEST="true")
+  assert blocked.get("HX-Reswap") == "none"
+  output.refresh_from_db()
+  assert not output.nullable
+
+
+def test_nullable_toggle_cannot_strengthen_a_direct_outer_join_projection(client, model):
+  left, right, td, serving, primary = model
+  source, join = _complete_enrichment(client, model)
+  attribute = TargetColumn.objects.create(target_dataset=td, target_column_name="model_label",
+    datatype="INTEGER", ordinal_position=3, nullable=True)
+  TargetColumnInput.objects.create(target_column=attribute, upstream_target_column=source)
+  response = client.post(reverse("targetcolumn_row_toggle", kwargs={"parent_pk": td.pk, "pk": attribute.pk}),
+    {"field": "nullable"}, HTTP_HX_REQUEST="true")
+  assert response.get("HX-Reswap") == "none"
+  assert "This direct projection may contain NULL" in response.content.decode()
+  attribute.refresh_from_db()
+  assert attribute.nullable

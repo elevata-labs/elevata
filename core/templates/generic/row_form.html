@@ -194,7 +194,10 @@ temporary <tr> in JS. -->
       }
     }    
 
-    const url = "{% url 'targetcolumn_upstream_meta' %}" + "?upstream_column_id=" + encodeURIComponent(upstreamId);
+    const datasetField = sel.closest("form")?.querySelector('[name="target_dataset"]');
+    const datasetId = datasetField?.value || "{{ parent_pk|default:''|escapejs }}";
+    const url = "{% url 'targetcolumn_upstream_meta' %}" + "?upstream_column_id=" + encodeURIComponent(upstreamId)
+      + "&target_dataset_id=" + encodeURIComponent(datasetId);
     const resp = await fetch(url, { headers: { "X-Requested-With": "XMLHttpRequest" } });
     if (!resp.ok) return;
     const data = await resp.json();

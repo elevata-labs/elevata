@@ -49,10 +49,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from generic import GenericCRUDView
 
 from metadata.architecture.control import (
-  ArchitectureControlContext,
   ArchitectureControlError,
   ArchitectureControlScope,
-  bind_architecture_control_execution_scope,
   build_architecture_control_context,
   check_architecture_control_approval,
   create_architecture_control_approval,
@@ -62,7 +60,6 @@ from metadata.architecture.control import (
 from metadata.architecture.execution_preview import (
   ArchitectureExecutionPreviewError,
   build_architecture_execution_preview,
-  resolve_architecture_execution_scope,
 )
 from metadata.architecture.execution_impact_presentation import (
   ExecutionImpactPresentationError,
@@ -108,6 +105,7 @@ from metadata.generation.target_generation_control import (
 from metadata.generation.target_generation_operations import (
   CONTROLLED_GENERATION_SCHEMA_SHORT_NAMES,
   TargetGenerationOperationsError,
+  TargetGenerationReadinessError,
   apply_target_generation_operations_plan,
   build_target_generation_operations_context,
   build_target_generation_sequence_context,
@@ -170,6 +168,7 @@ from metadata.services.source_ingestion_readiness import (
 )
 
 import logging
+from time import perf_counter
 logger = logging.getLogger(__name__)
 
 
@@ -267,6 +266,22 @@ def _render_sql_ok(sql: str, notice=None) -> HttpResponse:
     {"ok": True, "sql": sql, "notice": notice},
   )
   return HttpResponse(html)
+
+
+def _generated_identity_preview_notice(dataset):
+  """Use the execution identity validator for generated SQL previews."""
+  if dataset.target_schema.short_name not in {"stage", "rawcore"}:
+    return None
+  from metadata.generation.validators import validate_surrogate_key_integrity
+  issues = validate_surrogate_key_integrity(dataset)
+  if not issues:
+    return None
+  return HttpResponse(render_to_string(
+    "metadata/partials/_sql_preview_block.html",
+    {"ok": False, "readiness_notice": True,
+     "prefix": "SQL preview unavailable",
+     "message": "Complete the required business key and surrogate key definition before execution. " + " ".join(issues)},
+  ))
 
 
 def _render_sql_error(prefix: str, exc: Exception) -> HttpResponse:
@@ -1058,6 +1073,9 @@ def targetdataset_sql_preview(request, pk: int):
   )
   from metadata.generation.query_contract import IncompleteUnionConfiguration, union_authoring_projection
   try:
+    notice = _generated_identity_preview_notice(dataset)
+    if notice is not None:
+      return notice
     sql = render_preview_sql(dataset, dialect)
     return _render_sql_ok(sql)
   except IncompleteUnionConfiguration as exc:
@@ -1093,6 +1111,9 @@ def targetdataset_merge_sql_preview(request, pk):
   dialect = get_active_dialect(dialect_name)
 
   try:
+    notice = _generated_identity_preview_notice(dataset)
+    if notice is not None:
+      return notice
     sql = render_merge_sql(dataset, dialect, presentation=True)
     return _render_sql_ok(sql)
   except Exception as e:
@@ -1108,6 +1129,9 @@ def targetdataset_delete_sql_preview(request, pk):
   dialect = get_active_dialect(dialect_name)
 
   try:
+    notice = _generated_identity_preview_notice(dataset)
+    if notice is not None:
+      return notice
     sql = render_delete_detection_sql(dataset, dialect, presentation=True)
     return _render_sql_ok(sql)
   except Exception as e:
@@ -1236,12 +1260,18 @@ def targetcolumn_upstream_meta(request):
   except TargetColumn.DoesNotExist:
     return JsonResponse({"error": "not found"}, status=404)
 
+  nullable = col.nullable
+  dataset_id = request.GET.get("target_dataset_id", "")
+  if dataset_id.isdigit():
+    from metadata.generation.join_contract import direct_projection_requires_nullable
+    dataset = TargetDataset.objects.select_related("target_schema").filter(pk=dataset_id).first()
+    nullable = direct_projection_requires_nullable(dataset, col)
   return JsonResponse({
     "datatype": col.datatype or "",
     "max_length": col.max_length,
     "decimal_precision": col.decimal_precision,
     "decimal_scale": col.decimal_scale,
-    "nullable": col.nullable,
+    "nullable": nullable,
   })
 
 
@@ -1275,9 +1305,31 @@ def architecture_control(request):
   """
   Render Architecture Control for the selected architecture scope.
   """
+  page_started = perf_counter()
   scope_params = _architecture_control_scope_params(request)
+  # A page entry without a scope is not a request for a global review.
+  # Keep the existing normalization for explicit links and action endpoints.
+  requested_mode = (request.GET.get("scope_mode") or "").strip()
+  has_scope_selection = bool(requested_mode or any(
+    (request.GET.get(key) or "").strip()
+    for key in ("schema_short", "target_dataset_id", "partial_load_name")
+  ))
+  if not has_scope_selection or requested_mode not in {
+    "", "all", "schema", "target_dataset", "partial_load",
+  }:
+    scope_params = {"scope_mode": ""}
+  else:
+    mode = scope_params["scope_mode"]
+    required_selection = {
+      "schema": "schema_short",
+      "target_dataset": "target_dataset_id",
+      "partial_load": "partial_load_name",
+    }.get(mode)
+    if required_selection and not scope_params.get(required_selection):
+      scope_params = {"scope_mode": ""}
   scope_querystring = urlencode(scope_params)
-  scope_mode = scope_params.get("scope_mode") or "all"
+  scope_mode = scope_params["scope_mode"]
+  scope_selected = bool(scope_mode)
   execution_no_deps = _architecture_control_no_deps_from_params(scope_params)
   selected_schema_short = scope_params.get("schema_short") or ""
   selected_target_dataset_pk = _safe_int(scope_params.get("target_dataset_id"))
@@ -1285,6 +1337,7 @@ def architecture_control(request):
 
   generation_context = None
   generation_error = None
+  generation_readiness_blocked = False
   generation_sequence = None
   generation_sequence_error = None
   generation_querystring = ""
@@ -1316,137 +1369,127 @@ def architecture_control(request):
     "execution_dir": resolve_architecture_execution_dir(context=runtime_context),
   }
 
-  try:
-    scope = _architecture_control_scope_from_params(scope_params)
-    if scope.schema_short and not selected_schema_short:
-      selected_schema_short = scope.schema_short
+  scope = None
+  if scope_selected:
+    try:
+      scope = _architecture_control_scope_from_params(scope_params)
+      if scope.schema_short and not selected_schema_short:
+        selected_schema_short = scope.schema_short
 
-    control_context = build_architecture_control_context(scope)
-
-    # Lightweight view-test doubles intentionally do not need to reproduce the
-    # complete execution-scope assembly. Production contexts are rebound using
-    # the already resolved authoritative State, report, baseline and review.
-    if (
-      isinstance(control_context, ArchitectureControlContext)
-      and getattr(control_context, "current_state", None) is not None
-      and getattr(control_context, "artifact_context", None) is not None
-      and getattr(control_context, "baseline_resolution", None) is not None
-    ):
-      execution_scope_resolution = resolve_architecture_execution_scope(
-        scope,
-        no_deps=execution_no_deps,
+      control_started = perf_counter()
+      control_context = build_architecture_control_context(
+        scope, **({"dependency_mode": "target_only"} if execution_no_deps else {}),
       )
-      control_context = bind_architecture_control_execution_scope(
+      logger.info("Architecture Control context (%s/%s): %.3fs", scope_mode, selected_schema_short or "-", perf_counter() - control_started)
+      briefing_started = perf_counter()
+      execution_scope_resolution = getattr(control_context, "execution_scope_resolution", None)
+
+      review_status = control_context.review_status
+      baseline_resolution = getattr(control_context, "baseline_resolution", None)
+      execution_impact_plan_error = getattr(
         control_context,
-        execution_dataset_keys=(
-          execution_scope_resolution.execution_dataset_keys
-        ),
-        dependency_mode=execution_scope_resolution.dependency_mode,
+        "execution_impact_plan_error",
+        None,
       )
-
-    review_status = control_context.review_status
-    baseline_resolution = getattr(control_context, "baseline_resolution", None)
-    execution_impact_plan_error = getattr(
-      control_context,
-      "execution_impact_plan_error",
-      None,
-    )
-    execution_impact_plan = getattr(
-      control_context,
-      "execution_impact_plan",
-      None,
-    )
-    execution_dataset_keys = tuple(
-      getattr(
+      execution_impact_plan = getattr(
         control_context,
-        "execution_dataset_keys",
-        (),
+        "execution_impact_plan",
+        None,
       )
-      or ()
-    )
-    if execution_impact_plan is not None:
-      try:
-        execution_impact_presentation = (
-          build_execution_impact_plan_presentation(
-            execution_impact_plan,
-            execution_dataset_keys=(
-              execution_dataset_keys
-              or None
-            ),
+      execution_dataset_keys = tuple(
+        getattr(
+          control_context,
+          "execution_dataset_keys",
+          (),
+        )
+        or ()
+      )
+      if execution_impact_plan is not None:
+        try:
+          execution_impact_presentation = (
+            build_execution_impact_plan_presentation(
+              execution_impact_plan,
+              execution_dataset_keys=(
+                execution_dataset_keys
+                or None
+              ),
+            )
           )
-        )
-      except ExecutionImpactPresentationError as exc:
-        execution_impact_plan_error = str(exc)
-      except Exception as exc:
-        logger.exception(
-          "Architecture Control impact presentation failed: %s",
-          exc,
-        )
-        execution_impact_plan_error = (
-          f"Execution Impact Plan presentation failed: {exc}"
-        )
+        except ExecutionImpactPresentationError as exc:
+          execution_impact_plan_error = str(exc)
+        except Exception as exc:
+          logger.exception(
+            "Architecture Control impact presentation failed: %s",
+            exc,
+          )
+          execution_impact_plan_error = (
+            f"Execution Impact Plan presentation failed: {exc}"
+          )
 
-    report_fingerprint = getattr(
-      getattr(control_context, "report", None),
-      "report_fingerprint",
-      None,
-    )
-    last_execution_result = _architecture_control_execution_result_for_scope(
-      request,
-      scope,
-      report_fingerprint=report_fingerprint,
-    )
-    history_filter_set, execution_history_filters = (
-      _architecture_execution_history_filters(request, scope)
-    )
-    try:
-      execution_history = ArchitectureExecutionRecordStore().list_records(
-        history_filter_set,
-        limit=50,
+      report_fingerprint = getattr(
+        getattr(control_context, "report", None),
+        "report_fingerprint",
+        None,
       )
-    except Exception as exc:
-      logger.exception("Architecture Control execution history failed: %s", exc)
-      execution_history_error = str(exc)
-    try:
-      preview_kwargs = {
-        "control_context": control_context,
-        "no_deps": execution_no_deps,
-      }
-      if execution_scope_resolution is not None:
-        preview_kwargs["execution_scope_resolution"] = (
-          execution_scope_resolution
-        )
-
-      execution_preview = build_architecture_execution_preview(
+      last_execution_result = _architecture_control_execution_result_for_scope(
+        request,
         scope,
-        **preview_kwargs,
+        report_fingerprint=report_fingerprint,
       )
-    except ArchitectureExecutionPreviewError as exc:
-      execution_preview_error = str(exc)
+      history_filter_set, execution_history_filters = (
+        _architecture_execution_history_filters(request, scope)
+      )
+      try:
+        execution_history = ArchitectureExecutionRecordStore().list_records(
+          history_filter_set,
+          limit=50,
+        )
+      except Exception as exc:
+        logger.exception("Architecture Control execution history failed: %s", exc)
+        execution_history_error = str(exc)
+      try:
+        preview_kwargs = {
+          "control_context": control_context,
+          "no_deps": execution_no_deps,
+        }
+        if execution_scope_resolution is not None:
+          preview_kwargs["execution_scope_resolution"] = (
+            execution_scope_resolution
+          )
 
-    review_briefing = _build_architecture_control_review_briefing(
-      control_context=control_context,
-      scope=scope,
-      execution_preview=execution_preview,
-      execution_preview_error=execution_preview_error,
-    )
-  except (ArchitectureControlError, ArchitectureExecutionPreviewError) as exc:
-    scope = None
-    error_message = str(exc)
-  except Exception as exc:
-    scope = None
-    logger.exception("Architecture Control failed: %s", exc)
-    error_message = str(exc)
+        execution_preview = build_architecture_execution_preview(
+          scope,
+          **preview_kwargs,
+        )
+      except ArchitectureExecutionPreviewError as exc:
+        execution_preview_error = str(exc)
+
+      review_briefing = _build_architecture_control_review_briefing(
+        control_context=control_context,
+        scope=scope,
+        execution_preview=execution_preview,
+        execution_preview_error=execution_preview_error,
+      )
+      logger.info("Architecture Control presentation and briefing (%s/%s): %.3fs", scope_mode, selected_schema_short or "-", perf_counter() - briefing_started)
+    except (ArchitectureControlError, ArchitectureExecutionPreviewError) as exc:
+      scope = None
+      error_message = str(exc)
+    except Exception as exc:
+      scope = None
+      logger.exception("Architecture Control failed: %s", exc)
+      error_message = str(exc)
 
   if (
     scope_mode == "schema"
     and selected_schema_short in CONTROLLED_GENERATION_SCHEMA_SHORT_NAMES
   ):
     try:
+      generation_started = perf_counter()
       generation_context = build_target_generation_operations_context(
         selected_schema_short,
         actor=request.user,
       )
+      logger.info("Target Generation context (%s): %.3fs", selected_schema_short, perf_counter() - generation_started)
       generation_querystring = _target_generation_querystring(
         scope_params,
         generation_context.review.review_fingerprint,
@@ -1455,6 +1498,9 @@ def architecture_control(request):
         request,
         selected_schema_short,
       )
+    except TargetGenerationReadinessError as exc:
+      generation_error = str(exc)
+      generation_readiness_blocked = True
     except TargetGenerationOperationsError as exc:
       generation_error = str(exc)
     except Exception as exc:
@@ -1469,6 +1515,7 @@ def architecture_control(request):
     )
   ):
     try:
+      generation_started = perf_counter()
       generation_sequence = build_target_generation_sequence_context(
         selected_schema_short_name=(
           selected_schema_short if scope_mode == "schema" else ""
@@ -1476,6 +1523,7 @@ def architecture_control(request):
         actor=request.user,
         selected_context=generation_context,
       )
+      logger.info("Target Generation sequence: %.3fs", perf_counter() - generation_started)
     except TargetGenerationOperationsError as exc:
       generation_sequence_error = str(exc)
     except Exception as exc:
@@ -1498,6 +1546,7 @@ def architecture_control(request):
     "title": "Architecture Control",
     "scope": scope,
     "scope_mode": scope_mode,
+    "scope_selected": scope_selected,
     "scope_params": scope_params,
     "scope_querystring": scope_querystring,
     "control_back_querystring": request.GET.urlencode(),
@@ -1507,6 +1556,7 @@ def architecture_control(request):
     "execution_no_deps": execution_no_deps,
     "generation_context": generation_context,
     "generation_error": generation_error,
+    "generation_readiness_blocked": generation_readiness_blocked,
     "generation_sequence": generation_sequence,
     "generation_sequence_error": generation_sequence_error,
     "generation_querystring": generation_querystring,
@@ -1532,7 +1582,10 @@ def architecture_control(request):
     "baseline_resolution": baseline_resolution,
     "error_message": error_message,
   }
-  return render(request, "metadata/architecture/architecture_control.html", ctx)
+  render_started = perf_counter()
+  response = render(request, "metadata/architecture/architecture_control.html", ctx)
+  logger.info("Architecture Control render (%s/%s): %.3fs; page total: %.3fs", scope_mode, selected_schema_short or "-", perf_counter() - render_started, perf_counter() - page_started)
+  return response
 
 
 @login_required
@@ -1604,6 +1657,7 @@ def architecture_control_generation_review_download(request):
 @require_POST
 def architecture_control_generation_approve(request):
   """Create a Generation Approval for the exact preview shown in the UI."""
+  started = perf_counter()
   scope_params = _architecture_control_scope_params(request)
   note = request.POST.get("note") or ""
 
@@ -1616,20 +1670,14 @@ def architecture_control_generation_approve(request):
       note=note,
       actor=request.user,
     )
-    messages.success(
-      request,
-      (
-        "Generation Approval created: "
-        f"{result.artifact.approval_id} for review "
-        f"{result.context.review.review_fingerprint[:12]}."
-      ),
-    )
+    messages.success(request, "Generation approved successfully. You can now apply the reviewed metadata changes.")
   except TargetGenerationOperationsError as exc:
     messages.error(request, str(exc))
   except Exception as exc:
     logger.exception("Target Generation approval failed: %s", exc)
     messages.error(request, str(exc))
 
+  logger.info("Target Generation approval POST (%s): %.3fs", scope_params.get("schema_short") or "-", perf_counter() - started)
   return _architecture_control_redirect(
     scope_params,
     fragment="target-generation",
@@ -1671,6 +1719,7 @@ def architecture_control_generation_approval_check(request):
 @require_POST
 def architecture_control_generation_apply(request):
   """Apply the exact reviewed Target Generation Plan through guarded apply."""
+  started = perf_counter()
   scope_params = _architecture_control_scope_params(request)
   generation_result_id = None
 
@@ -1683,13 +1732,13 @@ def architecture_control_generation_apply(request):
     )
     generation_result_id = _store_target_generation_result(request, result)
     if result.apply_result.converged:
-      messages.success(request, result.apply_result.summary_text)
+      messages.success(request, f"{schema_short_name.upper()} metadata successfully updated.")
     else:
       messages.warning(
         request,
         (
-          f"{result.apply_result.summary_text} Review and approve the "
-          "residual plan before the next guarded apply."
+          f"{schema_short_name.upper()} metadata updated, but further changes remain. "
+          "Review the remaining changes before applying them; a new approval may be required."
         ),
       )
   except TargetGenerationOperationsError as exc:
@@ -1701,6 +1750,7 @@ def architecture_control_generation_apply(request):
   extra_params = {}
   if generation_result_id:
     extra_params["generation_result_id"] = generation_result_id
+  logger.info("Target Generation apply POST (%s): %.3fs", scope_params.get("schema_short") or "-", perf_counter() - started)
   return _architecture_control_redirect(
     scope_params,
     extra_params=extra_params,
@@ -1718,7 +1768,9 @@ def architecture_control_report(request):
 
   try:
     scope = _architecture_control_scope_from_params(scope_params)
-    rendered = render_architecture_control_report_text(scope)
+    rendered = render_architecture_control_report_text(
+      scope, **({"dependency_mode": "target_only"} if _architecture_control_no_deps_from_params(scope_params) else {}),
+    )
   except ArchitectureControlError as exc:
     return HttpResponse(
       str(exc),
@@ -1746,7 +1798,9 @@ def architecture_control_report_download(request):
 
   try:
     scope = _architecture_control_scope_from_params(scope_params)
-    rendered = render_architecture_control_report_json(scope)
+    rendered = render_architecture_control_report_json(
+      scope, **({"dependency_mode": "target_only"} if _architecture_control_no_deps_from_params(scope_params) else {}),
+    )
   except ArchitectureControlError as exc:
     return HttpResponse(
       str(exc),
@@ -1781,10 +1835,15 @@ def architecture_control_approve(request):
 
   try:
     scope = _architecture_control_scope_from_params(scope_params)
+    report_fingerprint = (request.POST.get("report_fingerprint") or "").strip()
+    if not report_fingerprint:
+      raise ArchitectureControlError("Refresh and review the architecture report before approving.")
     result = create_architecture_control_approval(
       scope,
       approved_by=approved_by,
       note=note,
+      **({"dependency_mode": "target_only"} if _architecture_control_no_deps_from_params(scope_params) else {}),
+      expected_report_fingerprint=report_fingerprint,
     )
     messages.success(
       request,
@@ -1813,7 +1872,9 @@ def architecture_control_approval_check(request):
 
   try:
     scope = _architecture_control_scope_from_params(scope_params)
-    result = check_architecture_control_approval(scope)
+    result = check_architecture_control_approval(
+      scope, **({"dependency_mode": "target_only"} if _architecture_control_no_deps_from_params(scope_params) else {}),
+    )
     if result.is_valid:
       messages.success(request, result.message)
     else:

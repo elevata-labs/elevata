@@ -154,6 +154,12 @@ For terminal LEFT or INNER joins with grain-preserving cardinality, matching pre
 
 Changes to LEFT semantics are rejected when affected right-side output columns are non-nullable or hidden FILTER/WINDOW inputs depend on the right input.
 
+Direct Bizcore and Serving projections inherit possible NULL values from the source and from outer JOINs. The column editor proposes the resulting nullability and rejects a conflicting NOT NULL declaration. Correct existing direct projections by explicitly enabling Nullable, or define an expression and explicitly declare its result contract. An authored expression is the author's responsibility; elevata does not statically prove arbitrary expressions NULL-free or invent replacement values.
+
+An existing non-key JOIN output can be widened from NOT NULL to nullable when its mapping and other contract properties remain unchanged and every affected downstream projection is directly traceable to a compatible nullable column. The check follows direct projections transitively; semantic attributes, labels, metric values and Fact-side relationship references do not require NOT NULL by themselves. Identity contracts, semantic keys and unresolved consumers remain protected. No downstream metadata is changed automatically. A non-key column with an existing NOT NULL contract may receive an explicit replacement expression for a known nullable input while retaining its input binding and output contract, provided it does not change protected query inputs. Physical schema changes remain subject to Architecture Control.
+
+Tables enforce declared nullability where the platform supports it. A View's declared nullability is a structural contract, not an independent physical constraint.
+
 Matching changes affecting right-side identity columns or query-derived identity columns are protected. The modeler remains responsible for changes to business results and row membership.
 
 ### 🧩 Compatible JOIN removal

@@ -220,7 +220,7 @@ elevata provides deterministic UI workflows and command adapters for target meta
 
 ### 🧩 5.1 Review and Apply Target Generation
 
-After importing or editing SourceDataset and SourceColumn metadata, open the SourceDataset list and choose **Review target generation**. The action opens Architecture Control at the all-dataset generated-layer overview.
+After importing or editing SourceDataset and SourceColumn metadata, open Source Columns for an integrated source, review the integration selection and business key, and choose **Review target generation**. The action opens Architecture Control at the all-dataset generated-layer overview.
 
 Follow the sequence shown by the UI:
 
@@ -448,7 +448,7 @@ For advanced setups, see
 | Run development server | `python manage.py runserver` |
 | Open Django shell | `python manage.py shell` |
 | Import source metadata | Trigger via UI (⚡ Import Datasets) |
-| Review and apply target structures | Source Datasets → **Review target generation** → Architecture Control |
+| Review and apply target structures | Source Datasets → Source Columns → **Review target generation** → Architecture Control |
 | Run tests | `python runtests.py` |
 | Render architecture state | `python manage.py elevata_state` |
 | Render architecture report | `python manage.py elevata_plan --all` |

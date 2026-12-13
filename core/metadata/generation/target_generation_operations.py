@@ -24,8 +24,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
+from time import perf_counter
 from pathlib import Path
 from typing import Any
+
+from django.db import connection
 
 from metadata.generation.security import get_runtime_pepper
 from metadata.generation.target_generation_control import (
@@ -43,8 +47,13 @@ from metadata.generation.target_generation_guarded_apply import (
   TargetGenerationPlanApplyError,
 )
 from metadata.generation.target_generation_plan import TargetGenerationPlan
-from metadata.generation.target_generation_service import TargetGenerationService
+from metadata.generation.target_generation_service import (
+  SourceIntegrationRequired,
+  TargetGenerationService,
+)
 
+
+logger = logging.getLogger(__name__)
 
 CONTROLLED_GENERATION_SCHEMA_SHORT_NAMES = ("raw", "stage", "rawcore")
 TARGET_GENERATION_ACTION_PREVIEW_LIMIT = 100
@@ -52,6 +61,10 @@ TARGET_GENERATION_ACTION_PREVIEW_LIMIT = 100
 
 class TargetGenerationOperationsError(ValueError):
   """Raised when the UI-oriented Target Generation workflow is invalid."""
+
+
+class TargetGenerationReadinessError(TargetGenerationOperationsError):
+  """A source definition requires an authoring decision before generation."""
 
 
 @dataclass(frozen=True)
@@ -106,6 +119,8 @@ class TargetGenerationOperationsContext:
   action_preview: tuple[TargetGenerationActionPresentation, ...]
   action_preview_limit: int
   approval_store: TargetGenerationApprovalStore
+  identity_warnings: tuple[str, ...] = ()
+  upstream_reviews: tuple[tuple[str, TargetGenerationReview], ...] = ()
 
   @property
   def action_counts(self) -> dict[str, int]:
@@ -223,6 +238,7 @@ class TargetGenerationLayerSequenceItem:
   is_actionable: bool
   blocked_by_schema_short_name: str | None = None
   error_message: str | None = None
+  identity_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -289,6 +305,7 @@ def build_target_generation_sequence_context(
   )
   schema_map = _controlled_target_schema_map(generation_service)
   items = []
+  upstream_reviews = dict(selected_context.upstream_reviews) if selected_context else {}
   blocking_schema = None
   next_actionable_schema = None
 
@@ -335,16 +352,23 @@ def build_target_generation_sequence_context(
         and selected_context.schema_short_name == schema_short_name
       ):
         review = selected_context.review
+        identity_warnings = selected_context.identity_warnings
+      elif schema_short_name in upstream_reviews:
+        # Earlier layers are RAW/STAGE and have no RAWCORE identity warnings.
+        review = upstream_reviews[schema_short_name]
+        identity_warnings = ()
       else:
-        _, review = _build_plan_and_review(generation_service, schema)
+        eligible_sources, _, review = _build_plan_review_and_sources(generation_service, schema)
+        identity_warnings = _generation_identity_warnings(generation_service, eligible_sources, schema)
     except TargetGenerationOperationsError as exc:
       blocking_schema = schema_short_name
+      needs_authoring = isinstance(exc, TargetGenerationReadinessError)
       items.append(TargetGenerationLayerSequenceItem(
         schema_short_name=schema_short_name,
         display_name=display_name,
         status="error",
-        status_label="Preview failed",
-        badge_class="text-bg-danger",
+        status_label="Action required" if needs_authoring else "Preview failed",
+        badge_class="text-bg-warning" if needs_authoring else "text-bg-danger",
         action_count=None,
         breaking_action_count=0,
         is_selected=is_selected,
@@ -371,6 +395,7 @@ def build_target_generation_sequence_context(
         breaking_action_count=classification_counts.get("BREAKING", 0),
         is_selected=is_selected,
         is_actionable=True,
+        identity_warnings=identity_warnings,
       ))
       continue
 
@@ -384,6 +409,7 @@ def build_target_generation_sequence_context(
       breaking_action_count=0,
       is_selected=is_selected,
       is_actionable=False,
+      identity_warnings=identity_warnings,
     ))
 
   return TargetGenerationSequenceContext(
@@ -412,10 +438,12 @@ def build_target_generation_operations_context(
     normalized_schema,
     schema_map=schema_map,
   )
+  upstream_reviews = {}
   upstream_pending_schema = _first_pending_upstream_schema(
     generation_service,
     normalized_schema,
     schema_map=schema_map,
+    upstream_reviews=upstream_reviews,
   )
   eligible_sources, plan, review = _build_plan_review_and_sources(
     generation_service,
@@ -473,6 +501,8 @@ def build_target_generation_operations_context(
     ),
     action_preview_limit=TARGET_GENERATION_ACTION_PREVIEW_LIMIT,
     approval_store=store,
+    identity_warnings=_generation_identity_warnings(generation_service, eligible_sources, target_schema),
+    upstream_reviews=tuple(upstream_reviews.items()),
   )
 
 
@@ -601,7 +631,7 @@ def apply_target_generation_operations_plan(
       approval=approval,
       require_approval=context.approval_required,
     )
-  except (TargetGenerationPlanApplyError, TargetGenerationControlError) as exc:
+  except (TargetGenerationPlanApplyError, TargetGenerationControlError, ValueError) as exc:
     raise TargetGenerationOperationsError(str(exc)) from exc
 
   residual_context = build_target_generation_operations_context(
@@ -667,20 +697,47 @@ def _resolve_target_schema(
   return target_schema
 
 
+def _generation_identity_warnings(service, eligible_sources, target_schema):
+  """Only generated RAWCORE identity contracts need authoring advice."""
+  if target_schema.short_name != "rawcore" or not getattr(target_schema, "surrogate_keys_enabled", False):
+    return ()
+  return service.rawcore_identity_warnings(eligible_sources, target_schema)
+
+
 def _build_plan_review_and_sources(service, target_schema):
   """Build one read-only schema plan and its Architecture Control review."""
-  eligible_sources = tuple(
-    service.get_eligible_source_datasets_for_schema(target_schema)
-  )
-  try:
-    plan = service.build_plan(
-      eligible_sources,
-      target_schema,
-      reconcile_lifecycle=True,
+  started = perf_counter()
+  query_count = 0
+  sql_seconds = 0.0
+
+  def measure_query(execute, sql, params, many, context):
+    nonlocal query_count, sql_seconds
+    query_count += 1
+    query_started = perf_counter()
+    try:
+      return execute(sql, params, many, context)
+    finally:
+      sql_seconds += perf_counter() - query_started
+
+  with connection.execute_wrapper(measure_query):
+    eligible_sources = tuple(
+      service.get_eligible_source_datasets_for_schema(target_schema)
     )
-    review = build_target_generation_review(plan)
-  except (TargetGenerationControlError, ValueError) as exc:
-    raise TargetGenerationOperationsError(str(exc)) from exc
+    try:
+      plan = service.build_plan(
+        eligible_sources,
+        target_schema,
+        reconcile_lifecycle=True,
+      )
+      review = build_target_generation_review(plan)
+    except SourceIntegrationRequired as exc:
+      raise TargetGenerationReadinessError(str(exc)) from exc
+    except (TargetGenerationControlError, ValueError) as exc:
+      raise TargetGenerationOperationsError(str(exc)) from exc
+  logger.info(
+    "Target Generation plan (%s): %.3fs; metadata queries: %d; SQL execute: %.3fs",
+    target_schema.short_name, perf_counter() - started, query_count, sql_seconds,
+  )
   return eligible_sources, plan, review
 
 
@@ -695,6 +752,7 @@ def _first_pending_upstream_schema(
   schema_short_name: str,
   *,
   schema_map: dict[str, Any],
+  upstream_reviews: dict[str, TargetGenerationReview] | None = None,
 ) -> str | None:
   """Return the first earlier generated layer with unapplied plan actions."""
   for candidate in CONTROLLED_GENERATION_SCHEMA_SHORT_NAMES:
@@ -704,6 +762,8 @@ def _first_pending_upstream_schema(
     if target_schema is None:
       continue
     _, review = _build_plan_and_review(service, target_schema)
+    if upstream_reviews is not None:
+      upstream_reviews[candidate] = review
     if review.action_count:
       return candidate
   return None

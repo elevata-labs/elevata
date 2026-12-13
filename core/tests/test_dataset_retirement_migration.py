@@ -221,3 +221,48 @@ def test_explicit_physical_dataset_drop_remains_blocked() -> None:
   assert decision.code == "DATASET_DROP_DISABLED"
   assert decision.destructive is True
   assert decision.is_blocking is True
+
+
+def test_migration_planner_reuses_materialization_within_plan(monkeypatch) -> None:
+  from metadata.architecture import migration_planner as mod
+  from metadata.architecture.diff import ArchitectureDiff, ColumnChange, DatasetChange
+
+  calls = []
+  materializations = {"orders": "table", "report": "view"}
+
+  class Query:
+    def select_related(self, *args):
+      return self
+
+    def filter(self, **kwargs):
+      name = kwargs["target_dataset_name"]
+      calls.append(name)
+      return SimpleNamespace(first=lambda: SimpleNamespace(
+        materialization_type=None,
+        target_schema=SimpleNamespace(default_materialization_type=materializations[name]),
+      ))
+
+  monkeypatch.setattr(mod, "TargetDataset", SimpleNamespace(objects=Query()))
+  diff = ArchitectureDiff(
+    dataset_changes=tuple(DatasetChange(
+      dataset_key=f"bizcore.{name}", change_type="DATASET_ADDED", dataset_name=name,
+    ) for name in materializations),
+    column_changes=tuple(ColumnChange(
+      dataset_key=f"bizcore.{name}", change_type="COLUMN_ADDED", column_name=column,
+    ) for name in materializations for column in ("a", "b", "c")),
+  )
+  planner = MigrationPlanner()
+  plan = planner.plan(diff)
+  assert calls == ["orders", "report"]
+  assert [(a.dataset_key, a.action_type, a.strategy) for a in plan.actions] == [
+    ("bizcore.orders", "CREATE_DATASET", "CREATE_TABLE"),
+    ("bizcore.report", "CREATE_DATASET", "CREATE_VIEW"),
+    *(("bizcore.orders", "ADD_COLUMN", "ALTER_TABLE") for _ in range(3)),
+    ("bizcore.report", "REBUILD_DATASET", "CREATE_OR_REPLACE_VIEW"),
+  ]
+  materializations["orders"] = "view"
+  calls.clear()
+  updated = planner.plan(diff)
+  assert calls == ["orders", "report"]
+  assert updated.actions[0].strategy == "CREATE_VIEW"
+  assert not any(a.action_type == "ADD_COLUMN" for a in updated.actions)

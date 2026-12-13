@@ -26,8 +26,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
       <div>
         <div class="fw-semibold">Generated layer sequence</div>
         <div class="small text-muted mt-1">
-          Target generation proceeds in dependency order. Only the first pending
-          layer is reviewable; later layers are recalculated after it converges.
+          Review each layer in order. The next layer is recalculated after you apply the current changes.
         </div>
       </div>
       {% if generation_sequence.all_up_to_date %}
@@ -55,8 +54,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
                   {{ layer.breaking_action_count }} breaking.
                 {% endif %}
               {% elif layer.status == "recalculate" %}
-                This downstream preview is intentionally deferred until
-                {{ layer.blocked_by_schema_short_name|upper }} converges.
+                Follows {{ layer.blocked_by_schema_short_name|upper }}.
               {% elif layer.error_message %}
                 {{ layer.error_message }}
               {% else %}
@@ -65,7 +63,9 @@ Contact: <https://github.com/elevata-labs/elevata>.
             </div>
 
             <div class="mt-3">
-              {% if layer.is_actionable %}
+              {% if layer.is_actionable and layer.is_selected %}
+                <span class="small fw-semibold">Current layer · Review below</span>
+              {% elif layer.is_actionable %}
                 <a
                   href="{% url 'architecture_control' %}?scope_mode=schema&schema_short={{ layer.schema_short_name }}#target-generation"
                   class="btn btn-sm btn-primary"
@@ -73,14 +73,6 @@ Contact: <https://github.com/elevata-labs/elevata>.
                 >
                   <i class="bi bi-shield-check"></i>
                   Review {{ layer.display_name }} generation
-                </a>
-              {% elif layer.status == "up_to_date" and not layer.is_selected %}
-                <a
-                  href="{% url 'architecture_control' %}?scope_mode=schema&schema_short={{ layer.schema_short_name }}#target-generation"
-                  class="btn btn-sm btn-outline-secondary"
-                  data-generation-navigation
-                >
-                  Open {{ layer.display_name }}
                 </a>
               {% elif layer.is_selected %}
                 <span class="small text-muted">Current layer</span>
@@ -91,28 +83,30 @@ Contact: <https://github.com/elevata-labs/elevata>.
       {% endfor %}
     </div>
 
-    {% if generation_sequence.continuation_required and generation_sequence.next_actionable_item %}
-      <div class="alert alert-warning small mt-3 mb-0">
-        <div class="fw-semibold">Controlled generation is not complete</div>
-        <div class="mt-1">
-          The currently selected layer does not represent the end of the generation
-          sequence. Continue with
-          <strong>{{ generation_sequence.next_actionable_item.display_name }}</strong>,
-          which has {{ generation_sequence.next_actionable_item.action_count }} pending
-          action{{ generation_sequence.next_actionable_item.action_count|pluralize }}.
+    {% for layer in generation_sequence.items %}
+      {% if layer.identity_warnings %}
+        <div class="alert alert-warning small mt-3 mb-0">
+          <div class="fw-semibold">Business key required before execution</div>
+          <ul class="mt-1 mb-0">
+            {% for warning in layer.identity_warnings %}<li>{{ warning }}</li>{% endfor %}
+          </ul>
         </div>
-        <a
-          href="{% url 'architecture_control' %}?scope_mode=schema&schema_short={{ generation_sequence.next_actionable_item.schema_short_name }}#target-generation"
-          class="btn btn-sm btn-warning mt-2"
-          data-generation-navigation
-        >
-          Continue with {{ generation_sequence.next_actionable_item.display_name }} review
-        </a>
+      {% endif %}
+    {% endfor %}
+
+    {% if generation_sequence.continuation_required and generation_sequence.next_actionable_item %}
+      <div class="small mt-3">
+        Next: review {{ generation_sequence.next_actionable_item.display_name }} using the button above.
       </div>
     {% elif generation_sequence.all_up_to_date %}
       <div class="alert alert-success small mt-3 mb-0">
-        RAW, STAGE and RAWCORE are currently converged. No controlled generation
-        action remains.
+        <strong>Target metadata is up to date.</strong>
+        {% if scope_mode == "all" %}
+          Review any outstanding readiness requirements and the architecture changes below before applying them to the physical target system.
+        {% else %}
+          <a href="{% url 'architecture_control' %}?scope_mode=all" data-generation-navigation>Review the complete architecture</a>
+          or continue with the selected scope below.
+        {% endif %}
       </div>
     {% elif not generation_sequence.selected_schema_short_name and generation_sequence.next_actionable_item %}
       <div class="alert alert-info small mt-3 mb-0">
@@ -170,6 +164,18 @@ Contact: <https://github.com/elevata-labs/elevata>.
           || event.metaKey
           || event.shiftKey
           || event.altKey
+        ) {
+          return;
+        }
+
+        // Fragment-only navigation does not reload the document.
+        const destination = new URL(link.href, window.location.href);
+        const current = new URL(window.location.href);
+        if (
+          destination.origin === current.origin
+          && destination.pathname === current.pathname
+          && destination.search === current.search
+          && destination.hash
         ) {
           return;
         }

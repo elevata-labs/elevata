@@ -282,7 +282,7 @@ def test_generation_approval_view_binds_submitted_review(monkeypatch) -> None:
   assert emitted == [
     (
       "success",
-      "Generation Approval created: gpa_123 for review 222222222222.",
+      "Generation approved successfully. You can now apply the reviewed metadata changes.",
     ),
   ]
   assert redirects == [
@@ -381,9 +381,8 @@ def test_generation_apply_view_surfaces_result_and_residual_plan(monkeypatch) ->
   assert emitted == [
     (
       "warning",
-      "Applied Target Generation Plan 111111111111: 1 planned actions "
-      "consumed; 1 residual actions. Review and approve the residual plan "
-      "before the next guarded apply.",
+      "RAW metadata updated, but further changes remain. "
+      "Review the remaining changes before applying them; a new approval may be required.",
     ),
   ]
   assert redirects == [

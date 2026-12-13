@@ -996,6 +996,36 @@ class DatabricksDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 7. Introspection hooks
   # ---------------------------------------------------------------------------
+  def probe_view_exists(self, *, schema_name, view_name, exec_engine=None):
+    # Use the same physical Unity Catalog names as SQL rendering. An exact
+    # catalog comparison avoids treating SQL LIKE wildcards as identities.
+    return self._probe_information_schema_view(
+      schema_name=self._normalize_uc_object_name(schema_name),
+      view_name=self._normalize_uc_object_name(view_name),
+      exec_engine=exec_engine,
+    )
+
+
+  def introspect_external_landing(self, *, schema_name, table_name, exec_engine):
+    # DESCRIBE TABLE does not reliably expose column nullability or object kind.
+    return self._introspect_information_schema_landing(
+      schema_name=self._normalize_uc_object_name(schema_name),
+      table_name=self._normalize_uc_object_name(table_name), exec_engine=exec_engine,
+      full_data_type=True,
+    )
+
+  def external_landing_is_table(self, relation_kind):
+    return super().external_landing_is_table(relation_kind) or str(
+      relation_kind or "").strip().lower() in {"managed", "external"}
+
+  def external_landing_column_name_matches(self, *, expected, actual):
+    return isinstance(actual, str) and expected.lower() == actual.lower()
+
+  def _external_landing_type_signature(self, physical_type):
+    value = super()._external_landing_type_signature(physical_type)
+    return {"TIMESTAMP_LTZ": "TIMESTAMP", "DOUBLE PRECISION": "DOUBLE"}.get(value, value)
+
+
   def table_exists(
     self,
     *,

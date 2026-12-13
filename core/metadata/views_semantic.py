@@ -430,8 +430,9 @@ def _published_columns(dataset):
   ).order_by("ordinal_position", "pk")
 
 
-def _column_choices(dataset):
-  return [(column.pk, column.target_column_name) for column in _published_columns(dataset)]
+def _column_choices(dataset, *, key=False):
+  return [(column.pk, column.target_column_name + (" (nullable — not a valid key)" if key and column.nullable else ""))
+          for column in _published_columns(dataset)]
 
 
 class SemanticDimensionEditorForm(forms.ModelForm):
@@ -471,7 +472,7 @@ class SemanticDimensionEditorForm(forms.ModelForm):
         dataset = candidate
     self.calendar_source = resolve_calendar_source(dataset)
     columns = _published_columns(dataset)
-    self.fields["key_columns"].choices = _column_choices(dataset)
+    self.fields["key_columns"].choices = _column_choices(dataset, key=True)
     suggestion = suggest_dimension_initialization(dataset) if dataset and dataset.target_schema.short_name == "serving" else None
     attribute_ids = set(suggestion.candidate_attribute_column_ids) if suggestion else set()
     if self.instance.pk:
@@ -704,7 +705,7 @@ class SemanticHierarchyLevelForm(forms.Form):
   def __init__(self, *args, hierarchy, level=None, **kwargs):
     super().__init__(*args, **kwargs)
     choices = _column_choices(hierarchy.dimension.source_dataset)
-    self.fields["key_columns"].choices = choices
+    self.fields["key_columns"].choices = _column_choices(hierarchy.dimension.source_dataset, key=True)
     self.fields["label_column"].choices = [("", "— no label —")] + choices
     self.fields["after_level"].choices = [("", "At end")] + [
       (item.pk, item.name) for item in hierarchy.levels.order_by("ordinal_position", "pk")

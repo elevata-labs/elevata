@@ -48,7 +48,7 @@ class SemanticRelationshipEditorTests(TestCase):
     self.sources = [TargetColumn.objects.create(target_dataset=fact, target_column_name=name, datatype="STRING") for name in ("Company", "Customer No")]
     dataset = TargetDataset.objects.create(target_schema=schema, target_dataset_name="Customer")
     self.dimension = SemanticDimension.objects.create(name="Customer", source_dataset=dataset)
-    self.keys = [TargetColumn.objects.create(target_dataset=dataset, target_column_name=name, datatype="STRING") for name in ("Tenant", "Number")]
+    self.keys = [TargetColumn.objects.create(target_dataset=dataset, target_column_name=name, datatype="STRING", nullable=False) for name in ("Tenant", "Number")]
     for key in self.keys:
       self.dimension.key_components.create(target_column=key)
     self.url = reverse("semantic_relationship_create", args=[self.model.pk])
@@ -87,7 +87,7 @@ class SemanticRelationshipEditorTests(TestCase):
     schema = self.model.fact_dataset.target_schema
     dataset = TargetDataset.objects.create(target_schema=schema, target_dataset_name="Product")
     dimension = SemanticDimension.objects.create(name="Product", source_dataset=dataset)
-    key = TargetColumn.objects.create(target_dataset=dataset, target_column_name="Product ID", datatype="STRING")
+    key = TargetColumn.objects.create(target_dataset=dataset, target_column_name="Product ID", datatype="STRING", nullable=False)
     dimension.key_components.create(target_column=key)
     response = self.client.post(self.url, {"dimension": dimension.pk, "role": "", "cardinality": "n_to_1", f"fact_key_for_{key.pk}": self.sources[0].pk})
     self.assertEqual(response.status_code, 302)

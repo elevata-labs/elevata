@@ -245,11 +245,14 @@ class Command(BaseCommand):
         )
 
       if dry_run:
-        plan = svc.build_plan(
-          eligible,
-          schema,
-          reconcile_lifecycle=True,
-        )
+        try:
+          plan = svc.build_plan(
+            eligible,
+            schema,
+            reconcile_lifecycle=True,
+          )
+        except ValueError as exc:
+          raise CommandError(str(exc)) from exc
         self.stdout.write(
           self.style.WARNING(_render_dry_run_summary(plan))
         )
@@ -292,11 +295,14 @@ class Command(BaseCommand):
         continue
 
       # Run generation for this schema
-      result = svc.apply_all_result(
-        eligible,
-        schema,
-        reconcile_lifecycle=True,
-      )
+      try:
+        result = svc.apply_all_result(
+          eligible,
+          schema,
+          reconcile_lifecycle=True,
+        )
+      except ValueError as exc:
+        raise CommandError(str(exc)) from exc
       self.stdout.write(
         self.style.SUCCESS(
           f"{schema.physical_prefix or schema.short_name}: {result.summary_text}"

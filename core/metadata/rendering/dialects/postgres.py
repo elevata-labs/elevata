@@ -680,7 +680,7 @@ ORDER BY
         actual_cols[col_name.lower()] = {
           "name": col_name,
           "type": physical_type,
-          "nullable": str(row[8] or "YES").upper() == "YES",
+          "nullable": {"YES": True, "NO": False}.get(str(row[8] or "").strip().upper()),
           "ordinal_position": row[9],
         }
       except Exception:
@@ -692,6 +692,24 @@ ORDER BY
       "physical_object_type": physical_object_type,
       "actual_cols_by_norm_name": actual_cols,
     }
+
+
+  def probe_view_exists(self, *, schema_name, view_name, exec_engine=None):
+    # Unquoted identifiers follow the platform's native case folding.
+    return self._probe_information_schema_view(
+      schema_name=schema_name if self.should_quote(schema_name) else schema_name.lower(),
+      view_name=view_name if self.should_quote(view_name) else view_name.lower(),
+      exec_engine=exec_engine,
+    )
+
+
+  def external_landing_column_name_matches(self, *, expected, actual):
+    return actual == (expected if self.should_quote(expected) else expected.lower())
+
+  def _external_landing_type_signature(self, physical_type):
+    value = super()._external_landing_type_signature(physical_type)
+    return {"TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ", "TIME WITHOUT TIME ZONE": "TIME",
+            "INT4": "INT", "INT8": "BIGINT", "FLOAT8": "DOUBLE PRECISION"}.get(value, value)
 
 
   def introspect_table(

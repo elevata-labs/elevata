@@ -98,8 +98,8 @@ def build_architecture_change_report(
     ),
   )
 
-  previous_semantic = _scoped_semantic_contract(previous_state, scope_dataset_keys, relevant_dataset_keys)
-  current_semantic = _scoped_semantic_contract(current_state, scope_dataset_keys, relevant_dataset_keys)
+  previous_semantic = scoped_semantic_contract(previous_state, scope_dataset_keys, relevant_dataset_keys)
+  current_semantic = scoped_semantic_contract(current_state, scope_dataset_keys, relevant_dataset_keys)
   semantic_changed = previous_semantic != current_semantic
   semantic_present = bool(previous_semantic or current_semantic)
   calendar_changes = _calendar_contract_changes(previous_semantic, current_semantic)
@@ -182,7 +182,7 @@ def _resolve_scope_mode(
   return "all" if relevant_dataset_keys is None else "scoped"
 
 
-def _scoped_semantic_contract(
+def scoped_semantic_contract(
   state: ArchitectureState | None,
   scope_keys: tuple[str, ...],
   explicit_scope: set[str] | None,

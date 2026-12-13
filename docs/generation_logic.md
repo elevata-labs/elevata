@@ -156,8 +156,11 @@ For curated Bizcore and Serving datasets, explicit key roles, key adoption and o
 
 ### 🧩 4.1 Business Keys (BK)
 - Defined in metadata per dataset  
+- For generated layers, derived from integrated source columns marked as natural/business key components; a physical source PK constraint is not required  
 - Sorted lexicographically for deterministic ordering  
 - Used as inputs to surrogate key expressions
+
+Metadata generation can precede key definition. A RAWCORE dataset requiring deterministic surrogate keys cannot execute without a complete declared identity and usable key expression. Until then its generated key column has no surrogate expression. See [Controlled Target Generation](controlled_target_generation.md).
 
 ### 🧩 4.2 Surrogate Key Expression
 Surrogate keys use a fully dialect-agnostic hashing pattern:

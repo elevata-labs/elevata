@@ -97,7 +97,7 @@ def _dataset(
     ),
   ),
 )
-def test_empty_physical_discovery_only_bootstraps_complete_scope(
+def test_empty_physical_discovery_only_exempts_complete_scope_from_approval(
   monkeypatch,
   tmp_path,
   relevant_dataset_keys,
@@ -105,7 +105,7 @@ def test_empty_physical_discovery_only_bootstraps_complete_scope(
   expected_initial_deployment,
 ) -> None:
   """
-  Verify an empty scoped discovery cannot authorize initial deployment.
+  Verify scoped discovery cannot grant the full-scope approval exemption.
   """
   current_state = ArchitectureState(
     datasets=(_dataset(),)
@@ -267,3 +267,80 @@ def test_view_incompatible_datatype_remains_visible() -> None:
   )
 
   assert datatype == "physical:INTEGER"
+
+
+
+def _scoped_baseline(state, tmp_path):
+  return physical_state.ArchitectureBaselineResolution(
+    previous_state=state,
+    source="discovered_physical_state",
+    can_execute=True,
+    message="Scoped physical discovery",
+    state_file=tmp_path / "architecture_state.json",
+  )
+
+
+def test_first_scoped_bootstrap_checks_only_the_remaining_managed_target(monkeypatch, tmp_path):
+  current = ArchitectureState(datasets=(_dataset("bizcore.a"), _dataset("serving.a")))
+  baseline = _scoped_baseline(ArchitectureState(), tmp_path)
+  calls = []
+
+  def discover(**kwargs):
+    calls.append(kwargs["relevant_dataset_keys"])
+    return physical_state.PhysicalArchitectureDiscoveryResult(state=ArchitectureState())
+
+  monkeypatch.setattr(physical_state, "discover_physical_architecture_state", discover)
+  physical_state.verify_initial_scoped_baseline(
+    baseline=baseline, current_state=current, relevant_dataset_keys={"bizcore.a"},
+  )
+  assert calls == [{"serving.a"}]
+  assert not baseline.is_initial_deployment
+  assert not baseline.state_file.exists()
+
+
+def test_first_scoped_bootstrap_blocks_an_existing_object_outside_scope(monkeypatch, tmp_path):
+  current = ArchitectureState(datasets=(_dataset("bizcore.a"), _dataset("serving.a")))
+  baseline = _scoped_baseline(ArchitectureState(), tmp_path)
+  monkeypatch.setattr(physical_state, "discover_physical_architecture_state", lambda **kwargs:
+    physical_state.PhysicalArchitectureDiscoveryResult(state=ArchitectureState(
+      datasets=(_dataset("serving.a"),),
+    )))
+  with pytest.raises(physical_state.PhysicalArchitectureDiscoveryError, match="serving.a"):
+    physical_state.verify_initial_scoped_baseline(
+      baseline=baseline, current_state=current, relevant_dataset_keys={"bizcore.a"},
+    )
+  assert not baseline.state_file.exists()
+
+
+def test_first_scoped_bootstrap_blocks_an_existing_object_in_scope(monkeypatch, tmp_path):
+  current = ArchitectureState(datasets=(_dataset("bizcore.a"), _dataset("serving.a")))
+  baseline = _scoped_baseline(ArchitectureState(datasets=(_dataset("bizcore.a"),)), tmp_path)
+  monkeypatch.setattr(physical_state, "discover_physical_architecture_state", lambda **kwargs:
+    pytest.fail("Existing scoped physical evidence already prevents a fresh bootstrap."))
+  with pytest.raises(physical_state.PhysicalArchitectureDiscoveryError, match="bizcore.a"):
+    physical_state.verify_initial_scoped_baseline(
+      baseline=baseline, current_state=current, relevant_dataset_keys={"bizcore.a"},
+    )
+
+
+def test_first_scoped_bootstrap_rejects_an_unreadable_or_concurrent_state_file(monkeypatch, tmp_path):
+  current = ArchitectureState(datasets=(_dataset("bizcore.a"),))
+  baseline = _scoped_baseline(ArchitectureState(), tmp_path)
+  baseline.state_file.write_text("invalid or superseding recorded state", encoding="utf-8")
+  monkeypatch.setattr(physical_state, "discover_physical_architecture_state", lambda **kwargs:
+    pytest.fail("Do not bootstrap over an existing state file."))
+  with pytest.raises(physical_state.PhysicalArchitectureDiscoveryError, match="already exists"):
+    physical_state.verify_initial_scoped_baseline(
+      baseline=baseline, current_state=current, relevant_dataset_keys={"bizcore.a"},
+    )
+
+
+def test_physical_discovery_does_not_treat_unknown_existence_as_absence(monkeypatch):
+  td = SimpleNamespace(target_schema=SimpleNamespace(schema_name="bizcore"), target_dataset_name="a")
+  monkeypatch.setattr(physical_state, "_target_dataset_for_state", lambda _: td)
+  dialect = SimpleNamespace(introspect_table=lambda **kwargs: {})
+  with pytest.raises(physical_state.PhysicalArchitectureDiscoveryError, match="could not be determined"):
+    physical_state._discover_dataset_state(
+      desired_dataset=_dataset("bizcore.a"), dialect=dialect,
+      introspection_engine=None, exec_engine=None, warnings=[],
+    )

@@ -427,6 +427,7 @@ class FakeSequenceGenerationService:
 
   def __init__(self, plans):
     self.plans = dict(plans)
+    self.plan_calls = []
     self.apply_calls = []
     self.schemas = {}
     for index, schema_short_name in enumerate(("raw", "stage", "rawcore"), start=1):
@@ -457,6 +458,7 @@ class FakeSequenceGenerationService:
   def build_plan(self, eligible, target_schema, *, reconcile_lifecycle):
     assert tuple(eligible)
     assert reconcile_lifecycle is True
+    self.plan_calls.append(target_schema.short_name)
     return self.plans[target_schema.short_name]
 
   def apply_plan(self, *args, **kwargs):
@@ -557,6 +559,21 @@ def test_downstream_generation_context_is_blocked_by_pending_upstream_layer():
   assert service.apply_calls == []
 
 
+def test_generation_sequence_reuses_upstream_reviews_from_selected_context():
+  service = FakeSequenceGenerationService({
+    name: _schema_plan(name, actions=False)
+    for name in ("raw", "stage", "rawcore")
+  })
+  context = build_target_generation_operations_context(
+    "rawcore", approval_store=FakeApprovalStore(), service=service,
+  )
+  sequence = build_target_generation_sequence_context(
+    selected_schema_short_name="rawcore", selected_context=context, service=service,
+  )
+  assert service.plan_calls == ["raw", "stage", "rawcore"]
+  assert all(item.status == "up_to_date" for item in sequence.items)
+
+
 def test_generation_sequence_reports_all_layers_converged():
   service = FakeSequenceGenerationService({
     "raw": _schema_plan("raw", actions=False),
@@ -569,3 +586,52 @@ def test_generation_sequence_reports_all_layers_converged():
   assert sequence.all_up_to_date is True
   assert sequence.next_actionable_item is None
   assert all(item.status == "up_to_date" for item in sequence.items)
+
+
+
+def test_source_integration_readiness_is_action_required_not_preview_failure(monkeypatch):
+  from metadata.generation.target_generation_service import SourceIntegrationRequired
+  from metadata.generation.target_generation_operations import TargetGenerationReadinessError
+
+  service = FakeSequenceGenerationService({
+    "raw": _schema_plan("raw", actions=False),
+    "stage": _schema_plan("stage", actions=False),
+    "rawcore": _schema_plan("rawcore", actions=False),
+  })
+  message = "No source columns selected for integration: raw.raw_crm_customer."
+  original_build_plan = service.build_plan
+
+  def build_plan(eligible, schema, *, reconcile_lifecycle):
+    if schema.short_name == "raw":
+      raise SourceIntegrationRequired(message)
+    return original_build_plan(eligible, schema, reconcile_lifecycle=reconcile_lifecycle)
+
+  monkeypatch.setattr(service, "build_plan", build_plan)
+  sequence = build_target_generation_sequence_context(service=service)
+  assert sequence.items[0].status_label == "Action required"
+  assert sequence.items[0].error_message == message
+  assert not sequence.items[0].is_actionable
+  assert [item.status for item in sequence.items[1:]] == ["recalculate", "recalculate"]
+  with pytest.raises(TargetGenerationReadinessError, match="No source columns"):
+    build_target_generation_operations_context("raw", service=service)
+
+
+def test_rawcore_identity_warning_does_not_block_metadata_review(monkeypatch):
+  service = FakeSequenceGenerationService({
+    "raw": _schema_plan("raw", actions=False),
+    "stage": _schema_plan("stage", actions=False),
+    "rawcore": _schema_plan("rawcore", actions=True),
+  })
+  service.schemas["rawcore"].surrogate_keys_enabled = True
+  warnings = ("rawcore.rc_crm_customer: no business key declared.",)
+  monkeypatch.setattr(service, "rawcore_identity_warnings", lambda *args: warnings, raising=False)
+  sequence = build_target_generation_sequence_context(service=service)
+  assert sequence.items[2].is_actionable
+  assert sequence.items[2].identity_warnings == warnings
+  assert sequence.next_actionable_schema_short_name == "rawcore"
+  context = build_target_generation_operations_context(
+    "rawcore", service=service, approval_store=FakeApprovalStore(),
+  )
+  assert context.identity_warnings == warnings
+  assert context.upstream_ready
+  assert context.has_actions

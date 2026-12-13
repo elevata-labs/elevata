@@ -914,6 +914,10 @@ class MssqlDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 7. Introspection hooks
   # ---------------------------------------------------------------------------
+  def _view_catalog_literal(self, value: str) -> str:
+    return self._string_literal(value)
+
+
   def _string_literal(self, value: str) -> str:
     """
     Return a T-SQL string literal for read-only metadata queries.
@@ -1031,7 +1035,7 @@ class MssqlDialect(SqlDialect):
           numeric_precision=numeric_precision,
           numeric_scale=numeric_scale,
         ),
-        "nullable": str(is_nullable or "").strip().upper() == "YES",
+        "nullable": {"YES": True, "NO": False}.get(str(is_nullable or "").strip().upper()),
         "physical_object_type": relation_type,
       }
 
@@ -1041,6 +1045,11 @@ class MssqlDialect(SqlDialect):
       "physical_object_type": relation_type,
       "actual_cols_by_norm_name": cols,
     }
+
+
+  def _external_landing_type_signature(self, physical_type):
+    value = super()._external_landing_type_signature(physical_type)
+    return {"FLOAT(53)": "FLOAT", "DATETIME2(7)": "DATETIME2", "TIME(7)": "TIME"}.get(value, value)
 
 
   def introspect_table(

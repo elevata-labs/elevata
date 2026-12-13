@@ -59,6 +59,8 @@ def test_apply_all_returns_structured_processed_and_lifecycle_counts(
   service = TargetGenerationService(pepper="test-pepper")
   target_schema = SimpleNamespace(short_name="raw")
   source_dataset = SimpleNamespace(pk=1)
+  # This counter test isolates the processing pipeline from ORM prerequisites.
+  monkeypatch.setattr(service, "validate_source_integration", lambda *args: None)
   target_dataset = SimpleNamespace(pk=101)
   dataset_draft = SimpleNamespace(target_dataset_name="raw_customer")
   column_drafts = (object(), object(), object())

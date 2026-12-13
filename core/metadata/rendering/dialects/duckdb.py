@@ -533,6 +533,32 @@ class DuckDBDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 7. Introspection hooks
   # ---------------------------------------------------------------------------
+  def probe_view_exists(self, *, schema_name, view_name, exec_engine=None):
+    # DuckDB identifiers are case insensitive, including quoted names.
+    return self._probe_information_schema_view(
+      schema_name=schema_name, view_name=view_name, exec_engine=exec_engine,
+      case_insensitive=True, current_catalog_only=True,
+    )
+
+
+  def introspect_external_landing(self, *, schema_name, table_name, exec_engine):
+    # PRAGMA table_info alone does not distinguish tables from views.
+    return self._introspect_information_schema_landing(
+      schema_name=schema_name, table_name=table_name, exec_engine=exec_engine,
+      case_insensitive=True, current_catalog_only=True,
+    )
+
+  def external_landing_column_name_matches(self, *, expected, actual):
+    return isinstance(actual, str) and expected.lower() == actual.lower()
+
+  def _external_landing_type_signature(self, physical_type):
+    value = super()._external_landing_type_signature(physical_type)
+    # DuckDB accepts VARCHAR(n), but does not enforce the specified width.
+    if value == "TEXT" or value.startswith("VARCHAR("):
+      return "VARCHAR"
+    return {"DECIMAL": "DECIMAL(18,3)", "DOUBLE PRECISION": "DOUBLE"}.get(value, value)
+
+
   def introspect_table(
     self,
     *,

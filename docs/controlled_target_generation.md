@@ -47,6 +47,17 @@ A Target Generation Plan is one of several distinct plan types in elevata:
 
 A Target Generation Plan never contains physical DDL, DML, or load steps.
 
+### 🧩 Source integration and identity prerequisites
+
+Selecting a new source key component in the column editor or grid automatically enables integration. Integration remains an explicit authoring decision: existing key components can be excluded, and removing a key role does not automatically exclude the column. Metadata import retains its explicit auto-integration option.
+
+RAW, STAGE and RAWCORE generation require at least one integrated source column per participating SourceDataset. A technical payload or generated audit column does not replace the source integration selection. An empty selection is reported before metadata changes are applied. Existing source metadata is never silently modified by generation.
+
+A physical primary key in the source is not required for metadata generation. The source key flag declares a natural/business key for the generated layers, including when the source has no physical key constraint. If a RAWCORE schema requires a generated surrogate key, its metadata can be generated before a complete integrated business key has been defined. In that case the system-managed surrogate key column has no generation expression and the review indicates the outstanding identity requirement. A source identity discriminator alone is not a row-level business key. Define and integrate the complete key in Source Columns and regenerate the affected layers before executing the dataset.
+
+The existing execution-time identity validation remains authoritative. Missing required keys or expressions prevent execution; metadata generation does not establish a new keyless materialization strategy.
+
+
 ---
 
 ## 🔧 3. Target Generation Plan
@@ -279,10 +290,9 @@ Residual action count > 0
   → review the residual plan before another guarded apply
 ```
 
-This keeps existing multi-pass semantics explicit. Examples include:
+Technical columns receive contiguous positions during generation of system-managed base datasets. Existing or computed technical columns do not consume additional positions when the technical column registry is applied.
 
-- rawcore technical-column ordinal convergence  
-- multi-source withdrawal where lineage and input synchronization converge before `union → single` mode change
+Residual plans remain explicit for changes that require another decision, such as multi-source withdrawal where lineage and input synchronization converge before a `union → single` mode change.
 
 A residual plan receives a new plan and review fingerprint. A previous Generation Approval cannot authorize it.
 
@@ -321,24 +331,17 @@ Only the first pending layer is actionable. If an upstream layer is pending, dow
 
 The primary user entry points are:
 
-- **Source Datasets → Review target generation**  
+- **Source Datasets → Source Columns → Review target generation**  
 - **Architecture Control → All datasets**  
 - **Architecture Control → Schema: raw, stage, or rawcore**
 
-The SourceDataset action does not mutate target metadata directly. It opens the same all-dataset Architecture Control overview used by direct navigation.
+Review the integration selection and business key in Source Columns, including after metadata import. The Source Columns action does not mutate target metadata directly. It opens the same all-dataset Architecture Control overview used by direct navigation.
 
-For an actionable schema, the UI provides:
+For an actionable schema, the review shows the proposed metadata changes, affected datasets and breaking changes. The action list is collapsed by default, including for breaking changes and after approval. Expand it to see individual operations, new column types and changed properties. Complete before/after states, plan fingerprints, approval information and JSON downloads remain available in technical details.
 
-- plan, classification, source, and target summary  
-- Source-to-Target impact table  
-- expandable action inspection  
-- plan and review JSON downloads  
-- Generation Approval creation and verification  
-- guarded apply  
-- progress feedback during review navigation, approval, and apply  
-- apply result and residual-plan feedback
+Use **Apply RAW metadata changes**, **Apply STAGE metadata changes** or **Apply RAWCORE metadata changes** to apply the reviewed plan. Breaking changes require Generation Approval first; additive and neutral changes may be approved optionally. All applies remain guarded against plan drift. The current layer is identified without a redundant review link, and the next pending layer can be opened after the current layer converges.
 
-An empty plan displays `not required` for Generation Approval and does not expose an irrelevant approval check.
+When all three layers are up to date, continue with Architecture Control to review physical changes. Generation changes metadata only; Architecture Approval and controlled execution are separate decisions. An empty plan requires no Generation Approval. Successful approvals and applies report the outcome in plain language; the exact approval and plan identifiers remain available in the expandable details. SQL previews for generated STAGE and RAWCORE datasets report incomplete required identity contracts instead of rendering unusable SQL. Earlier layer reviews already calculated for the current page can be reused in the sequence; approval and apply still build fresh plans.
 
 ---
 
@@ -407,6 +410,23 @@ Controlled Target Generation guarantees:
 - dependency-ordered generated-layer guidance  
 - preservation of existing generator semantics  
 - separation from physical execution approval
+
+---
+
+Target fingerprint calculation batches dataset, column, and lineage input reads
+within each plan. It retains the canonical ordering and includes inactive inputs
+as before. No fingerprint state is cached across plans.
+
+Column projection also batches column and lineage reads per dataset within a
+single plan. Unambiguous foreign-key lineage matches reuse these reads;
+ambiguous matches and name-based lookups retain the existing ORM resolution
+semantics. Each new plan starts with fresh metadata reads.
+
+At INFO logging level, the generation operations report elapsed plan time,
+metadata query count and cumulative SQL execute time on the default metadata
+connection. SQL execute time excludes ORM materialization and is not the complete
+cost of database access. SQL text and parameter values are not logged by these
+measurements.
 
 ---
 

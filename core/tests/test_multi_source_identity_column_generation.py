@@ -108,6 +108,11 @@ def test_auto_identity_column_in_stage_and_rawcore_bundles():
   membership.source_identity_id = "aw1"
   membership.save()
 
+  SourceColumn.objects.create(
+    source_dataset=src, source_column_name="description", ordinal_position=1,
+    datatype="STRING", max_length=50, integrate=True,
+  )
+
   # ---------------------------------------------------------------------------
   # 4) Build dataset bundles for STAGE and RAWCORE
   # ---------------------------------------------------------------------------
@@ -168,6 +173,8 @@ def test_auto_identity_column_in_stage_and_rawcore_bundles():
   # Assertions for both schemas
   assert_identity_column(stage_cols, "stage", expected_bk_ordinal=1)
   assert_identity_column(rawcore_cols, "rawcore", expected_bk_ordinal=2)
+  # The technical discriminator is not a sufficient business identity.
+  assert not next(c for c in rawcore_cols if c.system_role == "surrogate_key").surrogate_expression
 
 
 def _order_of_components(expr: str, colnames: list[str]) -> list[int]:
@@ -239,6 +246,7 @@ def test_rawcore_sk_expression_contains_identity_and_sorts_bks_alphabetically():
     max_length=50,
     nullable=False,
     primary_key_column=True,
+    integrate=True,
   )
   SourceColumn.objects.create(
     source_dataset=src,
@@ -248,6 +256,7 @@ def test_rawcore_sk_expression_contains_identity_and_sorts_bks_alphabetically():
     max_length=50,
     nullable=False,
     primary_key_column=True,
+    integrate=True,
   )
 
   # ---------------------------------------------------------------------------

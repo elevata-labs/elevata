@@ -38,6 +38,7 @@ from metadata.models import (
   SemanticMetricContextOverride,
   SemanticMetricTimeContext,
 )
+from metadata.services.semantic_nullability import require_nonnullable_semantic_keys
 
 
 def hierarchy_is_referenced(hierarchy: SemanticHierarchy) -> bool:
@@ -131,6 +132,7 @@ def set_hierarchy_level_keys(level: SemanticHierarchyLevel, *, column_ids: Itera
   columns = _level_columns(level, column_ids)
   if not columns:
     raise ValidationError("Select at least one key field for this Hierarchy level.")
+  require_nonnullable_semantic_keys(columns, "Hierarchy level key")
   ids = {column.pk for column in columns}
   existing = set(level.key_components.values_list("target_column_id", flat=True))
   if ids == existing:

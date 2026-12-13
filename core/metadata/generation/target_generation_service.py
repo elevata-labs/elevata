@@ -30,6 +30,7 @@ from django.utils import timezone
 
 from metadata.models import (
   SourceDataset,
+  SourceColumn,
   TargetSchema,
   TargetDataset,
   TargetDatasetInput,
@@ -49,6 +50,10 @@ from metadata.generation.mappers import (
 )
 from metadata.services.rename_common import sync_key_former_names_for_rawcore_dataset
 from metadata.portable_keys import build_target_dataset_lineage_key
+
+
+class SourceIntegrationRequired(ValueError):
+  """An integrated source has no selected columns for target generation."""
 
 
 @dataclass(frozen=True)
@@ -406,7 +411,7 @@ class TargetGenerationService:
       or 0
     )
 
-    for offset, spec in enumerate(tech_specs, start=1):
+    for spec in tech_specs:
       col_name = spec["name"]
 
       # If the column exists, we always patch it.
@@ -421,6 +426,8 @@ class TargetGenerationService:
         continue
 
       if existing is None:
+        # Only a newly appended column consumes an ordinal.
+        max_ord += 1
         col = self._create_instance(
           TargetColumn,
           target_dataset=td,
@@ -431,7 +438,7 @@ class TargetGenerationService:
           active=True,
           is_system_managed=True,
           system_role=spec["system_role"],
-          ordinal_position=max_ord + offset,
+          ordinal_position=max_ord,
           description=spec.get("description"),
           remark=None,
         )
@@ -608,6 +615,84 @@ class TargetGenerationService:
     return incremental_candidates[0]
 
 
+  @staticmethod
+  def _has_complete_source_key(source_columns):
+    """A source discriminator alone is not a complete row-level key."""
+    keys = [column for column in source_columns if column.primary_key_column]
+    return bool(keys) and all(column.integrate for column in keys)
+
+  def _generation_target_label(self, target_schema, physical_name, sources):
+    """Prefer the current target name over a generated naming suggestion."""
+    current = TargetDataset.objects.filter(
+      target_schema=target_schema,
+      lineage_key=self.build_lineage_key_for_bucket(target_schema, sources),
+    )
+    if target_schema.short_name == "rawcore":
+      current = current.exclude(target_dataset_name__endswith="_hist")
+    dataset = current.first()
+    name = dataset.target_dataset_name if dataset else physical_name
+    return f"{target_schema.short_name}.{name}"
+
+  def validate_source_integration(self, source_datasets, target_schema):
+    """Reject empty integration selections before planning or mutating a layer."""
+    if target_schema.short_name not in {"raw", "stage", "rawcore"}:
+      return
+    sources = list(source_datasets)
+    if not sources:
+      return
+    # One fresh catalog query for the complete generation scope. In particular,
+    # do not trust a source-column prefetch from before the guarded apply locks.
+    integrated_ids = set(SourceColumn.objects.filter(
+      source_dataset_id__in=[source.pk for source in sources],
+      integrate=True,
+    ).values_list("source_dataset_id", flat=True).distinct())
+    empty = [source for source in sources if source.pk not in integrated_ids]
+    if not empty:
+      return
+    empty_ids = {source.pk for source in empty}
+    messages = []
+    for physical_name, bucket in self._bucket_source_datasets(sources, target_schema).items():
+      for source in bucket:
+        if source.pk in empty_ids:
+          target = self._generation_target_label(target_schema, physical_name, bucket)
+          messages.append(f"{target} (source: {source})")
+    raise SourceIntegrationRequired(
+      "No source columns selected for integration: " + "; ".join(messages)
+      + ". Select at least one column in Source Columns to continue generation."
+    )
+
+  def rawcore_identity_warnings(self, source_datasets, target_schema):
+    """Report incomplete generated identities without blocking metadata authoring."""
+    if target_schema.short_name != "rawcore" or not self.schema_requires_surrogate_key(target_schema):
+      return ()
+    sources = list(source_datasets)
+    incomplete_ids = {
+      source.pk for source in sources
+      if not self._has_complete_source_key(source.source_columns.all())
+    }
+    if not incomplete_ids:
+      return ()
+    warnings = []
+    for physical_name, bucket in self._bucket_source_datasets(sources, target_schema).items():
+      representative = bucket[0]
+      if representative.pk not in incomplete_ids:
+        continue
+      target = self._generation_target_label(target_schema, physical_name, bucket)
+      missing = [
+        column.source_column_name for column in representative.source_columns.all()
+        if column.primary_key_column and not column.integrate
+      ]
+      reason = (
+        "key components not selected for integration: " + ", ".join(missing)
+        if missing else "no business key declared"
+      )
+      warnings.append(
+        f"{target} (source: {representative}): {reason}. "
+        "Metadata generation is allowed, but define and integrate the complete business key "
+        "in Source Columns before executing this dataset."
+      )
+    return tuple(warnings)
+
   def build_dataset_bundle(self, source_dataset, target_schema):
     """
     Build a draft TargetDataset + TargetColumns for a single source_dataset in a given target_schema.
@@ -641,11 +726,12 @@ class TargetGenerationService:
       # last resort fallback if model actually DOES use Django default reverse name
       src_cols_qs = source_dataset.sourcecolumn_set.all()
 
-    # always filter integrate=True
-    src_cols_qs = src_cols_qs.filter(integrate=True).order_by("ordinal_position")
+    # Source columns are ordered by ordinal position for deterministic drafts.
+    source_columns = list(src_cols_qs.order_by("ordinal_position"))
+    integrated_columns = [column for column in source_columns if column.integrate]
 
     mapped_columns: list[TargetColumnDraft] = []
-    for src_col in src_cols_qs:
+    for src_col in integrated_columns:
       col_draft = map_source_column_to_target_column(src_col, ordinal=0)  # we'll assign ordinals after
       mapped_columns.append(col_draft)
 
@@ -706,16 +792,15 @@ class TargetGenerationService:
 
     # 5. If this schema wants surrogate keys, create surrogate key column FIRST
     if self.schema_requires_surrogate_key(target_schema):
-      # Generation must not fail when source metadata lacks primary-key markers.
-      # In that case we still create the deterministic metadata shape so the
-      # Catalog and metadata-health checks can expose the root cause clearly.
-      # Load execution is blocked later by validate_surrogate_key_integrity().
-      # This keeps generation inspectable instead of turning a metadata issue
-      # into a 500 error in the Generate Targets UI.
+      # An incomplete source key is a valid authoring state, not an executable
+      # identity. Do not hash a partial key or a source discriminator alone.
+      key_names = natural_key_colnames
+      if target_schema.short_name == "rawcore" and not self._has_complete_source_key(source_columns):
+        key_names = []
       pepper = self.pepper
       surrogate_col = build_surrogate_key_column_draft(
         target_dataset_name=dataset_draft.target_dataset_name,
-        natural_key_colnames=natural_key_colnames,
+        natural_key_colnames=key_names,
         pepper=pepper,
         ordinal=ordinal_counter,
         null_token=target_schema.surrogate_key_null_token,
@@ -820,6 +905,8 @@ class TargetGenerationService:
         # Example: there are special integration rules for raw layer
         if schema.short_name == "raw" and not landing_required(src_ds):
           continue
+
+        self.validate_source_integration([src_ds], schema)
 
         # Create bundle
         bundle = self.build_dataset_bundle(
@@ -2206,6 +2293,8 @@ class TargetGenerationService:
     are not necessarily changed database rows.
     """
 
+    eligible_source_datasets = list(eligible_source_datasets)
+    self.validate_source_integration(eligible_source_datasets, target_schema)
     buckets = self._bucket_source_datasets(eligible_source_datasets, target_schema)
 
     total_columns = 0

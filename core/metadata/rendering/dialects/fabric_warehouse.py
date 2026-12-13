@@ -585,6 +585,10 @@ CREATE TABLE {target} (
     )
 
 
+  def _view_catalog_literal(self, value: str) -> str:
+    return self._string_literal(value)
+
+
   def _string_literal(self, value: str) -> str:
     """
     Return a T-SQL string literal for read-only metadata queries.
@@ -701,7 +705,7 @@ CREATE TABLE {target} (
           numeric_precision=numeric_precision,
           numeric_scale=numeric_scale,
         ),
-        "nullable": str(is_nullable or "").strip().upper() == "YES",
+        "nullable": {"YES": True, "NO": False}.get(str(is_nullable or "").strip().upper()),
         "physical_object_type": relation_type,
       }
 
@@ -711,6 +715,11 @@ CREATE TABLE {target} (
       "physical_object_type": relation_type,
       "actual_cols_by_norm_name": cols,
     }
+
+
+  def _external_landing_type_signature(self, physical_type):
+    value = super()._external_landing_type_signature(physical_type)
+    return {"FLOAT(53)": "FLOAT"}.get(value, value)
 
 
   def introspect_table(

@@ -68,6 +68,8 @@ def test_arch_mode_enforce_blocks_on_shadow_compare_mismatch(monkeypatch):
   from metadata.models import TargetSchema, TargetDataset
 
   monkeypatch.setenv("ELEVATA_ARCH_MODE", "enforce")
+  # Shadow comparison requires schema provisioning, independently of local runtime settings.
+  monkeypatch.setattr(mod, "AUTO_PROVISION_TABLES", True)
   # Default policy: auto-drop is disabled -> DROP_COLUMN intent will be missing in actual steps.
   monkeypatch.delenv("ELEVATA_ALLOW_AUTO_DROP_COLUMNS", raising=False)
 

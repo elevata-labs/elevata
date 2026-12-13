@@ -35,6 +35,7 @@ from metadata.models import (
   TargetColumn,
   TargetDataset,
 )
+from metadata.services.semantic_nullability import require_nonnullable_semantic_keys
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,9 @@ def suggest_dimension_initialization(dataset: TargetDataset) -> DimensionInitial
   surrogate_keys = [col.pk for col in columns if col.system_role == "surrogate_key"]
   business_keys = [col.pk for col in columns if col.system_role == "business_key"]
   key_columns = surrogate_keys if len(surrogate_keys) == 1 else business_keys if not surrogate_keys else []
+  # Do not suggest a partial composite key or an invalid non-null guarantee.
+  if any(col.nullable for col in columns if col.pk in key_columns):
+    key_columns = []
   # The label remains an explicit choice: field names cannot prove semantic meaning.
   return DimensionInitializationSuggestion(
     dataset_id=dataset.pk,
@@ -98,6 +102,7 @@ def initialize_semantic_dimension(
   attributes = _validate_columns(source_dataset, attribute_column_ids)
   if not keys:
     raise ValidationError("Choose at least one Dimension key column.")
+  require_nonnullable_semantic_keys(keys, "Dimension key")
   label = None
   if label_column_id is not None:
     label_columns = _validate_columns(source_dataset, (label_column_id,))
@@ -143,6 +148,7 @@ def set_dimension_key(
   columns = _validate_columns(dimension.source_dataset, key_column_ids)
   if not columns:
     raise ValidationError("A Dimension needs at least one key column.")
+  require_nonnullable_semantic_keys(columns, "Dimension key")
   desired = {column.pk for column in columns}
   dimension.key_components.exclude(target_column_id__in=desired).delete()
   existing = set(dimension.key_components.values_list("target_column_id", flat=True))

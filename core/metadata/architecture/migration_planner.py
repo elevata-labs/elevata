@@ -70,6 +70,7 @@ class MigrationPlanner:
     )
 
     view_rebuild_dataset_keys: set[str] = set()
+    resolved_materializations: dict[str, str] = {}
 
     def _in_scope(dataset_key: str) -> bool:
       if scope_keys is None:
@@ -77,6 +78,9 @@ class MigrationPlanner:
       return dataset_key in scope_keys
 
     def _effective_materialization(dataset_key: str) -> str:
+      if dataset_key in resolved_materializations:
+        return resolved_materializations[dataset_key]
+
       ds = dataset_state_by_key.get(dataset_key)
       state_materialization = str(
         getattr(ds, "materialization_type", "") or ""
@@ -101,7 +105,9 @@ class MigrationPlanner:
               or state_materialization
               or "table"
             )
-            return str(mat).strip().lower() or "table"
+            resolved = str(mat).strip().lower() or "table"
+            resolved_materializations[dataset_key] = resolved
+            return resolved
         except Exception:
           pass
 

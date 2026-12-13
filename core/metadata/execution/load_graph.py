@@ -270,9 +270,10 @@ def resolve_execution_order_all(roots: list[TargetDataset]) -> list[TargetDatase
   - Deterministic ordering is guaranteed via topological_sort() sorting keys.
   """
   graph: dict[TargetDataset, set[TargetDataset]] = {}
+  resolved_nodes: dict[TargetDataset, tuple[set[TargetDataset], TargetDataset | None]] = {}
   for r in (roots or []):
     try:
-      graph.update(build_load_graph(r))
+      graph.update(build_load_graph(r, resolved_nodes=resolved_nodes))
     except ExecutionGraphError:
       # Mandatory execution-contract violations must fail closed.
       raise
@@ -352,6 +353,7 @@ def resolve_execution_dependencies(td: TargetDataset) -> tuple[ExecutionDependen
   if has_input_links:
     links = td.input_links.select_related(
       "upstream_target_dataset",
+      "upstream_target_dataset__target_schema",
       "source_dataset",
     )
 
@@ -430,11 +432,18 @@ def resolve_upstream_datasets(td: TargetDataset) -> set[TargetDataset]:
   return resolve_execution_upstream_datasets(td)
 
 
-def build_load_graph(root: TargetDataset) -> dict[TargetDataset, set[TargetDataset]]:
+def build_load_graph(
+  root: TargetDataset,
+  *,
+  resolved_nodes: dict[TargetDataset, tuple[set[TargetDataset], TargetDataset | None]] | None = None,
+) -> dict[TargetDataset, set[TargetDataset]]:
   """
   Build an execution dependency graph starting from a root TargetDataset.
 
   Graph direction: dataset -> immediate upstream execution dependencies.
+
+  A multi-root caller may share successfully resolved immediate relationships
+  within one scope resolution. Each root still builds its own complete graph.
   """
   graph: dict[TargetDataset, set[TargetDataset]] = {}
   stack = [root]
@@ -445,14 +454,20 @@ def build_load_graph(root: TargetDataset) -> dict[TargetDataset, set[TargetDatas
     if td in graph:
       continue
 
-    deps = resolve_execution_upstream_datasets(td)
-    graph[td] = deps
+    if resolved_nodes is not None and td in resolved_nodes:
+      deps, hist_companion = resolved_nodes[td]
+    else:
+      deps = resolve_execution_upstream_datasets(td)
+      hist_companion = resolve_hist_companion_for_base(td)
+      if resolved_nodes is not None:
+        resolved_nodes[td] = (deps, hist_companion)
+
+    graph[td] = set(deps)
     stack.extend(deps)
 
     # Historization is part of the base dataset execution contract. A history
     # companion is a required scope member even though it is downstream of the
     # base and therefore cannot be discovered through normal upstream traversal.
-    hist_companion = resolve_hist_companion_for_base(td)
     if hist_companion is not None and hist_companion not in graph:
       stack.append(hist_companion)
 

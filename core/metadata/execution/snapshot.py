@@ -114,6 +114,7 @@ def build_execution_snapshot(
         "kind": kind,
         "attempt_no": r.get("attempt_no"),
         "status_reason": r.get("status_reason"),
+        **({"external_contract_verified": True} if r.get("external_contract_verified") is True else {}),
         "blocked_by": r.get("blocked_by"),
         "message": r.get("message"),
         # Optional perf/observability fields if present

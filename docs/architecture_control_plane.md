@@ -133,6 +133,8 @@ For the complete contract and UI workflow, see [Controlled Target Generation](co
 
 Architecture State is a deterministic snapshot of the metadata-defined platform architecture.
 
+The snapshot reads dataset columns in a single ordered prefetch, preserving active and retired column evidence. Architecture Control INFO logging reports phase timings and metadata query counts for scope resolution, state snapshot, baseline and report, review status, and execution impact. SQL execution timings exclude other ORM processing; SQL text and parameter values are not logged by these measurements.
+
 It contains:
 
 - datasets  
@@ -173,13 +175,17 @@ The load runner builds the current Architecture State during execution planning 
 
 The persisted runtime baseline represents the architecture that was successfully applied to one profile and target system. Scheduler-managed runs do not persist whatever metadata happens to be current at finalization time. They persist the immutable Planned Architecture State that was bound to the Execution Run Plan.
  
-When no recorded baseline exists, a first state can be established only through a full-scope initial deployment whose managed target was verified as empty through read-only physical discovery. A guarded recovery path exists for legacy interrupted initial deployments that completed before Planned Architecture State snapshots were introduced.
+When no recorded baseline exists, a successful local initial deployment can establish a partial Applied Architecture State. A first scoped deployment requires its usual approval and a fresh managed target. Before executing, read-only physical discovery verifies the remaining managed dataset scope as well as the selected scope; the initial record contains only successfully applied dataset contracts, not the full metadata-defined state or the discovered physical snapshot. Existing managed targets without a recorded state require recovery of the original baseline or full-scope reconciliation. Full-scope initial deployment retains its existing verified-empty-target approval exemption. Physical discovery requires sufficient target catalog visibility. A guarded recovery path exists for legacy interrupted scheduler deployments that completed before Planned Architecture State snapshots were introduced.
 
-Dry-run persistence is controlled via:
+A successful local scoped load advances the recorded Architecture State only for datasets covered by successful execution outcomes. Other datasets retain their previous baseline entries, so unapplied additions, modifications and retirements remain visible. A Calendar runtime contract is advanced only when its owning dataset is covered. Scoped semantic evidence does not establish a model or dimension contract against datasets that have not yet been applied.
 
-```bash 
-ELEVATA_PERSIST_ARCH_STATE_ON_DRY_RUN=false 
-```
+In a successful local controlled execution, metadata-only retirements are applied separately from dataset execution outcomes. The retirement selection is bound to the approved Architecture Change Report and its previous and current architecture snapshots. Only the approved removed dataset contracts and their removed semantic contracts are reconciled. A full or schema review can authorize retirement even though the retired datasets have no execution steps; other scoped loads preserve unrelated retirements. No physical DROP is generated. A direct load without a controlled retirement selection does not implicitly accept pending retirements.
+
+Dry runs never advance the applied baseline. A successful scoped load can establish a partial recorded baseline, but discovery alone never establishes an applied contract. A failed load, or a load with no applied dataset outcomes and no approved retirements, does not create an initial state. Externally ingested RAW datasets that are skipped by the runner are not counted as applied outcomes merely because ingestion was skipped. A new or changed external RAW contract requires a positive read-only catalog verification after the existing non-destructive landing provisioning path, if provisioning is enabled. The physical object must be a table with every active declared column, matching native datatype (including its exposed parameters, normalized for known native aliases) and declared nullability. Missing or ambiguous evidence blocks application; extra physical columns may remain. A verified landing is recorded separately from data ingestion, which remains skipped and externally owned. An unchanged recorded external contract is retained without repeating this contract-adoption verification. The check is triggered by additions and changes represented in the Architecture State; it does not certify external population, freshness, ongoing drift absence or data-level constraints.
+
+A prospective view `REUSE` decision requires current target-catalog evidence. A missing view with an otherwise unchanged architecture contract is scheduled for `FULL_REBUILD` using its normal view creation path (`PHYSICAL_STATE_DRIFT`). Unknown availability or a conflicting relation kind blocks reuse (`PHYSICAL_STATE_UNAVAILABLE`).
+
+The executor rechecks availability immediately before skipping a reused view. A stale REUSE decision fails instead of silently changing the bound execution plan. The availability check establishes visible view existence, not equality of the physical view definition or a data-quality guarantee.
 
 ---
 
@@ -207,7 +213,7 @@ Report scope is part of the report contract.
 
 For scoped reports, the report payload contains only changes, migration actions, policy decisions and summary counts that belong to the selected scope. The report fingerprint therefore represents the selected architecture scope.
 
-Architecture Control UI schema reviews use a broader review-key resolution than execution. They combine current active datasets in the schema with datasets from the previous Architecture State that belonged to the same schema. This keeps generated dataset retirement visible as an approvable architecture change even though the retired dataset is no longer selectable or executable.
+Architecture Control reviews resolve required execution dependencies before computing changes. Schema reviews additionally include datasets from the previous Architecture State that belonged to the selected schema. This keeps generated dataset retirement visible as an approvable architecture change even though the retired dataset is no longer selectable or executable.
 
 Dataset retirement is represented atomically:
 
@@ -344,6 +350,8 @@ Review states include approved, pending review, approval drift, blocked by polic
 
 The Architecture Control UI makes Architecture Control Plane workflows operable across controlled architecture scopes.
 
+Opening Architecture Control without a scope displays the runtime context and scope selection only. Architecture comparison, generation planning, physical baseline resolution and execution readiness are evaluated after applying a scope. Contextual links with an explicit scope open the corresponding review directly. Approval and apply redirects preserve the selected scope.
+
 It supports:
 
 - all-dataset generated-layer overview  
@@ -373,15 +381,23 @@ The UI keeps the briefing compact by showing the main reviewer signals first. De
 
 ### 🧩 7.2 Review Scope and Execution Scope
 
-Architecture review and execution intentionally resolve different dataset sets:
+Architecture Control resolves the selected roots and their required execution dependencies before building the review. The Change Report and Approval Artifact include changes within the effective execution scope. The Execution Impact Plan uses the same resolved execution datasets. Only relevant architecture changes require approval.
+
+Approval creation checks the fingerprint of the displayed report against the current report. If the report has changed, refresh and review it again before approving.
+
+Review also includes related history contracts and, for schema or full review, retired datasets. Retired datasets are not execution roots.
 
 ```text
 Schema review scope
-= current active schema datasets
-  ∪ previous-state datasets from the same schema
+= resolved active execution scope
+  ∪ related history contracts
+  ∪ previous-state datasets from the selected schema
 
 Execution scope
-= active TargetDatasets only
+= active roots + required dependencies and companions
+
+Explicit target-only execution scope
+= selected active TargetDataset only
 
 Partial Load execution scope
 = explicit active TargetDataset roots
@@ -465,7 +481,7 @@ It then provides controlled actions for architecture artifacts and execution:
 - download stored execution record JSON  
 - apply retention cleanup for older execution records
 
-Approval Artifact creation records the logged-in reviewer, the decision timestamp, and an optional review note. The artifact is stored in the configured approval artifact directory and is bound to the report fingerprint.
+Approval Artifact creation records the logged-in reviewer, the decision timestamp, and an optional review note. The UI rejects approval if the displayed report fingerprint no longer matches the current report. The artifact is stored in the configured approval artifact directory and is bound to the report fingerprint.
 
 Approval checks compare the stored Approval Artifact with the current scoped Architecture Change Report and surface the result in the UI.
 

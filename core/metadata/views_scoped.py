@@ -1349,8 +1349,12 @@ class _ScopedChildView(GenericCRUDView):
 
     if self._calendar_mutation_blocked(instance):
       return htmx_oob_warning("Calendar-managed fields cannot be toggled here.")
+    reason = self._nullable_toggle_block_reason(instance, field_name)
+    if reason:
+      return htmx_oob_warning(escape(reason))
     new_val = not current_val
     setattr(instance, field_name, new_val)
+    self._apply_source_key_toggle(instance, field_name)
 
     # Audit (updated_by, updated_at, etc.)
     user = get_current_user() or request.user
@@ -1363,7 +1367,12 @@ class _ScopedChildView(GenericCRUDView):
     parent_obj = self.get_parent_object()
     self._bind_parent_on_instance(instance, parent_obj)
 
-    instance.save()
+    try:
+      instance.save()
+    except ValidationError as exc:
+      if isinstance(instance, TargetColumn) and field_name == "nullable":
+        return htmx_oob_warning(escape(" ".join(exc.messages)))
+      raise
 
     # Return updated row so HTMX can swap it back in-place
     ctx = {

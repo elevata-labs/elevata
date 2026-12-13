@@ -267,6 +267,48 @@ class SnowflakeDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 2. Identifier rendering
   # ---------------------------------------------------------------------------
+  def _view_catalog_literal(self, value: str) -> str:
+    # Snowflake string literals also interpret backslash escapes.
+    return self.render_literal(value.replace("\\", "\\\\"))
+
+
+  def probe_view_exists(self, *, schema_name, view_name, exec_engine=None):
+    # Unquoted identifiers follow the platform's native case folding.
+    return self._probe_information_schema_view(
+      schema_name=schema_name if self.should_quote(schema_name) else schema_name.upper(),
+      view_name=view_name if self.should_quote(view_name) else view_name.upper(),
+      exec_engine=exec_engine,
+    )
+
+
+  def introspect_external_landing(self, *, schema_name, table_name, exec_engine):
+    return self._introspect_information_schema_landing(
+      schema_name=schema_name if self.should_quote(schema_name) else schema_name.upper(),
+      table_name=table_name if self.should_quote(table_name) else table_name.upper(),
+      exec_engine=exec_engine,
+    )
+
+  def external_landing_column_name_matches(self, *, expected, actual):
+    return actual == (expected if self.should_quote(expected) else expected.upper())
+
+  def _external_landing_type_signature(self, physical_type):
+    value = super()._external_landing_type_signature(physical_type)
+    if value in {"INT", "BIGINT"}:
+      return "NUMBER(38,0)"
+    if value.startswith("DECIMAL("):
+      value = "NUMBER" + value[len("DECIMAL"):]
+    if value.startswith("TEXT("):
+      value = "VARCHAR" + value[len("TEXT"):]
+    # An unparameterized VARCHAR uses Snowflake's native default width.
+    if value in {"VARCHAR", "TEXT"}:
+      return "VARCHAR(16777216)"
+    if value == "BINARY":
+      return "BINARY(8388608)"
+    if value == "TIMESTAMP_NTZ(9)":
+      return "TIMESTAMP_NTZ"
+    return {"FLOAT8": "FLOAT", "DOUBLE": "FLOAT", "DOUBLE PRECISION": "FLOAT", "TIME(9)": "TIME"}.get(value, value)
+
+
   def quote_ident(self, name: str) -> str:
     s = str(name or "")
     s = s.replace('"', '""')

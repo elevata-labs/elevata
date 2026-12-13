@@ -2423,8 +2423,14 @@ class TargetColumn(AuditFields):
     previous = None
     if self.pk:
       previous = TargetColumn.objects.filter(pk=self.pk).values(
-        "system_role", "active", "target_column_name"
+        "system_role", "active", "target_column_name", "nullable"
       ).first()
+    update_fields = kwargs.get("update_fields")
+    if (previous and previous["nullable"] is False and self.nullable
+        and (update_fields is None or "nullable" in update_fields)
+        and self.target_dataset.target_schema.short_name == "serving"):
+      from metadata.services.semantic_nullability import validate_semantic_column_nullability
+      validate_semantic_column_nullability(self)
     was_bk = bool(previous and previous["system_role"] == "business_key" and previous["active"])
     is_bk = self.system_role == "business_key" and self.active
     previous_name = previous["target_column_name"] if previous else None
@@ -2463,6 +2469,9 @@ class TargetColumn(AuditFields):
     return super().delete(*args, **kwargs)
 
   def clean(self):
+    if self.pk and self.nullable and self.target_dataset_id and self.target_dataset.target_schema.short_name == "serving":
+      from metadata.services.semantic_nullability import validate_semantic_column_nullability
+      validate_semantic_column_nullability(self)
     role = (self.system_role or "").strip()
     if role and not self.is_system_managed:
       # Curated roles are explicit declarations on existing output columns.
@@ -2859,6 +2868,11 @@ class SemanticDimensionKeyComponent(AuditFields):
     if self.dimension_id and self.target_column_id:
       if self.dimension.source_dataset_id != self.target_column.target_dataset_id:
         raise ValidationError({"target_column": "Dimension keys must belong to the Dimension Serving dataset."})
+    if self.target_column_id:
+      from metadata.services.semantic_nullability import semantic_key_nullability_issue
+      issue = semantic_key_nullability_issue(self.target_column, "Dimension key")
+      if issue:
+        raise ValidationError({"target_column": issue})
 
 
 # -------------------------------------------------------------------
@@ -2971,6 +2985,11 @@ class SemanticHierarchyLevelKeyComponent(AuditFields):
     if self.hierarchy_level_id and self.target_column_id:
       if self.target_column.target_dataset_id != self.hierarchy_level.hierarchy.dimension.source_dataset_id:
         raise ValidationError({"target_column": "Hierarchy level keys must belong to the Dimension Serving dataset."})
+    if self.target_column_id:
+      from metadata.services.semantic_nullability import semantic_key_nullability_issue
+      issue = semantic_key_nullability_issue(self.target_column, "Hierarchy level key")
+      if issue:
+        raise ValidationError({"target_column": issue})
 
 
 # -------------------------------------------------------------------
@@ -3065,6 +3084,11 @@ class SemanticRelationshipComponent(AuditFields):
       raise ValidationError({"source_column": "Select a column from this Model's Serving Fact Dataset."})
     if self.target_column_id and self.target_column.target_dataset_id != self.relationship.dimension.source_dataset_id:
       raise ValidationError({"target_column": "Select a column from this Relationship's Serving Dimension."})
+    if self.target_column_id:
+      from metadata.services.semantic_nullability import semantic_key_nullability_issue
+      issue = semantic_key_nullability_issue(self.target_column, "Dimension-side Relationship key")
+      if issue:
+        raise ValidationError({"target_column": issue})
 
 
 # -------------------------------------------------------------------

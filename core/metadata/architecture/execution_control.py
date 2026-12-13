@@ -36,6 +36,7 @@ from typing import Any, Callable, Literal
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
+from metadata.architecture.applied_state import approved_retirement_selection
 from metadata.architecture.control import (
   ArchitectureControlScope,
   build_architecture_control_context,
@@ -198,6 +199,21 @@ def execute_architecture_control_scope(
       "execution_impact_selection": impact_selection,
       "execution_outcome_collector": execution_outcome_collector,
     }
+
+  # Retirement is reviewed architecture intent, not an executable dataset.
+  report = getattr(context, "report", None)
+  if getattr(report, "migration_actions", ()):
+    try:
+      retirement = approved_retirement_selection(
+        report=report,
+        previous_state=context.baseline_resolution.previous_state,
+        current_state=context.current_state,
+        approval_id=preview.approval_id,
+      )
+    except ValueError as exc:
+      raise ArchitectureControlledExecutionError(str(exc)) from exc
+    if retirement is not None:
+      command_options["approved_retirement_selection"] = retirement
 
   merge_delete_keys = getattr(preview, "merge_delete_dataset_keys", None)
   if merge_delete_keys is not None:
@@ -440,6 +456,7 @@ def _execution_result(
       "execution_impact_selection",
       "execution_outcome_collector",
       "expected_partial_load_root_keys",
+      "approved_retirement_selection",
     }
   }
   output_lines, output_truncated = _captured_lines(stdout.getvalue())

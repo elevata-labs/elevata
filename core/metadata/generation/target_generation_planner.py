@@ -28,6 +28,8 @@ import hashlib
 import json
 from typing import Any, TYPE_CHECKING
 
+from django.db.models import Prefetch
+
 from metadata.generation import naming
 from metadata.generation.mappers import build_surrogate_key_column_draft
 from metadata.generation.target_generation_plan import (
@@ -39,6 +41,7 @@ from metadata.models import (
   TargetColumn,
   TargetColumnInput,
   TargetDataset,
+  TargetDatasetInput,
   TargetDatasetReference,
   TargetDatasetReferenceComponent,
   TargetSchema,
@@ -108,6 +111,7 @@ class TargetGenerationPlanner:
 
   def __init__(self, service: "TargetGenerationService") -> None:
     self.service = service
+    self._projection_column_cache: dict[int, list[TargetColumn]] = {}
 
   def build_schema_plan(
     self,
@@ -117,7 +121,9 @@ class TargetGenerationPlanner:
     reconcile_lifecycle: bool = False,
   ) -> TargetGenerationPlan:
     """Build one schema-scoped plan from current service semantics."""
+    self._projection_column_cache.clear()
     source_datasets = list(eligible_source_datasets)
+    self.service.validate_source_integration(source_datasets, target_schema)
     source_keys = tuple(
       self._source_dataset_key(source_dataset)
       for source_dataset in source_datasets
@@ -492,6 +498,56 @@ class TargetGenerationPlanner:
       })
     return self._sorted_inputs(inputs), upstreams
 
+  def _projection_columns(self, dataset: TargetDataset) -> list[TargetColumn]:
+    """Load columns and lineage once per dataset within a single plan."""
+    if dataset.pk not in self._projection_column_cache:
+      links = TargetColumnInput.objects.select_related(
+        "source_column", "upstream_target_column__target_dataset__target_schema",
+      ).prefetch_related(
+        Prefetch(
+          "upstream_target_column__input_links",
+          queryset=TargetColumnInput.objects.all(),
+          to_attr="_generation_fingerprint_inputs",
+        ),
+      )
+      self._projection_column_cache[dataset.pk] = list(
+        TargetColumn.objects.filter(target_dataset=dataset)
+        .select_related("target_dataset__target_schema")
+        .order_by("ordinal_position", "id")
+        .prefetch_related(Prefetch(
+          "input_links", queryset=links,
+          to_attr="_generation_fingerprint_inputs",
+        ))
+      )
+    return self._projection_column_cache[dataset.pk]
+
+  def _linked_projection_column(self, dataset, *, field, value):
+    """Resolve FK matches in memory, retaining ORM ordering for ambiguity."""
+    columns = self._projection_columns(dataset)
+    if all(hasattr(column, "_generation_fingerprint_inputs") for column in columns):
+      matches = [
+        column for column in columns
+        if any(
+          getattr(link, field) == value
+          for link in column._generation_fingerprint_inputs
+        )
+      ]
+      if len(matches) <= 1:
+        return matches[0] if matches else None
+    return (
+      TargetColumn.objects.filter(
+        target_dataset=dataset, **{f"input_links__{field}": value},
+      ).distinct().first()
+    )
+
+  def _projection_column_instance(self, column):
+    if column is None:
+      return None
+    columns = self._projection_column_cache.get(column.target_dataset_id)
+    if columns is None:
+      columns = self._projection_columns(column.target_dataset)
+    return next((item for item in columns if item.pk == column.pk), column)
+
   def _project_base_columns(
     self,
     *,
@@ -504,11 +560,7 @@ class TargetGenerationPlanner:
     upstream_stage_dataset: TargetDataset | None,
   ) -> list[_ColumnProjection]:
     current_columns = (
-      list(
-        TargetColumn.objects
-        .filter(target_dataset=current_dataset)
-        .order_by("ordinal_position", "id")
-      )
+      self._projection_columns(current_dataset)
       if current_dataset is not None
       else []
     )
@@ -617,14 +669,9 @@ class TargetGenerationPlanner:
       and source_column_id
       and upstream_raw_dataset is not None
     ):
-      return (
-        TargetColumn.objects
-        .filter(
-          target_dataset=upstream_raw_dataset,
-          input_links__source_column_id=source_column_id,
-        )
-        .distinct()
-        .first()
+      return self._linked_projection_column(
+        upstream_raw_dataset, field="source_column_id",
+        value=source_column_id,
       )
 
     if (
@@ -632,14 +679,9 @@ class TargetGenerationPlanner:
       and source_column_id
       and upstream_stage_dataset is not None
     ):
-      upstream_column = (
-        TargetColumn.objects
-        .filter(
-          target_dataset=upstream_stage_dataset,
-          input_links__source_column_id=source_column_id,
-        )
-        .distinct()
-        .first()
+      upstream_column = self._linked_projection_column(
+        upstream_stage_dataset, field="source_column_id",
+        value=source_column_id,
       )
       if upstream_column is not None:
         return upstream_column
@@ -654,14 +696,9 @@ class TargetGenerationPlanner:
         .first()
       )
       if raw_column is not None:
-        upstream_column = (
-          TargetColumn.objects
-          .filter(
-            target_dataset=upstream_stage_dataset,
-            input_links__upstream_target_column=raw_column,
-          )
-          .distinct()
-          .first()
+        upstream_column = self._linked_projection_column(
+          upstream_stage_dataset, field="upstream_target_column_id",
+          value=raw_column.pk,
         )
         if upstream_column is not None:
           return upstream_column
@@ -670,11 +707,11 @@ class TargetGenerationPlanner:
       target_schema.short_name == "rawcore"
       and upstream_stage_dataset is not None
     ):
-      return TargetColumn.objects.filter(
+      return self._projection_column_instance(TargetColumn.objects.filter(
         target_dataset=upstream_stage_dataset,
         target_column_name=col_draft.target_column_name,
         active=True,
-      ).first()
+      ).first())
 
     return None
 
@@ -693,24 +730,14 @@ class TargetGenerationPlanner:
     current = None
 
     if target_schema.short_name == "rawcore" and upstream_column is not None:
-      current = (
-        TargetColumn.objects
-        .filter(
-          target_dataset=current_dataset,
-          input_links__upstream_target_column=upstream_column,
-        )
-        .distinct()
-        .first()
+      current = self._linked_projection_column(
+        current_dataset, field="upstream_target_column_id",
+        value=upstream_column.pk,
       )
     elif source_column_id:
-      current = (
-        TargetColumn.objects
-        .filter(
-          target_dataset=current_dataset,
-          input_links__source_column_id=source_column_id,
-        )
-        .distinct()
-        .first()
+      current = self._linked_projection_column(
+        current_dataset, field="source_column_id",
+        value=source_column_id,
       )
 
     role = (getattr(col_draft, "system_role", "") or "").strip()
@@ -732,7 +759,7 @@ class TargetGenerationPlanner:
         target_dataset=current_dataset,
         target_column_name=col_draft.target_column_name,
       ).first()
-    return current
+    return self._projection_column_instance(current)
 
   def _desired_generated_column_state(
     self,
@@ -896,10 +923,7 @@ class TargetGenerationPlanner:
       default=0,
     )
 
-    for offset, spec in enumerate(
-      self.service._tech_specs_for_layer(layer),
-      start=1,
-    ):
+    for spec in self.service._tech_specs_for_layer(layer):
       projection = next(
         (
           item
@@ -912,13 +936,15 @@ class TargetGenerationPlanner:
         continue
 
       if projection is None:
+        # Match apply: only a newly appended column consumes an ordinal.
+        max_ordinal += 1
         projection = _ColumnProjection(
           object_key=(
             f"{dataset_key}:column:system_role:{spec['system_role']}"
           ),
           state={
             "target_column_name": spec["name"],
-            "ordinal_position": max_ordinal + offset,
+            "ordinal_position": max_ordinal,
             "datatype": spec["datatype"],
             "max_length": spec.get("max_length"),
             "decimal_precision": None,
@@ -1171,11 +1197,7 @@ class TargetGenerationPlanner:
     target_schema,
   ) -> list[_ColumnProjection]:
     current_columns = (
-      list(
-        TargetColumn.objects
-        .filter(target_dataset=current_hist)
-        .order_by("ordinal_position", "id")
-      )
+      self._projection_columns(current_hist)
       if current_hist is not None
       else []
     )
@@ -1877,10 +1899,12 @@ class TargetGenerationPlanner:
       return []
 
     inputs = []
-    for item in dataset.input_links.select_related(
-      "source_dataset",
-      "upstream_target_dataset__target_schema",
-    ).all():
+    links = getattr(dataset, "_generation_fingerprint_inputs", None)
+    if links is None:
+      links = dataset.input_links.select_related(
+        "source_dataset", "upstream_target_dataset__target_schema",
+      ).all()
+    for item in links:
       if item.source_dataset_id:
         inputs.append({
           "kind": "source_dataset",
@@ -1907,10 +1931,12 @@ class TargetGenerationPlanner:
       return []
 
     inputs = []
-    for item in column.input_links.select_related(
-      "source_column",
-      "upstream_target_column__target_dataset__target_schema",
-    ).all():
+    links = getattr(column, "_generation_fingerprint_inputs", None)
+    if links is None:
+      links = column.input_links.select_related(
+        "source_column", "upstream_target_column__target_dataset__target_schema",
+      ).all()
+    for item in links:
       common = {
         "portable_expression": item.portable_expression,
         "ordinal_position": item.ordinal_position,
@@ -1982,9 +2008,16 @@ class TargetGenerationPlanner:
     role = (column.system_role or "").strip()
     if role in _UNIQUE_SYSTEM_ROLES:
       return f"system_role:{role}"
-    source_input = column.input_links.filter(
-      source_column__isnull=False
-    ).order_by("id").first()
+    links = getattr(column, "_generation_fingerprint_inputs", None)
+    if links is None:
+      source_input = column.input_links.filter(
+        source_column__isnull=False
+      ).order_by("id").first()
+    else:
+      source_input = min(
+        (item for item in links if item.source_column_id is not None),
+        key=lambda item: item.pk, default=None,
+      )
     if source_input is not None:
       return self._source_column_key(source_input.source_column_id)
     if column.lineage_key:
@@ -2251,6 +2284,33 @@ class TargetGenerationPlanner:
       "columns": columns,
     }
 
+  def _fingerprint_datasets(self, schemas):
+    """Fetch the fingerprint graph in batches, scoped to this read only."""
+    column_links = TargetColumnInput.objects.select_related(
+      "source_column", "upstream_target_column__target_dataset__target_schema",
+    ).prefetch_related(
+      Prefetch(
+        "upstream_target_column__input_links",
+        queryset=TargetColumnInput.objects.all(),
+        to_attr="_generation_fingerprint_inputs",
+      ),
+    )
+    columns = TargetColumn.objects.order_by("ordinal_position", "id").prefetch_related(
+      Prefetch("input_links", queryset=column_links, to_attr="_generation_fingerprint_inputs"),
+    )
+    dataset_links = TargetDatasetInput.objects.select_related(
+      "source_dataset", "upstream_target_dataset__target_schema",
+    )
+    return list(
+      TargetDataset.objects.filter(target_schema__in=schemas)
+      .select_related("target_schema", "incremental_source")
+      .order_by("target_schema__short_name", "target_dataset_name", "id")
+      .prefetch_related(
+        Prefetch("target_columns", queryset=columns, to_attr="_generation_fingerprint_columns"),
+        Prefetch("input_links", queryset=dataset_links, to_attr="_generation_fingerprint_inputs"),
+      )
+    )
+
   def _target_metadata_fingerprint(
     self,
     *,
@@ -2267,23 +2327,16 @@ class TargetGenerationPlanner:
       .filter(short_name__in=schema_short_names)
       .order_by("short_name", "id")
     )
-    datasets = list(
-      TargetDataset.objects
-      .filter(target_schema__in=schemas)
-      .select_related(
-        "target_schema",
-        "incremental_source",
-      )
-      .order_by("target_schema__short_name", "target_dataset_name", "id")
-    )
+    datasets = self._fingerprint_datasets(schemas)
 
     dataset_payloads = []
     for dataset in datasets:
-      columns = list(
-        TargetColumn.objects
-        .filter(target_dataset=dataset)
-        .order_by("ordinal_position", "id")
-      )
+      columns = getattr(dataset, "_generation_fingerprint_columns", None)
+      if columns is None:
+        columns = list(
+          TargetColumn.objects.filter(target_dataset=dataset)
+          .order_by("ordinal_position", "id")
+        )
       dataset_payloads.append({
         "dataset_id": dataset.pk,
         "state": self._dataset_state(dataset),

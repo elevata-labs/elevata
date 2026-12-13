@@ -79,7 +79,7 @@ This is important because an unchanged result confirms that the source was check
 
 If primary key columns are detected, the review shows them explicitly.
 
-When auto-integrate PK is enabled, detected primary key columns are marked for integration by the existing import behavior.
+When auto-integrate PK is enabled, detected primary key columns are marked for integration by the existing import behavior. A physical source primary key is not a prerequisite for metadata generation; the modeler can declare natural/business key components in Source Columns. Generated identity requirements still apply before execution. See [Controlled Target Generation](controlled_target_generation.md).
 
 ### 🧩 4.2 Needs Review
 

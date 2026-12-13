@@ -37,6 +37,7 @@ from metadata.services.calendar_contracts import (
   resolve_calendar_source, validate_calendar_dimension, validate_calendar_hierarchy,
   validate_calendar_relationship,
 )
+from metadata.services.semantic_nullability import semantic_key_nullability_issue
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,10 @@ def _check_dimension(builder, dimension):
     builder.add('DIMENSION_KEY_EMPTY', dimension,
       'Dimension has no declared key.', 'Select one or more Serving key columns.')
   for key in keys:
+    issue = semantic_key_nullability_issue(key.target_column, "Dimension key")
+    if issue:
+      builder.add('DIMENSION_KEY_NULLABLE', dimension, issue,
+        'Choose a non-nullable key or establish the non-null contract upstream.')
     if key.target_column.target_dataset_id != dimension.source_dataset_id or not key.target_column.active:
       builder.add('DIMENSION_KEY_SOURCE', dimension,
         'Dimension key contains a column outside its active Serving dataset.',
@@ -138,6 +143,10 @@ def _check_dimension(builder, dimension):
         builder.add('HIERARCHY_KEY_EMPTY', level,
           'Hierarchy level has no key.', 'Choose one or more level key columns.')
       for component in components:
+        issue = semantic_key_nullability_issue(component.target_column, "Hierarchy level key")
+        if issue:
+          builder.add('HIERARCHY_KEY_NULLABLE', level, issue,
+            'Choose a non-nullable level key or establish the non-null contract upstream.')
         if (component.target_column.target_dataset_id != dimension.source_dataset_id or
             not component.target_column.active):
           builder.add('HIERARCHY_KEY_SOURCE', level,

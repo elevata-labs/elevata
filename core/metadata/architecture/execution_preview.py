@@ -61,6 +61,10 @@ class ArchitectureExecutionPreviewError(ValueError):
   """
 
 
+class ArchitectureExecutionEmptyScopeError(ArchitectureExecutionPreviewError):
+  """No active execution roots remain in the selected scope."""
+
+
 @dataclass(frozen=True)
 class ArchitectureExecutionScopeResolution:
   """
@@ -226,13 +230,16 @@ def build_architecture_execution_preview(
   """
   Build an Architecture Control execution preview for the selected scope.
   """
-  context = control_context or build_architecture_control_context(scope)
   resolved_execution_scope = (
     execution_scope_resolution
     or resolve_architecture_execution_scope(
       scope,
       no_deps=no_deps,
     )
+  )
+  context = control_context or build_architecture_control_context(
+    scope, execution_dataset_keys=resolved_execution_scope.execution_dataset_keys,
+    dependency_mode=resolved_execution_scope.dependency_mode,
   )
   roots = list(resolved_execution_scope.roots)
   execution_order = list(resolved_execution_scope.execution_order)
@@ -504,7 +511,7 @@ def _resolve_execution_roots(
     )
 
   if not roots:
-    raise ArchitectureExecutionPreviewError(
+    raise ArchitectureExecutionEmptyScopeError(
       "No active TargetDatasets match the selected Architecture Control scope."
     )
 

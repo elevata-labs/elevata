@@ -61,7 +61,9 @@ Contact: <https://github.com/elevata-labs/elevata>.
             profile and target system.
           </p>
         </div>
-        {% if state_baseline_exists %}
+        {% if not scope_selected %}
+          <span class="badge text-bg-secondary">Baseline not evaluated</span>
+        {% elif state_baseline_exists %}
           <span class="badge text-bg-success">Recorded baseline available</span>
         {% elif baseline_resolution and baseline_resolution.is_initial_deployment %}
           <span class="badge text-bg-success">Verified initial deployment</span>
@@ -127,7 +129,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
             </div>
           {% endif %}
         </div>
-      {% elif not state_baseline_exists %}
+      {% elif scope_selected and not state_baseline_exists %}
         <div class="alert alert-warning small mb-0 mt-3">
           <div class="fw-semibold">Architecture baseline missing for this runtime context.</div>
           <div class="mt-1">
@@ -151,7 +153,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
         </p>
       </div>
       <span class="badge text-bg-secondary">
-        {{ scope_mode }}
+        {{ scope_mode|default:"No scope selected" }}
       </span>
     </div>
 
@@ -165,7 +167,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
           <label for="scope-mode" class="form-label small fw-semibold">
             Scope type
           </label>
-          <select id="scope-mode" name="scope_mode" class="form-select form-select-sm" style="max-width: none;">
+          <select id="scope-mode" name="scope_mode" required class="form-select form-select-sm" style="max-width: none;">
+            <option value="" {% if not scope_selected %}selected{% endif %}>— select scope —</option>
             <option value="all" {% if scope_mode == "all" %}selected{% endif %}>
               All datasets
             </option>
@@ -234,7 +237,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
         </div>
 
         <div class="col-lg-2">
-          <button type="submit" class="btn btn-sm btn-primary w-100">
+          <button id="architecture-control-scope-button" type="submit" {% if not scope_selected %}disabled{% endif %} class="btn btn-sm btn-primary w-100">
             <i class="bi bi-shield-check"></i>
             Apply scope
           </button>
@@ -275,7 +278,14 @@ Contact: <https://github.com/elevata-labs/elevata>.
   </div>
 </div>
 
-{% include "metadata/partials/_target_generation_control.html" %}
+{% if not scope_selected %}
+  <div class="alert alert-info">
+    <div class="fw-semibold">Select a scope to begin.</div>
+    <div class="small mt-1">Architecture changes, target generation requirements and execution readiness will be evaluated for the selected scope.</div>
+  </div>
+{% else %}
+  {% include "metadata/partials/_target_generation_control.html" %}
+{% endif %}
 
 {% if error_message %}
   <div class="alert alert-danger">
@@ -1274,6 +1284,9 @@ Contact: <https://github.com/elevata-labs/elevata>.
           class="d-inline"
         >
           {% csrf_token %}
+          {% if execution_no_deps %}
+            <input type="hidden" name="execution_no_deps" value="1">
+          {% endif %}
           <input type="hidden" name="scope_mode" value="{{ scope_mode }}">
           {% if selected_schema_short %}
             <input type="hidden" name="schema_short" value="{{ selected_schema_short }}">
@@ -1319,6 +1332,10 @@ Contact: <https://github.com/elevata-labs/elevata>.
           class="border-top pt-3 mt-3"
         >
           {% csrf_token %}
+          {% if execution_no_deps %}
+            <input type="hidden" name="execution_no_deps" value="1">
+          {% endif %}
+          <input type="hidden" name="report_fingerprint" value="{{ review_status.report_fingerprint }}">
           <input type="hidden" name="scope_mode" value="{{ scope_mode }}">
           {% if selected_schema_short %}
             <input type="hidden" name="schema_short" value="{{ selected_schema_short }}">
@@ -1393,157 +1410,59 @@ Contact: <https://github.com/elevata-labs/elevata>.
     const partialLoadSelect = document.getElementById("partial-load-name");
     const executionNoDeps = document.getElementById("execution-no-deps");
 
+    const scopeButton = document.getElementById("architecture-control-scope-button");
     const selectedTargetSchema = () => {
-      if (!targetDatasetSelect || !targetDatasetSelect.value) {
-        return "";
-      }
-
-      const selectedOption = targetDatasetSelect.options[targetDatasetSelect.selectedIndex];
-      return selectedOption.dataset.schemaShort || "";
+      if (!targetDatasetSelect.value) return "";
+      return targetDatasetSelect.options[targetDatasetSelect.selectedIndex].dataset.schemaShort || "";
     };
-
+    const validScope = () => {
+      switch (scopeMode.value) {
+        case "all": return true;
+        case "schema": return Boolean(schemaSelect.value);
+        case "target_dataset": return Boolean(targetDatasetSelect.value);
+        case "partial_load": return Boolean(partialLoadSelect.value);
+        default: return false;
+      }
+    };
     const syncScopeControls = () => {
-      if (!scopeMode || !schemaSelect || !targetDatasetSelect || !partialLoadSelect) {
-        return;
+      const mode = scopeMode.value;
+      if (mode !== "target_dataset") targetDatasetSelect.value = "";
+      if (mode !== "partial_load") partialLoadSelect.value = "";
+      if (mode === "target_dataset") schemaSelect.value = selectedTargetSchema();
+      else if (mode !== "schema") schemaSelect.value = "";
+      schemaSelect.disabled = mode !== "schema";
+      targetDatasetSelect.disabled = mode !== "target_dataset";
+      partialLoadSelect.disabled = mode !== "partial_load";
+      schemaSelect.required = mode === "schema";
+      targetDatasetSelect.required = mode === "target_dataset";
+      partialLoadSelect.required = mode === "partial_load";
+      if (executionNoDeps) {
+        executionNoDeps.disabled = mode !== "target_dataset" || !targetDatasetSelect.value;
+        if (executionNoDeps.disabled) executionNoDeps.checked = false;
       }
-
-      if (scopeMode.value === "all") {
-        schemaSelect.value = "";
-        targetDatasetSelect.value = "";
-        partialLoadSelect.value = "";
-        schemaSelect.disabled = true;
-        targetDatasetSelect.disabled = true;
-        partialLoadSelect.disabled = true;
-        if (executionNoDeps) {
-          executionNoDeps.checked = false;
-          executionNoDeps.disabled = true;
-        }
-        return;
-      }
-
-      if (scopeMode.value === "schema") {
-        targetDatasetSelect.value = "";
-        partialLoadSelect.value = "";
-        schemaSelect.disabled = false;
-        targetDatasetSelect.disabled = true;
-        partialLoadSelect.disabled = true;
-        if (executionNoDeps) {
-          executionNoDeps.checked = false;
-          executionNoDeps.disabled = true;
-        }
-        return;
-      }
-
-      if (scopeMode.value === "target_dataset") {
-        partialLoadSelect.value = "";
-        targetDatasetSelect.disabled = false;
-        partialLoadSelect.disabled = true;
-        const schemaShort = selectedTargetSchema();
-        if (schemaShort) {
-          schemaSelect.value = schemaShort;
-        }
-        schemaSelect.disabled = true;
-        if (executionNoDeps) {
-          executionNoDeps.disabled = !targetDatasetSelect.value;
-        }
-        return;
-      }
-
-      if (scopeMode.value === "partial_load") {
-        schemaSelect.value = "";
-        targetDatasetSelect.value = "";
-        schemaSelect.disabled = true;
-        targetDatasetSelect.disabled = true;
-        partialLoadSelect.disabled = false;
-        if (executionNoDeps) {
-          executionNoDeps.checked = false;
-          executionNoDeps.disabled = true;
-        }
-      }
+      scopeButton.disabled = !validScope();
     };
-
-    if (scopeMode) {
-      scopeMode.addEventListener("change", () => {
+    if (scopeForm && scopeButton && scopeMode && schemaSelect && targetDatasetSelect && partialLoadSelect) {
+      const originalLabel = scopeButton.innerHTML;
+      for (const control of [scopeMode, schemaSelect, targetDatasetSelect, partialLoadSelect]) {
+        control.addEventListener("change", syncScopeControls);
+      }
+      scopeForm.addEventListener("submit", (event) => {
+        if (!validScope() || scopeForm.getAttribute("aria-busy") === "true") {
+          event.preventDefault();
+          return;
+        }
+        scopeButton.disabled = true;
+        scopeButton.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span> Applying scope…';
+        scopeForm.setAttribute("aria-busy", "true");
+      });
+      window.addEventListener("pageshow", () => {
+        scopeButton.innerHTML = originalLabel;
+        scopeForm.removeAttribute("aria-busy");
         syncScopeControls();
       });
+      syncScopeControls();
     }
-
-    if (targetDatasetSelect && scopeMode) {
-      targetDatasetSelect.addEventListener("change", () => {
-        if (targetDatasetSelect.value) {
-          scopeMode.value = "target_dataset";
-        } else if (schemaSelect && schemaSelect.value) {
-          scopeMode.value = "schema";
-        } else {
-          scopeMode.value = "all";
-        }
-        syncScopeControls();
-      });
-    }
-
-    if (schemaSelect && scopeMode) {
-      schemaSelect.addEventListener("change", () => {
-        if (schemaSelect.value) {
-          scopeMode.value = "schema";
-        } else {
-          scopeMode.value = "all";
-        }
-        syncScopeControls();
-      });
-    }
-
-    if (partialLoadSelect && scopeMode) {
-      partialLoadSelect.addEventListener("change", () => {
-        scopeMode.value = partialLoadSelect.value ? "partial_load" : "all";
-        syncScopeControls();
-      });
-    }
-
-    if (scopeForm && scopeMode && schemaSelect && targetDatasetSelect && partialLoadSelect) {
-      scopeForm.addEventListener("submit", () => {
-        schemaSelect.disabled = false;
-        targetDatasetSelect.disabled = false;
-        partialLoadSelect.disabled = false;
-        if (executionNoDeps) {
-          executionNoDeps.disabled = false;
-        }
-
-        if (scopeMode.value === "all") {
-          schemaSelect.value = "";
-          targetDatasetSelect.value = "";
-          partialLoadSelect.value = "";
-          if (executionNoDeps) {
-            executionNoDeps.checked = false;
-          }
-        }
-
-        if (scopeMode.value === "schema") {
-          targetDatasetSelect.value = "";
-          partialLoadSelect.value = "";
-          if (executionNoDeps) {
-            executionNoDeps.checked = false;
-          }
-        }
-
-        if (scopeMode.value === "target_dataset") {
-          partialLoadSelect.value = "";
-          const schemaShort = selectedTargetSchema();
-          if (schemaShort) {
-            schemaSelect.value = schemaShort;
-          }
-        }
-
-        if (scopeMode.value === "partial_load") {
-          schemaSelect.value = "";
-          targetDatasetSelect.value = "";
-          if (executionNoDeps) {
-            executionNoDeps.checked = false;
-          }
-        }
-      });
-    }
-
-    syncScopeControls();
 
     const executeForm = document.getElementById("architecture-control-execute-form");
     const executeButton = document.getElementById("architecture-control-execute-button");

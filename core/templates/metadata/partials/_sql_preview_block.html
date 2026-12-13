@@ -26,7 +26,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
     <pre class="mb-0" style="white-space: pre-wrap;">{{ sql }}</pre>
   </div>
 {% else %}
-  <div class="alert alert-danger py-1 px-2 mb-0 small">
+  <div class="alert {% if readiness_notice %}alert-warning{% else %}alert-danger{% endif %} py-1 px-2 mb-0 small">
     {{ prefix|default:"SQL preview"|escape }}: {{ message|escape }}
   </div>
 {% endif %}

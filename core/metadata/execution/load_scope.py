@@ -92,9 +92,10 @@ def resolve_partial_load_scope(
   _validate_partial_load_roots(partial_load_obj, roots)
 
   graph: dict[TargetDataset, set[TargetDataset]] = {}
+  resolved_nodes: dict[TargetDataset, tuple[set[TargetDataset], TargetDataset | None]] = {}
   for root in roots:
     try:
-      root_graph = build_load_graph(root)
+      root_graph = build_load_graph(root, resolved_nodes=resolved_nodes)
     except Exception as exc:
       raise LoadScopeError(
         "Partial Load execution scope could not be resolved for root "

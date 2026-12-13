@@ -14,6 +14,10 @@ A Relationship connects the model's Fact Dataset to a Dimension by explicit key 
 
 A semantic Relationship does not create or enforce a physical foreign key, execute a join, or prove uniqueness. Cardinality and key integrity remain part of the underlying data contract.
 
+Dimension keys, hierarchy level keys (including every component of a composite key), and Dimension-side Relationship keys must be declared NOT NULL in Serving. Descriptive attributes, separate labels, Metric source values and Fact-side Relationship fields may be nullable. The semantic authoring and publication validators enforce the key prerequisite; referenced Serving keys cannot be changed to nullable in the column editor. A compatible upstream change does not become invalid merely because an unchanged nullable Serving attribute is used in the Semantic Layer.
+
+Establish any required non-null result in the appropriate transformation layer and declare its contract explicitly. The author chooses the meaning of any replacement value. elevata does not invent missing members or prove arbitrary expressions NULL-free. A declared non-null field is not proof of actual member uniqueness or a physical constraint on a View.
+
 ## 🔧 3. Calendar Definitions and Hierarchies
 
 A Calendar Definition owns a generated Bizcore table. Its Serving view publishes the Calendar through ordinary dataset and column lineage. The definition controls the generated date range, retention and optional fiscal configuration.
@@ -78,7 +82,65 @@ The catalog validates model Grain, Dimension keys and attributes, Relationships,
 
 The authoring contract defines references, aggregation choices, analytical axes, period intent and presentation. The [Semantic Evaluation Contract](semantic_evaluation_contract.md) specifies the required interpretation for supported consumer evaluations, including NULL handling, missing observations, safe division and context resolution. The catalog itself does not execute these evaluations. A valid catalog entry is not a guarantee of consumer support or evaluated results. These distinctions also apply to examples in this document.
 
-## 🔧 7. Related documents
+## 🔧 7. Consumer metadata contract
+
+The internal consumer contract service builds a versioned, JSON-compatible representation of a Semantic Model after canonical publication validation. It includes Serving bindings, Grain, Dimensions, Relationships, hierarchies, Calendar definitions, Metrics, expression nodes, evaluation and time contexts, aggregation overrides and effective presentation. Expression operands retain their declared positions; numeric literals are represented as decimal strings to preserve precision.
+
+Semantic entities use their Logical Keys. Serving dataset and field references use the existing Promotion identity resolver, including its name-based fallbacks. Physical schema and dataset names are separate from logical identity. The contract does not contain connection credentials or execute queries. It is an internal service, not an authenticated public endpoint, a consistent-read snapshot guarantee or a consumer capability certification.
+
+## 🔧 8. TMDL model export
+
+The local management command `elevata_export_tmdl` generates a model definition in Tabular Model Definition Language (TMDL), a model language defined by Microsoft, from a validated consumer contract. The artifact is intended for use in compatible analytical environments, such as a new Microsoft Power BI Desktop report. Model import, data access, analytical execution and visualization remain the responsibility of the consuming platform.
+
+It requires a trusted local operator, a Semantic Model Logical Key and explicit SQL Server and database names. Credentials remain in Power BI. The command creates a new file and does not overwrite existing files.
+
+```powershell
+python core/manage.py elevata_export_tmdl --model-key <uuid> --server <server> --database <database> --output model.tmdl
+```
+
+### 🧩 Supported models
+
+The exporter supports one Serving Fact Dataset and optional Serving Dimensions connected by single-key n:1 Relationships. Each Relationship Role receives its own native table, named after the analytical role, even when multiple roles use the same Serving view. The generated relationship filters from the Dimension to the Fact.
+
+All active Serving fields are imported, including the declared dimension keys, labels and attributes. Label and attribute classifications are not separate native presentation properties. Composite Relationship keys and other cardinalities are rejected. Calendar roles require a qualified single daily key and a typed hierarchy. Physical key uniqueness, matching values, text comparison semantics and unmatched-member behavior must be verified in the consuming platform. Independent role tables may increase import storage.
+
+SUM and COUNT Base Metrics are supported on qualified fields. Unsupported expressions, aggregation overrides, units and presentation formats are rejected rather than silently omitted. Integer, decimal and percentage display formats are supported.
+
+### 🧩 Custom hierarchies
+
+Custom hierarchies are exported as native Tabular hierarchies on each Relationship Role table. The declared detail-to-coarse path is reversed for native coarse-to-detail drill-down. Hierarchy and level names retain their declared meaning.
+
+Each level must have one supported key field (string, integer, bigint or date). Its optional label must be the same field as its key. Composite level keys and distinct labels are rejected rather than replacing the analytical identity with a display value.
+
+The exporter does not establish physical functional dependencies, member uniqueness or custom business sorting. Verify the hierarchy path and grouped results in the consuming platform.
+
+### 🧩 Calendar hierarchies
+
+Validated Gregorian, ISO Week and enabled Fiscal hierarchies are represented as native hierarchies on each Calendar Role table. Each level uses its declared single period key, not an inferred date hierarchy or a month name. Date or Calendar Code is supported as the daily key, with a matching Fact field type.
+
+The generated Calendar supplies year-qualified, zero-padded month and week keys and year-qualified quarter keys. Their ascending natural order is chronological. Visual sorting remains a consumer responsibility; no custom sort or distinct label mapping is generated.
+
+Order Date and Shipment Date can reference the same Serving Calendar independently. Each role receives its own table, hierarchy paths and active relationship. Calendar coverage, daily key uniqueness and matched Fact dates require physical verification.
+
+This export provides hierarchy navigation, not native date-table certification or time-context evaluation. Metrics with Time Contexts remain unsupported.
+
+### 🧩 Datatypes and precision
+
+Integer, string, Boolean, date and bounded fixed-point decimal fields are supported for import. SUM is restricted to numeric fields and COUNT excludes string fields.
+
+Decimal fields require scale at most four and at most fifteen integer digits. Fields with fifteen integer digits have a declared range exceeding the native fixed-decimal range (-922337203685477.5808 to 922337203685477.5807); the command reports this limitation. Actual values must fit that range.
+
+The exporter requests native fixed-decimal conversion without a floating-point fallback or explicit rounding policy. Physical import precision, overflow behavior and aggregate range safety are not established by metadata compatibility and must be verified in the consuming platform.
+
+### 🧩 Model import and execution boundary
+
+In Microsoft Power BI Desktop, disable Auto date/time for the current file before applying the script in the TMDL view of a **new empty report**. Configure credentials and refresh. The script uses native Import mode and reads the declared Serving views.
+
+The export is not a synchronization mechanism for existing reports. Use only a database identity authorized for the exported fields; the export does not implement row-level security or propagate source security into the imported copy.
+
+Run the command while metadata is not being edited. Verify data refresh and actual analytical results in the consuming platform. Model validity does not establish physical data readiness or numerical range safety.
+
+## 🔧 9. Related documents
 
 - [Semantic Evaluation Contract](semantic_evaluation_contract.md)  
 - [Bizcore - Business Semantics by Design](bizcore.md)  

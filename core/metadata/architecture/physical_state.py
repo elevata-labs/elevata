@@ -212,6 +212,171 @@ def resolve_architecture_baseline(
   )
 
 
+def verify_initial_scoped_baseline(
+  *,
+  baseline: ArchitectureBaselineResolution,
+  current_state: ArchitectureState,
+  relevant_dataset_keys: set[str],
+  artifact_context: ArchitectureArtifactContext | None = None,
+  profile: Any | None = None,
+  target_system: Any | None = None,
+  dialect: Any | None = None,
+) -> None:
+  """Verify a fresh managed target before recording its first partial state.
+
+  The scoped report's discovery is reused; only its complement is inspected.
+  This is an execute-mode bootstrap guard, not an approval exemption or a
+  regular Architecture Control read-path operation.
+  """
+  if not baseline.is_discovered or not baseline.can_execute or baseline.previous_state is None:
+    raise PhysicalArchitectureDiscoveryError("A first scoped Architecture State requires physical discovery.")
+  if baseline.state_file is not None and baseline.state_file.exists():
+    raise PhysicalArchitectureDiscoveryError(
+      "The Architecture State file already exists but was not resolved as a recorded baseline. "
+      "Recover the recorded state or refresh Architecture Control before executing."
+    )
+  all_keys = set(current_state.datasets_by_key)
+  if not relevant_dataset_keys or not relevant_dataset_keys <= all_keys:
+    raise PhysicalArchitectureDiscoveryError("The initial scoped execution contains an invalid dataset scope.")
+
+  existing_keys = set(baseline.previous_state.datasets_by_key)
+  if not existing_keys:
+    remaining_keys = all_keys - relevant_dataset_keys
+    if remaining_keys:
+      discovery = discover_physical_architecture_state(
+        current_state=current_state,
+        artifact_context=artifact_context,
+        relevant_dataset_keys=remaining_keys,
+        profile=profile,
+        target_system=target_system,
+        dialect=dialect,
+      )
+      existing_keys = set(discovery.state.datasets_by_key)
+  if existing_keys:
+    raise PhysicalArchitectureDiscoveryError(
+      "A first scoped Architecture State requires an empty managed target. "
+      "Existing managed datasets were discovered: " + ", ".join(sorted(existing_keys))
+      + ". Recover the recorded baseline or use full-scope controlled reconciliation."
+    )
+
+
+def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> None:
+  """Prove the declared active RAW landing structure without reading its data.
+
+  Ordinary baseline discovery can normalize absent information to desired
+  metadata. Adoption needs positive catalog evidence instead. Extra columns
+  are allowed (retired/unintegrated fields can be retained physically).
+  """
+  schema = getattr(target_dataset, "target_schema", None)
+  schema_name = getattr(schema, "schema_name", None)
+  name = getattr(target_dataset, "target_dataset_name", None)
+  key = f"{getattr(schema, 'short_name', '?')}.{name}"
+  if getattr(schema, "short_name", None) != "raw" or not schema_name or not name:
+    raise PhysicalArchitectureDiscoveryError(f"Invalid external RAW landing contract: {key}.")
+  if getattr(target_dataset, "effective_materialization_type", None) != "table":
+    raise PhysicalArchitectureDiscoveryError(f"External RAW landing {key} must be a table.")
+  try:
+    physical = dialect.introspect_external_landing(
+      schema_name=schema_name, table_name=name, exec_engine=exec_engine,
+    )
+  except Exception as exc:
+    raise PhysicalArchitectureDiscoveryError(
+      f"External RAW landing {key}: catalog verification failed: {exc}"
+    ) from exc
+  if not isinstance(physical, dict) or physical.get("table_exists") is not True:
+    raise PhysicalArchitectureDiscoveryError(
+      f"External RAW landing {key}: physical table unavailable or existence unverified."
+    )
+  if not dialect.external_landing_is_table(physical.get("physical_object_type")):
+    raise PhysicalArchitectureDiscoveryError(
+      f"External RAW landing {key}: physical table kind unverified or incompatible."
+    )
+  actual = physical.get("actual_cols_by_norm_name") or {}
+  desired = list(dialect.get_effective_target_columns(target_dataset))
+  if not desired:
+    raise PhysicalArchitectureDiscoveryError(f"External RAW landing {key}: no active target columns.")
+  errors = []
+  seen = set()
+  for col in desired:
+    col_name = col.target_column_name
+    normalized = _norm_name(col_name)
+    if normalized in seen:
+      errors.append(f"{col_name}: ambiguous target column name")
+      continue
+    seen.add(normalized)
+    actual_col = actual.get(normalized)
+    if not isinstance(actual_col, dict):
+      errors.append(f"{col_name}: missing physical column")
+      continue
+    if not dialect.external_landing_column_name_matches(
+      expected=col_name, actual=actual_col.get("name") or actual_col.get("column_name"),
+    ):
+      errors.append(f"{col_name}: physical column name does not match the declared identifier")
+    expected_type = _desired_physical_type(target_column=col, dialect=dialect)
+    actual_type = _raw_physical_datatype(actual_col)
+    if not dialect.external_landing_types_match(expected=expected_type, actual=actual_type):
+      errors.append(f"{col_name}: physical datatype {actual_type or 'unknown'} does not match {expected_type or 'unknown'}")
+    actual_nullable = actual_col.get("nullable")
+    if not isinstance(actual_nullable, bool):
+      errors.append(f"{col_name}: physical nullability unverified")
+    elif actual_nullable != bool(col.nullable):
+      errors.append(f"{col_name}: physical nullable={actual_nullable}, expected {bool(col.nullable)}")
+  if errors:
+    raise PhysicalArchitectureDiscoveryError(
+      f"External RAW landing {key} does not match the declared contract: "
+      + "; ".join(errors) + ". Reconcile the landing structure before applying its contract."
+    )
+
+
+def probe_managed_view(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> bool | None:
+  """Return current physical availability for one managed virtual dataset."""
+  schema = getattr(target_dataset, "target_schema", None)
+  materialization = getattr(target_dataset, "effective_materialization_type", None)
+  if callable(materialization):
+    materialization = materialization()
+  materialization = (
+    materialization or getattr(target_dataset, "materialization_type", None)
+    or getattr(schema, "default_materialization_type", None)
+  )
+  if str(materialization or "").lower() != "view":
+    return None
+  schema_name = getattr(schema, "schema_name", None)
+  view_name = getattr(target_dataset, "target_dataset_name", None)
+  probe = getattr(dialect, "probe_view_exists", None)
+  if not schema_name or not view_name or not callable(probe):
+    return None
+  try:
+    result = probe(schema_name=schema_name, view_name=view_name, exec_engine=exec_engine)
+  except Exception:
+    return None
+  return result if result is True or result is False else None
+
+
+def resolve_managed_view_availability(
+  *, target_datasets: tuple[Any, ...], artifact_context: ArchitectureArtifactContext,
+) -> dict[str, bool | None]:
+  """Resolve prospective REUSE candidates using one target execution engine."""
+  targets = {
+    f"{td.target_schema.short_name}.{td.target_dataset_name}": td
+    for td in target_datasets
+  }
+  if not targets:
+    return {}
+  engine = None
+  try:
+    system = get_target_system(artifact_context.target_system_short)
+    dialect = get_active_dialect(system.type)
+    engine = dialect.get_execution_engine(system)
+    return {
+      key: probe_managed_view(target_dataset=td, dialect=dialect, exec_engine=engine)
+      for key, td in targets.items()
+    }
+  except Exception:
+    return dict.fromkeys(targets, None)
+  finally:
+    _dispose_if_possible(engine)
+
+
 def discover_physical_architecture_state(
   *,
   current_state: ArchitectureState,
@@ -325,18 +490,16 @@ def _discover_dataset_state(
   """
   td = _target_dataset_for_state(desired_dataset)
   if td is None:
-    warnings.append(
+    raise PhysicalArchitectureDiscoveryError(
       f"TargetDataset metadata not found for desired state {desired_dataset.dataset_key}."
     )
-    return None
 
   schema_name = getattr(getattr(td, "target_schema", None), "schema_name", None)
   table_name = getattr(td, "target_dataset_name", None)
   if not schema_name or not table_name:
-    warnings.append(
+    raise PhysicalArchitectureDiscoveryError(
       f"TargetDataset metadata incomplete for {desired_dataset.dataset_key}."
     )
-    return None
 
   try:
     physical = dialect.introspect_table(
@@ -351,8 +514,13 @@ def _discover_dataset_state(
       f"Could not introspect {schema_name}.{table_name}: {exc}"
     ) from exc
 
-  if not bool((physical or {}).get("table_exists")):
+  exists = (physical or {}).get("table_exists")
+  if exists is False:
     return None
+  if exists is not True:
+    raise PhysicalArchitectureDiscoveryError(
+      f"Physical existence could not be determined for {schema_name}.{table_name}."
+    )
 
   actual_cols = dict((physical or {}).get("actual_cols_by_norm_name") or {})
   physical_object_type = str(
@@ -612,7 +780,7 @@ def _actual_nullable(actual_col: dict[str, Any], *, fallback: bool) -> bool:
   """
   Return physical nullability from an introspected column if available.
   """
-  if "nullable" in actual_col:
+  if actual_col.get("nullable") is not None:
     return bool(actual_col.get("nullable"))
 
   if "notnull" in actual_col:

@@ -536,7 +536,12 @@ def test_service_resolves_inherited_table_materialization_from_runtime_target() 
   assert plan.items[0].reason_codes == ("FULL_REFRESH_STRATEGY",)
 
 
-def test_service_resolves_inherited_view_materialization_from_runtime_target() -> None:
+@pytest.mark.parametrize("exists, expected, reason", [
+  (True, "REUSE", "VIRTUAL_MATERIALIZATION_REUSED"),
+  (False, "FULL_REBUILD", "PHYSICAL_STATE_DRIFT"),
+  (None, "BLOCKED", "PHYSICAL_STATE_UNAVAILABLE"),
+])
+def test_service_resolves_inherited_view_materialization_from_runtime_target(exists, expected, reason) -> None:
   dataset = _dataset(
     "serving.customer",
     materialization_type=None,
@@ -563,13 +568,12 @@ def test_service_resolves_inherited_view_materialization_from_runtime_target() -
       ),
     ),
     dependency_resolver=_resolver({}),
+    view_availability_resolver=lambda targets: {"serving.customer": exists},
   )
 
-  assert plan.items[0].decision == "REUSE"
-  assert plan.items[0].reason_codes == (
-    "NO_RELEVANT_CHANGE",
-    "VIRTUAL_MATERIALIZATION_REUSED",
-  )
+  assert plan.items[0].decision == expected
+  assert reason in plan.items[0].reason_codes
+  assert any(e.evidence_type == "physical_state" for e in plan.items[0].evidence)
 
 
 def test_service_rebuilds_view_after_upstream_full_refresh() -> None:
@@ -941,6 +945,7 @@ def test_service_reuses_view_for_lineage_only_identity_migration() -> None:
       ),
     ),
     dependency_resolver=_resolver({}),
+    view_availability_resolver=lambda targets: {"serving.customer": True},
   )
 
   assert plan.items[0].decision == "REUSE"

@@ -22,7 +22,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import logging
+from time import perf_counter
+
+from django.db import connection
 from pathlib import Path
 from typing import Any, Literal
 
@@ -47,6 +52,7 @@ from metadata.architecture.paths import (
 from metadata.architecture.physical_state import (
   ArchitectureBaselineResolution,
   resolve_architecture_baseline,
+  resolve_managed_view_availability,
 )
 from metadata.architecture.renderers import (
   render_architecture_report_json,
@@ -60,6 +66,7 @@ from metadata.architecture.review_status import (
 )
 from metadata.architecture.scope import (
   ArchitectureScopeError,
+  dataset_keys_from_execution_items,
   resolve_dataset_keys_from_state,
 )
 from metadata.architecture.service import ArchitectureStateService
@@ -232,6 +239,7 @@ class ArchitectureControlContext:
   execution_impact_plan_error: str | None = None
   execution_dependency_mode: str = "with_dependencies"
   execution_dataset_keys: tuple[str, ...] = ()
+  execution_scope_resolution: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +259,9 @@ def build_architecture_control_report(
   state_store: ArchitectureStateStore | None = None,
 ) -> ArchitectureChangeReport:
   """
-  Build the Architecture Change Report for an Architecture Control scope.
+  Build a selected-scope report without expanding execution dependencies.
+
+  Controlled review and approval use build_architecture_control_context instead.
   """
   report, _baseline = build_architecture_control_report_with_baseline(
     scope,
@@ -267,6 +277,7 @@ def build_architecture_control_report_with_baseline(
   artifact_context: ArchitectureArtifactContext | None = None,
   state_store: ArchitectureStateStore | None = None,
   current_state: ArchitectureState | None = None,
+  execution_dataset_keys: tuple[str, ...] | None = None,
 ) -> tuple[ArchitectureChangeReport, ArchitectureBaselineResolution]:
   """
   Build the Architecture Change Report and its resolved comparison baseline.
@@ -281,10 +292,15 @@ def build_architecture_control_report_with_baseline(
   )
 
   try:
-    current_dataset_keys = _resolve_relevant_dataset_keys(
-      scope=scope,
-      current_state=resolved_current_state,
-    )
+    if execution_dataset_keys is not None and scope.mode != "all":
+      current_dataset_keys = dataset_keys_from_execution_items(
+        execution_dataset_keys, architecture_state=resolved_current_state,
+        include_related_hist=True,
+      )
+    else:
+      current_dataset_keys = _resolve_relevant_dataset_keys(
+        scope=scope, current_state=resolved_current_state,
+      )
     baseline_resolution = resolve_architecture_baseline(
       current_state=resolved_current_state,
       artifact_context=runtime_context,
@@ -311,6 +327,59 @@ def build_architecture_control_report_with_baseline(
   return report, baseline_resolution
 
 
+def _resolve_control_execution_scope(scope, dependency_mode):
+  """Use the same dependency resolver as preview and controlled execution."""
+  from metadata.architecture.execution_preview import (
+    ArchitectureExecutionEmptyScopeError, ArchitectureExecutionPreviewError,
+    resolve_architecture_execution_scope,
+  )
+  if dependency_mode not in {"with_dependencies", "target_only"}:
+    raise ArchitectureControlError("Unsupported execution dependency mode.")
+  if dependency_mode == "target_only" and scope.mode != "target_dataset":
+    raise ArchitectureControlError("Target-only execution requires a dataset scope.")
+  try:
+    return resolve_architecture_execution_scope(
+      scope, no_deps=dependency_mode == "target_only",
+    )
+  except ArchitectureExecutionEmptyScopeError as exc:
+    if scope.mode in {"all", "schema"}:
+      # Retirement-only review remains available without executable roots.
+      return None
+    raise ArchitectureControlError(str(exc)) from exc
+  except ArchitectureExecutionPreviewError as exc:
+    raise ArchitectureControlError(str(exc)) from exc
+
+
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _measure_control_phase(phase: str):
+  """Measure metadata reads without retaining SQL or parameter values."""
+  if not logger.isEnabledFor(logging.INFO):
+    yield
+    return
+  started = perf_counter()
+  count = 0
+  sql_seconds = 0.0
+
+  def measure_query(execute, sql, params, many, context):
+    nonlocal count, sql_seconds
+    count += 1
+    query_started = perf_counter()
+    try:
+      return execute(sql, params, many, context)
+    finally:
+      sql_seconds += perf_counter() - query_started
+
+  with connection.execute_wrapper(measure_query):
+    yield
+  logger.info(
+    "Architecture Control %s: %.3fs; metadata queries: %d; SQL execute: %.3fs",
+    phase, perf_counter() - started, count, sql_seconds,
+  )
+
+
 def build_architecture_control_context(
   scope: ArchitectureControlScope,
   *,
@@ -325,33 +394,46 @@ def build_architecture_control_context(
   runtime_context = artifact_context or resolve_architecture_artifact_context()
   state_store = ArchitectureStateStore(context=runtime_context)
   store = approval_store or ArchitectureApprovalStore(context=runtime_context)
-  current_state = ArchitectureStateService().build_current_state()
-  report, baseline_resolution = build_architecture_control_report_with_baseline(
-    scope,
-    artifact_context=runtime_context,
-    state_store=state_store,
-    current_state=current_state,
-  )
-
-  review_status = build_architecture_review_status_for_report(
-    dataset_key=scope.key,
-    report=report,
-    approval_store=store,
-    baseline_resolution=baseline_resolution,
-  )
-
-  execution_impact_plan, execution_impact_plan_error = (
-    _build_architecture_control_execution_impact_plan(
-      scope=scope,
+  execution_scope_resolution = None
+  with _measure_control_phase("scope resolution"):
+    if execution_dataset_keys is None:
+      execution_scope_resolution = _resolve_control_execution_scope(scope, dependency_mode)
+      execution_dataset_keys = (
+        execution_scope_resolution.execution_dataset_keys
+        if execution_scope_resolution is not None else ()
+      )
+  with _measure_control_phase("state snapshot"):
+    current_state = ArchitectureStateService().build_current_state()
+  with _measure_control_phase("baseline and report"):
+    report, baseline_resolution = build_architecture_control_report_with_baseline(
+      scope,
       artifact_context=runtime_context,
+      state_store=state_store,
       current_state=current_state,
-      baseline_resolution=baseline_resolution,
-      report=report,
-      review_status=review_status,
       execution_dataset_keys=execution_dataset_keys,
-      dependency_mode=dependency_mode,
     )
-  )
+
+  with _measure_control_phase("review status"):
+    review_status = build_architecture_review_status_for_report(
+      dataset_key=scope.key,
+      report=report,
+      approval_store=store,
+      baseline_resolution=baseline_resolution,
+    )
+
+  with _measure_control_phase("execution impact"):
+    execution_impact_plan, execution_impact_plan_error = (
+      _build_architecture_control_execution_impact_plan(
+        scope=scope,
+        artifact_context=runtime_context,
+        current_state=current_state,
+        baseline_resolution=baseline_resolution,
+        report=report,
+        review_status=review_status,
+        execution_dataset_keys=execution_dataset_keys,
+        dependency_mode=dependency_mode,
+      )
+    )
 
   bound_execution_dataset_keys = (
     tuple(execution_dataset_keys)
@@ -375,6 +457,7 @@ def build_architecture_control_context(
     execution_impact_plan_error=execution_impact_plan_error,
     execution_dependency_mode=dependency_mode,
     execution_dataset_keys=bound_execution_dataset_keys,
+    execution_scope_resolution=execution_scope_resolution,
   )
 
 
@@ -387,9 +470,8 @@ def bind_architecture_control_execution_scope(
   """
   Rebind an existing Architecture Control context to one concrete execution.
 
-  Current State, baseline, report and review status remain authoritative and
-  are not rebuilt. Only the read-only Execution Impact Plan is reassembled for
-  the exact dataset scope and dependency mode used by Execution Preview.
+  Preserve the current state but rebuild review, baseline and impact evidence
+  for the concrete execution scope.
   """
   normalized_dataset_keys = tuple(
     str(dataset_key or "").strip()
@@ -421,14 +503,23 @@ def bind_architecture_control_execution_scope(
       "Architecture Control current state is unavailable for impact planning."
     )
 
+  report, baseline = build_architecture_control_report_with_baseline(
+    context.scope, artifact_context=context.artifact_context,
+    state_store=context.state_store, current_state=context.current_state,
+    execution_dataset_keys=normalized_dataset_keys,
+  )
+  review = build_architecture_review_status_for_report(
+    dataset_key=context.scope.key, report=report,
+    approval_store=context.approval_store, baseline_resolution=baseline,
+  )
   execution_impact_plan, execution_impact_plan_error = (
     _build_architecture_control_execution_impact_plan(
       scope=context.scope,
       artifact_context=context.artifact_context,
       current_state=context.current_state,
-      baseline_resolution=context.baseline_resolution,
-      report=context.report,
-      review_status=context.review_status,
+      baseline_resolution=baseline,
+      report=report,
+      review_status=review,
       execution_dataset_keys=normalized_dataset_keys,
       dependency_mode=normalized_dependency_mode,
     )
@@ -436,6 +527,8 @@ def bind_architecture_control_execution_scope(
 
   return replace(
     context,
+    report=report, baseline_resolution=baseline, review_status=review,
+    execution_scope_resolution=None,
     execution_impact_plan=execution_impact_plan,
     execution_impact_plan_error=execution_impact_plan_error,
     execution_dependency_mode=normalized_dependency_mode,
@@ -484,6 +577,9 @@ def _build_architecture_control_execution_impact_plan(
       execution_record_store=execution_record_store,
       execution_dataset_keys=execution_dataset_keys,
       dependency_mode=dependency_mode,
+      view_availability_resolver=lambda targets: resolve_managed_view_availability(
+        target_datasets=targets, artifact_context=artifact_context,
+      ),
     )
   except ExecutionImpactPlanError as exc:
     return None, str(exc)
@@ -497,13 +593,15 @@ def render_architecture_control_report_json(
   scope: ArchitectureControlScope,
   *,
   artifact_context: ArchitectureArtifactContext | None = None,
+  dependency_mode: str = "with_dependencies",
 ) -> str:
   """
   Render the Architecture Control report as deterministic JSON.
   """
-  report = build_architecture_control_report(
-    scope,
-    artifact_context=artifact_context,
+  resolved = _resolve_control_execution_scope(scope, dependency_mode)
+  report, _ = build_architecture_control_report_with_baseline(
+    scope, artifact_context=artifact_context,
+    execution_dataset_keys=resolved.execution_dataset_keys if resolved is not None else (),
   )
   return render_architecture_report_json(report)
 
@@ -512,13 +610,15 @@ def render_architecture_control_report_text(
   scope: ArchitectureControlScope,
   *,
   artifact_context: ArchitectureArtifactContext | None = None,
+  dependency_mode: str = "with_dependencies",
 ) -> str:
   """
   Render the Architecture Control report as deterministic text.
   """
-  report = build_architecture_control_report(
-    scope,
-    artifact_context=artifact_context,
+  resolved = _resolve_control_execution_scope(scope, dependency_mode)
+  report, _ = build_architecture_control_report_with_baseline(
+    scope, artifact_context=artifact_context,
+    execution_dataset_keys=resolved.execution_dataset_keys if resolved is not None else (),
   )
   return render_architecture_report_text(report)
 
@@ -529,6 +629,8 @@ def create_architecture_control_approval(
   approved_by: str,
   note: str = "",
   approval_store: ArchitectureApprovalStore | None = None,
+  dependency_mode: str = "with_dependencies",
+  expected_report_fingerprint: str | None = None,
 ) -> ArchitectureControlApprovalResult:
   """
   Create and store an approval artifact for an Architecture Control scope.
@@ -536,7 +638,12 @@ def create_architecture_control_approval(
   context = build_architecture_control_context(
     scope,
     approval_store=approval_store,
+    dependency_mode=dependency_mode,
   )
+
+  if (expected_report_fingerprint is not None
+      and expected_report_fingerprint != context.report.report_fingerprint):
+    raise ArchitectureControlError("Architecture report changed. Refresh and review before approving.")
 
   if not context.report.has_changes:
     raise ArchitectureControlError(
@@ -580,6 +687,7 @@ def check_architecture_control_approval(
   scope: ArchitectureControlScope,
   *,
   approval_store: ArchitectureApprovalStore | None = None,
+  dependency_mode: str = "with_dependencies",
 ) -> ArchitectureApprovalCheckResult:
   """
   Check the stored approval artifact against the Architecture Control report.
@@ -587,6 +695,7 @@ def check_architecture_control_approval(
   context = build_architecture_control_context(
     scope,
     approval_store=approval_store,
+    dependency_mode=dependency_mode,
   )
 
   try:

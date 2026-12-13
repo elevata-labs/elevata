@@ -131,6 +131,7 @@ def test_execute_plan_reuses_upstream_and_executes_downstream():
     root_load_plan=None,
     run_dataset_fn=run_dataset_fn,
     logger=logging.getLogger(__name__),
+    verify_reuse_fn=lambda td: True,
     impact_decisions={
       "raw.a": "REUSE",
       "core.b": "FULL_REBUILD",
@@ -155,6 +156,35 @@ def test_execute_plan_reuses_upstream_and_executes_downstream():
   assert results[0]["started_at"].tzinfo is not None
   assert results[1]["status"] == "success"
   assert results[1]["impact_decision"] == "FULL_REBUILD"
+
+
+@pytest.mark.parametrize("availability", [False, None])
+def test_execute_plan_rejects_stale_or_unverified_reuse(availability):
+  td = FakeTargetDataset(1, "serving", "calendar")
+  plan = ExecutionPlan(
+    batch_run_id="batch-reuse",
+    steps=[ExecutionStep(dataset_id=1, dataset_key="serving.calendar", upstream_keys=())],
+  )
+
+  def run_dataset_fn(**kwargs):
+    pytest.fail("A stale REUSE plan must not execute a different operation")
+
+  results, had_error = execute_plan(
+    plan=plan,
+    execution_order=[td],
+    policy=ExecutionPolicy(continue_on_error=False, max_retries=0),
+    execute=True,
+    root_td=td,
+    root_load_run_id="root",
+    root_load_plan=None,
+    run_dataset_fn=run_dataset_fn,
+    logger=logging.getLogger(__name__),
+    impact_decisions={"serving.calendar": "REUSE"},
+    verify_reuse_fn=lambda td: availability,
+  )
+  assert had_error is True
+  assert results[0]["status"] == "error"
+  assert results[0]["status_reason"] == "physical_reuse_unverified"
 
 
 def test_execute_plan_blocks_downstream_when_upstream_errors():

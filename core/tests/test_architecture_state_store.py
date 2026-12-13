@@ -236,3 +236,42 @@ def test_architecture_state_fingerprint_ignores_lineage_only_identity_change():
     current.datasets[0].columns_fingerprint
   )
   assert previous.fingerprint == current.fingerprint
+
+
+def test_current_state_reuses_ordered_column_prefetch(db, monkeypatch):
+  from django.db import connection
+  from django.test.utils import CaptureQueriesContext
+  from metadata.architecture.service import ArchitectureStateService
+  from metadata.architecture import semantic_contract_state
+  from metadata.models import TargetColumn, TargetDataset, TargetSchema
+
+  schema, _ = TargetSchema.objects.get_or_create(
+    short_name="rawcore", defaults={"display_name": "Rawcore", "schema_name": "rawcore"},
+  )
+  for index in range(3):
+    dataset = TargetDataset.objects.create(
+      target_schema=schema, target_dataset_name=f"rc_state_batch_{index}",
+    )
+    for name, ordinal, active in (("later", 2, True), ("first", 1, True), ("retired", 3, False)):
+      TargetColumn.objects.create(
+        target_dataset=dataset, target_column_name=name, datatype="STRING",
+        ordinal_position=ordinal, active=active,
+      )
+  monkeypatch.setattr(semantic_contract_state, "build_semantic_contract_state", lambda: ())
+  service = ArchitectureStateService()
+  with CaptureQueriesContext(connection) as batched_queries:
+    actual = service.build_current_state()
+  with CaptureQueriesContext(connection) as individual_queries:
+    expected = ArchitectureState(datasets=tuple(
+      service.build_dataset_state(dataset)
+      for dataset in TargetDataset.objects.select_related("target_schema").filter(active=True)
+        .order_by("target_schema__short_name", "target_dataset_name", "id")
+    ))
+  assert actual == expected
+  assert actual.fingerprint == expected.fingerprint
+  assert ArchitectureStateStore.serialize(actual) == ArchitectureStateStore.serialize(expected)
+  assert len(batched_queries) == 2
+  assert len(batched_queries) < len(individual_queries)
+  for dataset in actual.datasets:
+    if dataset.dataset_name.startswith("rc_state_batch_"):
+      assert [column.column_name for column in dataset.column_states] == ["first", "later", "retired"]

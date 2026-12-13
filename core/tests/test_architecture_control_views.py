@@ -183,6 +183,43 @@ def _review_status() -> SimpleNamespace:
   )
 
 
+def test_architecture_control_entry_does_not_evaluate_architecture(monkeypatch):
+  """Only an explicitly selected scope triggers architecture evaluation."""
+  _patch_scope_lists(monkeypatch)
+  rendered = _patch_render(monkeypatch)
+  calls = []
+
+  def forbidden(*args, **kwargs):
+    calls.append(True)
+    raise AssertionError("Unexpected architecture evaluation")
+
+  for name in (
+    "build_architecture_control_context",
+    "build_architecture_execution_preview",
+    "build_target_generation_operations_context",
+    "build_target_generation_sequence_context",
+    "ArchitectureExecutionRecordStore",
+  ):
+    monkeypatch.setattr(views, name, forbidden)
+
+  for query in ("", "?scope_mode=", "?scope_mode=invalid",
+                "?scope_mode=schema", "?scope_mode=target_dataset",
+                "?scope_mode=partial_load"):
+    request = RequestFactory().get("/architecture-control/" + query)
+    request.session = {}
+    response = _unwrap_view(views.architecture_control)(request)
+    assert response.status_code == 200
+    context = rendered["context"]
+    assert context["scope_selected"] is False
+    assert context["scope_mode"] == ""
+    assert context["scope"] is None
+    assert context["error_message"] is None
+    assert context["review_status"] is None
+    assert context["generation_sequence"] is None
+    assert context["execution_preview"] is None
+  assert not calls
+
+
 def test_architecture_control_view_renders_all_scope(
   monkeypatch,
 ) -> None:
@@ -215,6 +252,7 @@ def test_architecture_control_view_renders_all_scope(
 
   assert response.status_code == 200
   assert rendered["template_name"] == "metadata/architecture/architecture_control.html"
+  assert rendered["context"]["scope_selected"] is True
   assert rendered["context"]["scope"].mode == "all"
   assert rendered["context"]["review_status"] is status
   assert rendered["context"]["execution_preview"].gate.status == "pending_approval"
@@ -282,6 +320,7 @@ def test_architecture_control_approve_creates_artifact_and_message(
     *,
     approved_by: str,
     note: str,
+    expected_report_fingerprint: str,
   ) -> SimpleNamespace:
     """
     Capture approval creation input and return an approval result.
@@ -289,6 +328,7 @@ def test_architecture_control_approve_creates_artifact_and_message(
     calls["scope"] = scope
     calls["approved_by"] = approved_by
     calls["note"] = note
+    calls["expected_report_fingerprint"] = expected_report_fingerprint
     return SimpleNamespace(
       artifact=SimpleNamespace(approval_id="apr_123"),
     )
@@ -305,6 +345,7 @@ def test_architecture_control_approve_creates_artifact_and_message(
     data={
       "scope_mode": "all",
       "note": "Reviewed.",
+      "report_fingerprint": "report-1",
     },
   )
   request.user = SimpleNamespace(email="", username="Ilona")
@@ -315,6 +356,7 @@ def test_architecture_control_approve_creates_artifact_and_message(
   assert calls["scope"].mode == "all"
   assert calls["approved_by"] == "Ilona"
   assert calls["note"] == "Reviewed."
+  assert calls["expected_report_fingerprint"] == "report-1"
   assert emitted == [
     ("success", "Architecture approval artifact created: apr_123"),
   ]

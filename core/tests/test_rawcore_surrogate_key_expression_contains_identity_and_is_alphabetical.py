@@ -25,6 +25,7 @@ import re
 
 from metadata.models import (
   System,
+  SourceColumn,
   SourceDataset,
   SourceDatasetGroup,
   SourceDatasetGroupMembership,
@@ -88,6 +89,11 @@ def test_rawcore_surrogate_key_expression_contains_identity_and_is_alphabetical(
     integrate=True,
   )
 
+  SourceColumn.objects.create(
+    source_dataset=src, source_column_name="person_id", ordinal_position=1,
+    datatype="INTEGER", primary_key_column=True, nullable=False, integrate=True,
+  )
+
   group = SourceDatasetGroup.objects.create(
     target_short_name="aw_person",
     unified_source_dataset_name="Person",
@@ -122,16 +128,15 @@ def test_rawcore_surrogate_key_expression_contains_identity_and_is_alphabetical(
   # ---------------------------------------------------------------------------
   assert isinstance(expr, str) and expr, "SK expression must be non-empty"
 
-  # Identity must be contained
+  # Both the row-level key and the identity discriminator must be present.
+  assert "{expr:person_id}" in expr
   assert "source_identity_id" in expr, (
     "source_identity_id must appear in the SK expression"
   )
 
   # Check alphabetic order
   #
-  # For this test we assume that our test RAWCORE dataset
-  # has exactly 1 real BK column (sourceIdentity) + 0..N others.
-  # To make that generic, we read all BKs from bundle:
+  # Read the complete real key plus the source discriminator from the bundle:
   bk_cols = [c.target_column_name for c in cols if c.system_role == "business_key"]
 
   # Alphabetisch sortierte Liste

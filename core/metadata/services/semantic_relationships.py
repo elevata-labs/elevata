@@ -36,6 +36,9 @@ from metadata.models import (
   SemanticRelationshipComponent,
   TargetColumn,
 )
+from metadata.services.semantic_nullability import (
+  require_nonnullable_semantic_keys, semantic_key_nullability_issue,
+)
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,7 @@ def _column_map(
     raise ValidationError("Choose active source columns from the Model's Serving Fact Dataset.")
   if len(target_columns) != len(targets):
     raise ValidationError("Choose active target columns from the Dimension's Serving Dataset.")
+  require_nonnullable_semantic_keys(target_columns.values(), "Dimension-side Relationship key")
   return tuple((source_columns[source], target_columns[target]) for source, target in pairs)
 
 
@@ -120,6 +124,9 @@ def validate_semantic_relationship(relationship: SemanticRelationship) -> Relati
       issues.append("A source mapping does not belong to the active Serving Fact fields; repair it.")
     if pair.target_column.target_dataset_id != dimension.source_dataset_id or not pair.target_column.active:
       issues.append("A target mapping does not belong to the active Serving Dimension fields; repair it.")
+    issue = semantic_key_nullability_issue(pair.target_column, "Dimension-side Relationship key")
+    if issue:
+      issues.append(issue)
     if pair.source_column_id in seen_sources or pair.target_column_id in seen_targets:
       issues.append("A key field is mapped more than once; remove the duplicate mapping.")
     seen_sources.add(pair.source_column_id)

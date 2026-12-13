@@ -24,7 +24,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from metadata.models import TargetDataset
+from django.db.models import Prefetch
+
+from metadata.models import TargetColumn, TargetDataset
 
 from .state import ArchitectureState, DatasetState, ColumnState
 from .diff import ArchitectureDiff, diff_architecture_states
@@ -47,7 +49,11 @@ class ArchitectureStateService:
     datasets = (
       TargetDataset.objects
       .select_related("target_schema")
-      .prefetch_related("target_columns")
+      .prefetch_related(Prefetch(
+        "target_columns",
+        queryset=TargetColumn.objects.order_by("ordinal_position", "id"),
+        to_attr="_architecture_state_columns",
+      ))
       .filter(active=True)
       .order_by("target_schema__short_name", "target_dataset_name", "id")
     )
@@ -69,11 +75,9 @@ class ArchitectureStateService:
     schema = getattr(dataset, "target_schema", None)
     schema_short_name = getattr(schema, "short_name", "") or ""
 
-    columns_qs = (
-      dataset.target_columns
-      .all()
-      .order_by("ordinal_position", "id")
-    )
+    columns_qs = getattr(dataset, "_architecture_state_columns", None)
+    if columns_qs is None:
+      columns_qs = dataset.target_columns.all().order_by("ordinal_position", "id")
 
     column_states = tuple(
       ColumnState(

@@ -527,7 +527,7 @@ class CalendarAuthoringTests(TestCase):
       bizcore_name="bc_calendar", serving_name="Generated Calendar",
     )
     unrelated = TargetDataset.objects.create(target_schema=self.serving, target_dataset_name="Calendar")
-    column = TargetColumn.objects.create(target_dataset=unrelated, target_column_name="Date", datatype="DATE", ordinal_position=1)
+    column = TargetColumn.objects.create(target_dataset=unrelated, target_column_name="Date", datatype="DATE", ordinal_position=1, nullable=False)
     response = self.client.get(reverse("semantic_dimension_create"), {"source_dataset": unrelated.pk})
     self.assertNotContains(response, "Calendar Definition:")
     self.assertNotIn("calendar_binding", response.context["form"].fields)

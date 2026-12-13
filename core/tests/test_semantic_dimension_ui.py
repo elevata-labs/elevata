@@ -55,11 +55,11 @@ class SemanticDimensionEditorTests(TestCase):
     schema = TargetSchema.objects.get(short_name="serving")
     self.customer = TargetDataset.objects.create(target_schema=schema, target_dataset_name="Customer")
     self.other = TargetDataset.objects.create(target_schema=schema, target_dataset_name="Other Customer")
-    self.sk = TargetColumn.objects.create(target_dataset=self.customer, target_column_name="Customer ID", datatype="STRING", system_role="surrogate_key")
-    self.bk = TargetColumn.objects.create(target_dataset=self.customer, target_column_name="Customer No", datatype="STRING", system_role="business_key")
-    self.label = TargetColumn.objects.create(target_dataset=self.customer, target_column_name="Customer Name", datatype="STRING")
-    self.tenant = TargetColumn.objects.create(target_dataset=self.other, target_column_name="Tenant", datatype="STRING", system_role="business_key")
-    self.number = TargetColumn.objects.create(target_dataset=self.other, target_column_name="Number", datatype="STRING", system_role="business_key")
+    self.sk = TargetColumn.objects.create(target_dataset=self.customer, target_column_name="Customer ID", datatype="STRING", nullable=False, system_role="surrogate_key")
+    self.bk = TargetColumn.objects.create(target_dataset=self.customer, target_column_name="Customer No", datatype="STRING", nullable=False, system_role="business_key")
+    self.label = TargetColumn.objects.create(target_dataset=self.customer, target_column_name="Customer Name", datatype="STRING", nullable=False)
+    self.tenant = TargetColumn.objects.create(target_dataset=self.other, target_column_name="Tenant", datatype="STRING", nullable=False, system_role="business_key")
+    self.number = TargetColumn.objects.create(target_dataset=self.other, target_column_name="Number", datatype="STRING", nullable=False, system_role="business_key")
     self.url = reverse("semantic_dimension_create")
 
   def test_initialization_prefers_surrogate_key_without_publishing_attributes(self):

@@ -202,6 +202,7 @@ def execute_plan(
   run_dataset_fn: Callable[..., dict[str, object]],
   logger,
   impact_decisions: Mapping[str, str] | None = None,
+  verify_reuse_fn: Callable[[TargetDataset], bool | None] | None = None,
 ) -> tuple[list[dict[str, object]], bool]:
   """
   Execute an ExecutionPlan and return (results, had_error).
@@ -290,10 +291,35 @@ def execute_plan(
         }),
         decision=impact_decision,
       ))
-      status_by_key[step.dataset_key] = "skipped"
+      # A blocked step cannot satisfy its own downstream dependencies.
+      status_by_key[step.dataset_key] = "error"
       continue
 
     if impact_decision == "REUSE":
+      if execute:
+        try:
+          exists = verify_reuse_fn(td) if verify_reuse_fn is not None else None
+        except Exception:
+          exists = None
+        if exists is not True:
+          had_error = True
+          status_by_key[step.dataset_key] = "error"
+          results.append(_with_orchestration_timestamp({
+            "status": "error",
+            "kind": "preflight",
+            "dataset": step.dataset_key,
+            "message": (
+              "Managed view is missing or its physical availability could not be verified. "
+              "Refresh the Execution Impact Plan before executing."
+            ),
+            "status_reason": "physical_reuse_unverified",
+            "load_run_id": str(uuid.uuid4()),
+            "impact_decision": "REUSE",
+          }))
+          if not policy.continue_on_error:
+            _append_aborted_from_index(idx + 1)
+            break
+          continue
       results.append(_with_orchestration_timestamp({
         "status": "skipped",
         "kind": "impact_reuse",

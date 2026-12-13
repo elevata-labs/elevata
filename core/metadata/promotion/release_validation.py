@@ -537,6 +537,15 @@ def _validate_semantic_transport_graph(
         "Choose a Serving dataset in DEV and create a new release.",
       )
 
+  from metadata.services.semantic_nullability import SEMANTIC_KEY_REFERENCES
+  for obj in objects:
+    role = SEMANTIC_KEY_REFERENCES.get((obj.model_name, "target_column"))
+    if role:
+      column = resolve(obj, "target_column", "TargetColumn")
+      if column is not None and column.fields.get("nullable") is not False:
+        issue("semantic_key_nullable", obj, "target_column",
+          f"{role} requires a NOT NULL Serving field. Repair the declared key contract in DEV.")
+
   bound_dimension_datasets = set()
   for obj in objects:
     if obj.model_name == "SemanticModel":

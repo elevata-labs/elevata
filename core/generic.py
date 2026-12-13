@@ -1835,6 +1835,23 @@ class GenericCRUDView(LoginRequiredMixin, View):
       return htmx_oob_warning(msg)
     
 
+  def _apply_source_key_toggle(self, obj, field_name):
+    if (obj.__class__.__name__ == "SourceColumn" and field_name == "primary_key_column"
+        and obj.primary_key_column):
+      obj.integrate = True
+
+  def _nullable_toggle_block_reason(self, obj, field_name):
+    """Share structural nullability checks across global and scoped grids."""
+    if (obj.__class__.__name__ != "TargetColumn" or field_name != "nullable"
+        or obj.target_dataset.target_schema.short_name not in {"bizcore", "serving"}):
+      return None
+    if obj.is_system_managed or field_name in self.get_schema_readonly_fields(obj):
+      return "This column's nullability is managed and cannot be changed here."
+    from metadata.generation.join_contract import persisted_projection_nullability_issue
+    from metadata.services.query_output_contract_guard import ordinary_nullable_widening_block_reason
+    return (persisted_projection_nullability_issue(obj, False) if obj.nullable
+            else ordinary_nullable_widening_block_reason(obj))
+
   def row_toggle(self, request, pk):
     """
     Toggle a boolean field on this row, e.g. 'integrate'.
@@ -1873,14 +1890,25 @@ class GenericCRUDView(LoginRequiredMixin, View):
             "Cannot disable: downstream datasets depend on this (see Lineage). Remove downstream dependencies first."
           )
 
+    reason = self._nullable_toggle_block_reason(obj, field_name)
+    if reason:
+      return htmx_oob_warning(escape(reason))
+    nullable_toggle = obj.__class__.__name__ == "TargetColumn" and field_name == "nullable"
+
     # Flip it
     setattr(obj, field_name, not current_val)
+    self._apply_source_key_toggle(obj, field_name)
 
     # audit fields
     user = get_current_user() or request.user
     self._set_audit_fields(obj, user, is_new=False)
 
-    obj.save()
+    try:
+      obj.save()
+    except ValidationError as exc:
+      if nullable_toggle:
+        return htmx_oob_warning(escape(" ".join(exc.messages)))
+      raise
 
     # Re-render just the row so HTMX can swap it
     context = {

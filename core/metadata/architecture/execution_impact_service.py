@@ -26,14 +26,14 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
-from .execution_impact import ExecutionImpactPlan
+from .execution_impact import ExecutionImpactEvidenceReference, ExecutionImpactPlan
 from .execution_impact_decisions import build_local_execution_impact_plan
 from .execution_impact_evidence import (
   ExecutionImpactEvidenceResolution,
   resolve_execution_impact_evidence,
 )
 from .execution_impact_propagation import propagate_execution_impact_plan
-from .state import ArchitectureState
+from .state import ArchitectureState, _stable_json_hash
 
 
 class ExecutionImpactPlanError(ValueError):
@@ -60,6 +60,7 @@ def build_execution_impact_plan(
   dependency_resolver: Callable[[Any], Iterable[Any]] | None = None,
   execution_dataset_keys: Iterable[str] | None = None,
   dependency_mode: str = "with_dependencies",
+  view_availability_resolver: Callable[[tuple[Any, ...]], Mapping[str, bool | None]] | None = None,
 ) -> ExecutionImpactPlan:
   """
   Build the final read-only Execution Impact Plan for one architecture scope.
@@ -105,6 +106,23 @@ def build_execution_impact_plan(
     dependency_mode=resolved_dependency_mode,
   )
 
+  # Only probe views that would actually be skipped after dependency
+  # propagation. A view already scheduled for rebuilding needs no REUSE proof.
+  verified_local_plan = _verify_view_reuse(
+    local_plan=local_plan,
+    propagated_plan=final_plan,
+    target_datasets=targets,
+    resolver=view_availability_resolver,
+  )
+  if verified_local_plan is not local_plan:
+    local_plan = verified_local_plan
+    final_plan = _propagate_plan(
+      local_plan=local_plan,
+      target_datasets=targets,
+      dependency_resolver=dependency_resolver,
+      dependency_mode=resolved_dependency_mode,
+    )
+
   _validate_assembled_plan(
     evidence_resolution=evidence_resolution,
     local_plan=local_plan,
@@ -112,6 +130,59 @@ def build_execution_impact_plan(
     expected_dataset_keys=assessed_dataset_keys,
   )
   return final_plan
+
+
+def _verify_view_reuse(
+  *,
+  local_plan: ExecutionImpactPlan,
+  propagated_plan: ExecutionImpactPlan,
+  target_datasets: tuple[Any, ...],
+  resolver: Callable[[tuple[Any, ...]], Mapping[str, bool | None]] | None,
+) -> ExecutionImpactPlan:
+  """Strengthen provisional REUSE decisions before they become executable."""
+  reuse_keys = {item.dataset_key for item in propagated_plan.items if item.decision == "REUSE"}
+  if not reuse_keys:
+    return local_plan
+  candidates = tuple(td for td in target_datasets if _target_dataset_key(td) in reuse_keys)
+  try:
+    availability = resolver(candidates) if resolver is not None else {}
+    if not isinstance(availability, Mapping):
+      availability = {}
+  except Exception:
+    availability = {}
+
+  verified = []
+  for item in local_plan.items:
+    if item.dataset_key not in reuse_keys:
+      verified.append(item)
+      continue
+    exists = availability.get(item.dataset_key)
+    if exists is True:
+      decision = item.decision
+      reasons = item.reason_codes
+      message = "Managed view is present in the target catalog."
+    elif exists is False:
+      decision = "FULL_REBUILD"
+      reasons = ("PHYSICAL_STATE_DRIFT",)
+      message = "Managed view is missing; the normal view creation path must run."
+    else:
+      decision = "BLOCKED"
+      reasons = ("PHYSICAL_STATE_UNAVAILABLE",)
+      message = "Managed view availability could not be established; REUSE is unsafe."
+    known = exists is True or exists is False
+    physical_evidence = ExecutionImpactEvidenceReference(
+      evidence_type="physical_state",
+      evidence_key=f"view:{item.dataset_key}",
+      status="available" if known else "unavailable",
+      required=True,
+      fingerprint=_stable_json_hash({"dataset_key": item.dataset_key, "exists": exists}) if known else None,
+      message=message,
+    )
+    verified.append(replace(
+      item, decision=decision, reason_codes=reasons,
+      evidence=item.evidence + (physical_evidence,),
+    ))
+  return replace(local_plan, items=tuple(verified))
 
 
 def _validate_authoritative_inputs(

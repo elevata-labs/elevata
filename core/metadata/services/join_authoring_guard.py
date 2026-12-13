@@ -30,6 +30,7 @@ from django.db import IntegrityError, transaction
 
 from metadata.generation.join_contract import (
   active_join_column_names, assess_join_structure, join_input_aliases,
+  direct_projection_requires_nullable,
 )
 from metadata.models import TargetDataset, TargetColumnInput, target_dataset_dependency_path
 from metadata.generation.query_contract import _select_authored_column_names
@@ -130,7 +131,7 @@ class _Definition:
     return visible
 
 
-def _supported_definition(td):
+def _supported_definition(td, *, allow_aggregate=False):
   reason = preserving_query_mutation_block_reason(td)
   if reason:
     raise QueryGraphMutationError(reason)
@@ -143,6 +144,7 @@ def _supported_definition(td):
     return []
   chain = []
   visited = set()
+  aggregate_seen = False
   node = head
   while node is not None:
     if node.pk in visited or node.target_dataset_id != td.pk or not node.active:
@@ -162,8 +164,12 @@ def _supported_definition(td):
           "Compatible JOIN changes require a Base SELECT that uses the dataset definition directly. "
           "This dataset uses an explicit Base SELECT projection."
         )
+      if aggregate_seen and any(n.node_type == "window" for n in chain):
+        raise QueryGraphMutationError("Compatible aggregate predicate edits require a local SELECT/FILTER/AGGREGATE chain without WINDOW operators.")
       return list(reversed(chain))
-    if node.node_type not in {"filter", "window"}:
+    if node.node_type == "aggregate" and allow_aggregate and not aggregate_seen:
+      aggregate_seen = True
+    elif node.node_type not in {"filter", "window"}:
       raise QueryGraphMutationError(
         f"Compatible JOIN changes support local SELECT/FILTER/WINDOW chains. "
         f"This query chain contains an unsupported '{node.node_type}' operator."
@@ -223,6 +229,22 @@ def _query_input_origins(td, definition, chain, *, track_authored=False):
   for node in chain[1:]:
     if node.node_type == "filter":
       predicate_contract_to_ast(node.filter.predicate, column_resolver=resolve)
+    elif node.node_type == "aggregate":
+      aggregate = node.aggregate
+      groups = list(aggregate.group_keys.all())
+      measures = list(aggregate.measures.all())
+      for group in groups:
+        require(group.input_column_name)
+      for measure in measures:
+        require(measure.input_column_name)
+        if measure.order_by_id:
+          for item in measure.order_by.items.all():
+            require(item.input_column_name)
+      visible = {(g.output_name or g.input_column_name).strip().lower() for g in groups}
+      visible.update(m.output_name.strip().lower() for m in measures)
+      # An aggregate is a projection boundary; raw inputs cannot pass it.
+      available.clear()
+      authored.clear()
     else:
       columns = list(node.window.columns.filter(active=True))
       for column in columns:
@@ -270,7 +292,7 @@ def _edge_complete(join):
   return join.join_type == "cross" or bool(join.predicates.all())
 
 
-def _assert_compatible_definition(td, before, after, query_origins):
+def _assert_compatible_definition(td, before, after, query_origins, *, aggregate_group_names=()):
   old_inputs, new_inputs = before.by_id(), after.by_id()
   if any(i.upstream_target_dataset_id is None for i in after.inputs):
     raise QueryGraphMutationError("Compatible JOINs require upstream target datasets.")
@@ -338,7 +360,13 @@ def _assert_compatible_definition(td, before, after, query_origins):
         for column in columns:
           if not column["active"]:
             continue
-          if column["system_role"] and (column["pk"] in right_column_ids or
+          # An unchanged aggregate grouping defines group identity, not the
+          # membership of the input rows. A predicate edit may change membership
+          # just as a FILTER edit can. Adopted SKs and measure identities remain
+          # protected; the normal nullability check still applies to right inputs.
+          grouped_bk = (column["system_role"] == "business_key" and
+                        column["target_column_name"].casefold() in aggregate_group_names)
+          if column["system_role"] and not grouped_bk and (column["pk"] in right_column_ids or
               column["lineage_origin"] == "query_derived"):
             raise QueryGraphMutationError(
               f"Join #{old.join_order} cannot change matching semantics for identity column '{column['target_column_name']}'.")
@@ -346,10 +374,13 @@ def _assert_compatible_definition(td, before, after, query_origins):
               and not column["nullable"]):
             raise QueryGraphMutationError(
               f"Join #{old.join_order} may introduce NULLs for non-nullable column '{column['target_column_name']}'.")
-        if new.join_type == "left" and any(
+        # A hidden right input is already potentially NULL under a LEFT JOIN.
+        # Predicate edits change row membership, not that structural property.
+        # A transition to LEFT introduces a new null-extension possibility.
+        if old.join_type != "left" and new.join_type == "left" and any(
             input_id == old.right_input_id for input_id in query_origins.values()):
           raise QueryGraphMutationError(
-            f"Join #{old.join_order} supplies a hidden FILTER or WINDOW input; LEFT matching changes cannot establish its nullability contract.")
+            f"Join #{old.join_order} supplies a hidden query input; switching to LEFT cannot establish its nullability contract.")
   for join in after.joins:
     old = old_edges.get(join.pk)
     if old is not None and _edge_signature(old) == _edge_signature(join):
@@ -358,6 +389,32 @@ def _assert_compatible_definition(td, before, after, query_origins):
     if reason:
       raise QueryGraphMutationError(reason.message)
   _assert_projection_origins(td, after)
+
+
+def _aggregate_chain_contract(chain):
+  """Capture the unchanged grouping, measures and surrounding filters."""
+  contract = []
+  for node in chain:
+    if node.node_type == "filter":
+      detail = node.filter
+      contract.append((node.pk, "filter", detail.input_node_id, detail.predicate))
+    elif node.node_type == "aggregate":
+      detail = node.aggregate
+      contract.append((node.pk, "aggregate", detail.input_node_id, detail.mode,
+        list(detail.group_keys.order_by("pk").values("pk", "input_column_name", "output_name", "ordinal_position")),
+        list(detail.measures.order_by("pk").values("pk", "input_column_name", "output_name", "function",
+          "ordinal_position", "distinct", "delimiter", "order_by_id"))))
+    else:
+      contract.append((node.pk, node.node_type))
+  return contract
+
+
+def _predicate_only_change(before, after):
+  old_inputs, old_edges = before.signature
+  new_inputs, new_edges = after.signature
+  return (old_inputs == new_inputs and
+          tuple((pk, sig[:5]) for pk, sig in old_edges) ==
+          tuple((pk, sig[:5]) for pk, sig in new_edges))
 
 
 def _dataset_shape(td):
@@ -392,8 +449,17 @@ def preserve_join_definition_contract(dataset, actor=None):
       # Validate the starting definition, but do not block unrelated edits to
       # datasets whose query shape is outside compatible JOIN authoring.
       before_error = None
+      aggregate_scope = False
       try:
-        chain = _supported_definition(td)
+        try:
+          chain = _supported_definition(td)
+        except QueryGraphMutationError as original:
+          try:
+            chain = _supported_definition(td, allow_aggregate=True)
+          except QueryGraphMutationError:
+            raise original
+          aggregate_scope = any(n.node_type == "aggregate" for n in chain)
+        before_aggregate_chain = _aggregate_chain_contract(chain) if aggregate_scope else None
         before_query_origins = _query_input_origins(td, before, chain)
         _assert_projection_origins(td, before)
         if not before_pending and _output_contract(td) != expected:
@@ -410,12 +476,24 @@ def preserve_join_definition_contract(dataset, actor=None):
           return
         if before_error:
           raise QueryGraphMutationError(before_error)
-        chain = _supported_definition(td)
+        if aggregate_scope and (before_pending or not _predicate_only_change(before, after)):
+          raise QueryGraphMutationError(
+            "Compatible JOIN changes with an aggregate support only predicate edits on a complete existing JOIN definition."
+          )
+        chain = _supported_definition(td, allow_aggregate=aggregate_scope)
+        if aggregate_scope and _aggregate_chain_contract(chain) != before_aggregate_chain:
+          raise QueryGraphMutationError("Predicate edits must preserve the existing aggregate query definition.")
         if before_shape != _dataset_shape(td):
           raise QueryGraphMutationError("Change the JOIN inputs separately from other dataset contract settings.")
         if before_metadata != _metadata_contract(td):
           raise QueryGraphMutationError("JOIN authoring cannot change the existing column contract, including its lineage and identity.")
-        _assert_compatible_definition(td, before, after, before_query_origins)
+        aggregate_group_names = {
+          (g.output_name or g.input_column_name).strip().casefold()
+          for n in chain if n.node_type == "aggregate"
+          for g in n.aggregate.group_keys.all()
+        } if aggregate_scope else set()
+        _assert_compatible_definition(td, before, after, before_query_origins,
+                                      aggregate_group_names=aggregate_group_names)
         if _query_input_origins(td, after, chain) != before_query_origins:
           raise QueryGraphMutationError("JOIN changes must preserve existing FILTER and WINDOW input origins.")
         assessment = assess_join_structure(after.inputs, after.joins)
@@ -423,6 +501,8 @@ def preserve_join_definition_contract(dataset, actor=None):
         if hard:
           raise QueryGraphMutationError(" ".join(hard))
         if assessment.issues:
+          if aggregate_scope:
+            raise QueryGraphMutationError("Predicate edits with an aggregate must retain a complete JOIN definition.")
           return  # Keep all output metadata intact until the JOIN is complete.
         if _output_contract(td) != expected:
           raise QueryGraphMutationError("The compatible JOIN would alter the existing output projection.")
@@ -473,12 +553,29 @@ def evolve_join_column_contract(dataset, actor=None):
           if (column["system_role"] != old["system_role"] or
               column["surrogate_expression"] != old["surrogate_expression"]):
             raise QueryGraphMutationError(f"Column '{old['target_column_name']}' has a protected identity contract.")
-          if (column["portable_expression"] != old["portable_expression"] or
-              [i for i in old_links if i["target_column_id"] == pk] !=
-              [i for i in new_links if i["target_column_id"] == pk]):
+          previous_links = [i for i in old_links if i["target_column_id"] == pk]
+          current_links = [i for i in new_links if i["target_column_id"] == pk]
+          if previous_links != current_links:
             raise QueryGraphMutationError(f"Column '{old['target_column_name']}' must retain its existing input binding during JOIN column evolution.")
+          if column["portable_expression"] != old["portable_expression"]:
+            # A user-authored replacement expression can restore an already
+            # declared NOT NULL contract on a nullable input. Do not infer the
+            # expression's result or change its established input binding.
+            links = list(TargetColumnInput.objects.filter(target_column_id=pk, active=True)
+                         .select_related("upstream_target_column"))
+            explicit_replacement = (
+              not old["system_role"] and not old["is_system_managed"]
+              and old["nullable"] is False and column["nullable"] is False
+              and column["portable_expression"] is not None
+              and old["target_column_name"].lower() not in origins
+              and len(links) == 1 and links[0].upstream_target_column_id
+              and links[0].portable_expression is None
+              and direct_projection_requires_nullable(td, links[0].upstream_target_column)
+            )
+            if not explicit_replacement:
+              raise QueryGraphMutationError(f"Column '{old['target_column_name']}' must retain its existing expression during JOIN column evolution.")
 
-      with evolve_query_output_contract(td, actor=actor, allow_window=True):
+      with evolve_query_output_contract(td, actor=actor, allow_window=True, allow_nullable_widening=True):
         yield td
         td.refresh_from_db()
         validate_columns()
