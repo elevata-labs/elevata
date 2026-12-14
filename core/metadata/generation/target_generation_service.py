@@ -1824,7 +1824,14 @@ class TargetGenerationService:
           update_fields.append("nullable")
 
         draft_role = (getattr(col_draft, "system_role", "") or "").strip()
-        if draft_role and target_col_obj.system_role != draft_role:
+        # Mirror the planner: removing a source key clears its mapped BK role,
+        # without clearing unrelated technical roles on an empty draft.
+        if (
+          draft_role or (
+            src_col_id is not None
+            and target_col_obj.system_role == "business_key"
+          )
+        ) and target_col_obj.system_role != draft_role:
           target_col_obj.system_role = draft_role
           update_fields.append("system_role")
 

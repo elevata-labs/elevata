@@ -63,3 +63,33 @@ def test_runtime_pepper_token_resolves_only_during_dsl_parsing(monkeypatch):
 
   assert "runtime-secret" in sql
   assert "{runtime:pepper}" not in sql
+
+
+@pytest.mark.parametrize(
+  "dialect_name, string_type",
+  [("mssql", "NVARCHAR(MAX)"), ("fabric_warehouse", "VARCHAR(MAX)")],
+)
+def test_tsql_single_attribute_row_hash(dialect_name, string_type):
+  dialect = get_active_dialect(dialect_name)
+  expr = parse_surrogate_dsl(
+    "HASH256(CONCAT_WS('|', COALESCE({expr:name}, 'null_replaced')))",
+    table_alias="s",
+  )
+  expected_input = (
+    f"CONCAT_WS('|', COALESCE(CAST(s.name AS {string_type}), 'null_replaced'), NULL)"
+  )
+  assert dialect.render_expr(expr) == dialect.hash_expression(expected_input)
+
+
+@pytest.mark.parametrize("dialect_name", ["mssql", "fabric_warehouse"])
+def test_tsql_concat_ws_preserves_multi_value_and_null_semantics(dialect_name):
+  from metadata.rendering.expr import FuncCall, Literal
+
+  dialect = get_active_dialect(dialect_name)
+  for values, expected in [
+    ([Literal("a"), Literal("b")], "CONCAT_WS('|', 'a', 'b')"),
+    ([Literal("a")], "CONCAT_WS('|', 'a', NULL)"),
+    ([Literal(None)], "CONCAT_WS('|', NULL, NULL)"),
+  ]:
+    expr = FuncCall(name="CONCAT_WS", args=[Literal("|")] + values)
+    assert dialect.render_expr(expr) == expected

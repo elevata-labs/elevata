@@ -50,7 +50,13 @@ from metadata.architecture.execution_run_plan_state import (
   execution_run_plan_planned_state_path,
   load_execution_run_plan_planned_state,
   unavailable_execution_run_plan_architecture_drift,
+  require_execution_run_plan_applied_binding,
 )
+from metadata.architecture.applied_state import (
+  applied_dataset_keys, external_contract_needs_verification,
+  is_external_ingestion_handoff, persist_applied_architecture_state,
+)
+from metadata.architecture.scope import dataset_keys_from_execution_items
 from metadata.architecture.paths import (
   resolve_architecture_artifact_context,
 )
@@ -105,59 +111,51 @@ def _persist_planned_architecture_state(
   *,
   plan: ExecutionRunPlan,
   planned_state: ArchitectureState,
+  outcomes: tuple[dict[str, object], ...],
 ) -> Path:
-  """
-  Strictly persist and verify the successfully applied architecture state.
-
-  Distributed scheduler steps intentionally do not advance Architecture State.
-  The finalizer is the single controlled writer after every bound dataset
-  outcome has been validated as successful.
-  """
+  """Commit only contracts covered by validated scheduler outcomes."""
   context = resolve_architecture_artifact_context(
     profile_name=plan.profile_name,
     target_system_short=plan.target_system_short,
   )
-
   try:
-    state_store = ArchitectureStateStore(
-      context=context
+    if any(col.unknown_contract_fields for ds in planned_state.datasets for col in ds.column_states):
+      raise ValueError("Run Plan predates the complete column contract. Finalize with its original version or verify applied contracts using elevata_state --reconcile-dataset before creating a new Run Plan.")
+    binding = require_execution_run_plan_applied_binding(plan=plan, planned_state=planned_state)
+    results = [payload["outcome"] for payload in outcomes]
+    applied_keys = applied_dataset_keys(results)
+    for result in results:
+      if result["dataset"] in applied_keys:
+        continue
+      if is_external_ingestion_handoff(result) and not external_contract_needs_verification(
+        dataset_key=result["dataset"], recorded_state=binding.expected_state,
+        current_state=planned_state,
+      ):
+        continue
+      raise ValueError(f"Dataset {result['dataset']} lacks applied contract evidence.")
+    relevant = dataset_keys_from_execution_items(plan.dataset_keys, architecture_state=planned_state)
+    complete = plan.scope_mode == "all" and relevant == set(planned_state.datasets_by_key)
+    state_store = ArchitectureStateStore(context=context)
+    _, recorded = persist_applied_architecture_state(
+      store=state_store,
+      expected_state=binding.expected_state,
+      current_state=planned_state,
+      dataset_keys=applied_keys,
+      relevant_dataset_keys=relevant,
+      complete_scope=complete,
+      initial_scope_verified=binding.initial_scope_verified,
+      allow_rebase=plan.dependency_mode != "target_only",
+      approved_retirement=binding.approved_retirement,
+      allow_already_applied=True,
     )
-    state_path = state_store.state_file_path()
-    state_store.save(planned_state)
-    recorded_state = state_store.load()
+    if recorded is None:
+      raise ValueError("No applied Architecture State could be established from the scheduler outcomes.")
+    return state_store.state_file_path()
   except Exception as exc:
     raise CommandError(
-      "Execution Run Plan Architecture State could not be "
-      f"persisted: {exc}"
+      "Execution Run Plan Architecture State could not be persisted: "
+      f"{exc} Physical operations may already have completed. Do not retry blindly."
     ) from exc
-
-  if recorded_state is None:
-    raise CommandError(
-      "Execution Run Plan Architecture State could not be "
-      f"reloaded after persistence: {state_path}"
-    )
-
-  recorded_fingerprint = str(
-    getattr(
-      recorded_state,
-      "fingerprint",
-      "",
-    )
-    or ""
-  ).strip()
-
-  if (
-    recorded_fingerprint
-    != plan.architecture_fingerprint
-  ):
-    raise CommandError(
-      "Persisted Architecture State fingerprint does not match "
-      "the finalized Execution Run Plan: "
-      f"planned={plan.architecture_fingerprint} "
-      f"recorded={recorded_fingerprint or '<missing>'}."
-    )
-
-  return state_path
 
 
 def _resolve_existing_finalized_state_path(
@@ -177,9 +175,9 @@ def _resolve_existing_finalized_state_path(
   recorded_state = state_store.load()
 
   if recorded_state is None:
-    return _persist_planned_architecture_state(
-      plan=plan,
-      planned_state=planned_state,
+    raise CommandError(
+      "Finalized Run Plan has no readable recorded Architecture State. "
+      "Restore or reconcile the baseline; finalization evidence is not a current global baseline."
     )
 
   return state_path
@@ -253,17 +251,14 @@ def _persist_recovered_architecture_state(
   """
   state_path = state_store.state_file_path()
   try:
-    existing_state = state_store.load()
-    if existing_state is not None:
-      if existing_state.fingerprint != recovered_state.fingerprint:
+    def establish(existing_state):
+      if existing_state is not None and existing_state != recovered_state:
         raise ValueError(
-          "Another Architecture State was persisted while recovery was "
-          "running."
+          "Another Architecture State was persisted while recovery was running."
         )
-      return state_path
+      return recovered_state
 
-    state_store.save(recovered_state)
-    recorded_state = state_store.load()
+    _, recorded_state = state_store.update(establish)
   except Exception as exc:
     raise CommandError(
       "Recovered Architecture State could not be persisted: "
@@ -549,6 +544,7 @@ def finalize_execution_run_plan(
   state_path = _persist_planned_architecture_state(
     plan=plan,
     planned_state=planned_state,
+    outcomes=outcomes,
   )
 
   try:

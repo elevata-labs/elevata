@@ -43,6 +43,7 @@ from metadata.architecture.paths import (
 
 EXECUTION_RUN_PLAN_ARTIFACT_TYPE = "execution_run_plan"
 EXECUTION_RUN_PLAN_ARTIFACT_VERSION = 1
+APPLIED_BINDING_RUN_PLAN_ARTIFACT_VERSION = 2
 
 ExecutionRunPlanScopeMode = Literal[
   "target_dataset",
@@ -137,7 +138,12 @@ class ExecutionRunPlan:
     ...,
   ]
 
+  applied_state_binding: str | None = None
+
   def __post_init__(self) -> None:
+    if self.applied_state_binding is not None:
+      if not isinstance(self.applied_state_binding, str) or not self.applied_state_binding:
+        raise ValueError("Invalid Execution Run Plan applied-state binding.")
     run_plan_id = _required_text(
       self.run_plan_id,
       label="Execution Run Plan id",
@@ -415,7 +421,9 @@ class ExecutionRunPlan:
     """
     payload = {
       "artifact_type": EXECUTION_RUN_PLAN_ARTIFACT_TYPE,
-      "artifact_version": EXECUTION_RUN_PLAN_ARTIFACT_VERSION,
+      "artifact_version": (APPLIED_BINDING_RUN_PLAN_ARTIFACT_VERSION
+                           if self.applied_state_binding is not None
+                           else EXECUTION_RUN_PLAN_ARTIFACT_VERSION),
       "run_plan_id": self.run_plan_id,
       "batch_run_id": self.batch_run_id,
       "created_at": self.created_at,
@@ -444,6 +452,9 @@ class ExecutionRunPlan:
       ],
     }
 
+    if self.applied_state_binding is not None:
+      payload["applied_state_binding"] = self.applied_state_binding
+
     if include_fingerprint:
       payload["run_plan_fingerprint"] = self.run_plan_fingerprint
 
@@ -469,6 +480,7 @@ def build_execution_run_plan(
   execution_plan_fingerprint: str,
   root_dataset_keys: tuple[str, ...],
   impact_selection: ExecutionImpactSelection,
+  applied_state_binding: str | None = None,
 ) -> ExecutionRunPlan:
   """
   Build one public run plan from an executable impact selection.
@@ -497,6 +509,7 @@ def build_execution_run_plan(
     execution_plan_fingerprint=execution_plan_fingerprint,
     root_dataset_keys=root_dataset_keys,
     dataset_decisions=impact_selection.dataset_decisions,
+    applied_state_binding=applied_state_binding,
   )
 
 
@@ -622,18 +635,15 @@ def execution_run_plan_from_dict(
       f"{payload.get('artifact_type')}"
     )
 
-  if (
-    payload.get("artifact_version")
-    != EXECUTION_RUN_PLAN_ARTIFACT_VERSION
-  ):
-    raise ValueError(
-      "Unsupported Execution Run Plan artifact version: "
-      f"{payload.get('artifact_version')}"
-    )
-
+  version = payload.get("artifact_version")
+  if version not in (EXECUTION_RUN_PLAN_ARTIFACT_VERSION, APPLIED_BINDING_RUN_PLAN_ARTIFACT_VERSION):
+    raise ValueError(f"Unsupported Execution Run Plan artifact version: {version}")
+  bound = version == APPLIED_BINDING_RUN_PLAN_ARTIFACT_VERSION
+  if bound and not isinstance(payload.get("applied_state_binding"), str):
+    raise ValueError("Execution Run Plan requires an applied-state binding.")
   _require_exact_keys(
     payload,
-    expected=_PAYLOAD_KEYS,
+    expected=_PAYLOAD_KEYS | ({"applied_state_binding"} if bound else set()),
     label="Execution Run Plan payload",
   )
 
@@ -699,6 +709,7 @@ def execution_run_plan_from_dict(
       for dataset_key in raw_root_dataset_keys
     ),
     dataset_decisions=tuple(dataset_decisions),
+    applied_state_binding=payload.get("applied_state_binding"),
   )
 
   dataset_count = _require_non_negative_int(
@@ -1023,8 +1034,7 @@ def _require_exact_keys(
     details.append("unexpected: " + ", ".join(unexpected))
 
   raise ValueError(
-    f"{label} fields do not match artifact version "
-    f"{EXECUTION_RUN_PLAN_ARTIFACT_VERSION}; "
+    f"{label} fields do not match artifact version; "
     + "; ".join(details)
     + "."
   )

@@ -171,17 +171,143 @@ The persisted runtime baseline directory is configured via:
 ELEVATA_ARCH_STATE_DIR=.elevata/state
 ```
 
-The load runner builds the current Architecture State during execution planning and uses it for architecture diffing, MigrationPlan derivation, impact planning, and guard checks. The current state represents the active metadata contract; inactive TargetDatasets are excluded from executable state.
+The load runner builds the current Architecture State during execution planning and uses it for architecture diffing, MigrationPlan derivation, impact planning, and guard checks.
 
-The persisted runtime baseline represents the architecture that was successfully applied to one profile and target system. Scheduler-managed runs do not persist whatever metadata happens to be current at finalization time. They persist the immutable Planned Architecture State that was bound to the Execution Run Plan.
- 
-When no recorded baseline exists, a successful local initial deployment can establish a partial Applied Architecture State. A first scoped deployment requires its usual approval and a fresh managed target. Before executing, read-only physical discovery verifies the remaining managed dataset scope as well as the selected scope; the initial record contains only successfully applied dataset contracts, not the full metadata-defined state or the discovered physical snapshot. Existing managed targets without a recorded state require recovery of the original baseline or full-scope reconciliation. Full-scope initial deployment retains its existing verified-empty-target approval exemption. Physical discovery requires sufficient target catalog visibility. A guarded recovery path exists for legacy interrupted scheduler deployments that completed before Planned Architecture State snapshots were introduced.
+The current state represents the active metadata contract; inactive TargetDatasets are excluded from executable state.
 
-A successful local scoped load advances the recorded Architecture State only for datasets covered by successful execution outcomes. Other datasets retain their previous baseline entries, so unapplied additions, modifications and retirements remain visible. A Calendar runtime contract is advanced only when its owning dataset is covered. Scoped semantic evidence does not establish a model or dimension contract against datasets that have not yet been applied.
+### Applied baseline and initial deployment
 
-In a successful local controlled execution, metadata-only retirements are applied separately from dataset execution outcomes. The retirement selection is bound to the approved Architecture Change Report and its previous and current architecture snapshots. Only the approved removed dataset contracts and their removed semantic contracts are reconciled. A full or schema review can authorize retirement even though the retired datasets have no execution steps; other scoped loads preserve unrelated retirements. No physical DROP is generated. A direct load without a controlled retirement selection does not implicitly accept pending retirements.
+The persisted runtime baseline represents the architecture that was successfully applied to one profile and target system.
 
-Dry runs never advance the applied baseline. A successful scoped load can establish a partial recorded baseline, but discovery alone never establishes an applied contract. A failed load, or a load with no applied dataset outcomes and no approved retirements, does not create an initial state. Externally ingested RAW datasets that are skipped by the runner are not counted as applied outcomes merely because ingestion was skipped. A new or changed external RAW contract requires a positive read-only catalog verification after the existing non-destructive landing provisioning path, if provisioning is enabled. The physical object must be a table with every active declared column, matching native datatype (including its exposed parameters, normalized for known native aliases) and declared nullability. Missing or ambiguous evidence blocks application; extra physical columns may remain. A verified landing is recorded separately from data ingestion, which remains skipped and externally owned. An unchanged recorded external contract is retained without repeating this contract-adoption verification. The check is triggered by additions and changes represented in the Architecture State; it does not certify external population, freshness, ongoing drift absence or data-level constraints.
+Scheduler-managed runs do not persist whatever metadata happens to be current at finalization time. They advance only the contracts evidenced by successful outcomes from the immutable Planned Architecture State bound to the Execution Run Plan.
+
+When no recorded baseline exists, a successful local initial deployment can establish a partial Applied Architecture State.
+
+A first scoped deployment requires its usual approval and a fresh managed target. Before executing, read-only physical discovery verifies the remaining managed dataset scope as well as the selected scope; the initial record contains only successfully applied dataset contracts, not the full metadata-defined state or the discovered physical snapshot.
+
+Existing managed targets without a recorded state require recovery of the original baseline or full-scope reconciliation. Full-scope initial deployment retains its existing verified-empty-target approval exemption. Physical discovery requires sufficient target catalog visibility.
+
+A guarded recovery path exists for legacy interrupted scheduler deployments that completed before Planned Architecture State snapshots were introduced.
+
+A successful local or scheduler-managed scoped load advances the recorded Architecture State only for datasets covered by successful execution outcomes. Other datasets retain their previous baseline entries, so unapplied additions, modifications and retirements remain visible.
+
+A Calendar runtime contract is advanced only when its owning dataset is covered. Scoped semantic evidence does not establish a model or dimension contract against datasets that have not yet been applied.
+
+### Atomic state persistence
+
+Local and scheduler applied-state persistence uses a short, context-local filesystem writer lock around the read, conflict check, merge and atomic replacement. Independent structural scope changes can be merged against the reviewed baseline without losing previously recorded contracts.
+
+A changed relevant dataset contract, concurrent semantic change, full-scope or retirement review conflict, or a target-only run with a changed baseline requires a fresh review rather than silently overwriting the recorded state. An unchanged state is not rewritten.
+
+This lock does not serialize physical dataset execution or replace coordination of overlapping physical writes. All processes that update the same baseline must share a filesystem with reliable OS-level locking and atomic replacement semantics.
+
+If persistence fails after physical operations, inspect the execution evidence and reconcile the target before retrying; a failed state commit does not roll back physical operations.
+
+### Metadata-only retirements
+
+In a successful controlled execution (local or scheduler-managed), metadata-only retirements are applied separately from dataset execution outcomes. The retirement selection is bound to the approved Architecture Change Report and its previous and current architecture snapshots. Only the approved removed dataset contracts and their removed semantic contracts are reconciled.
+
+A full or schema review can authorize retirement even though the retired datasets have no execution steps; other scoped loads preserve unrelated retirements.
+
+No physical DROP is generated. A direct load without a controlled retirement selection does not implicitly accept pending retirements.
+
+Dry runs never advance the applied baseline. A successful scoped load can establish a partial recorded baseline, but discovery alone never establishes an applied contract. A failed load, or a load with no applied dataset outcomes and no approved retirements, does not create an initial state.
+
+### External RAW landing contracts
+
+Externally ingested RAW datasets that are skipped by the runner are not counted as applied outcomes merely because ingestion was skipped. A new or changed external RAW contract requires a positive read-only catalog verification after the existing non-destructive landing provisioning path, if provisioning is enabled.
+
+The physical object must be a table with every active declared column, matching native datatype (including its exposed parameters, normalized for known native aliases) and declared nullability. Missing or ambiguous evidence blocks application; extra physical columns may remain.
+
+A verified landing is recorded separately from data ingestion, which remains skipped and externally owned. An unchanged recorded external contract is retained without repeating this contract-adoption verification.
+
+The check is triggered by additions and changes represented in the Architecture State; it does not certify external population, freshness, ongoing drift absence or data-level constraints.
+
+External ingestion delegates data population, not modeled landing schema ownership.
+
+For an existing recorded landing contract, controlled execution and bound scheduler runs can apply planned nullable column additions and lossless string/decimal widening where the target dialect supports in-place DDL and automatic target table provisioning is enabled.
+
+Every active declared column must match either its reviewed prior shape (for a permitted pending change) or its desired shape before any DDL runs. The new shape is verified again before recording the contract.
+
+Pause external writers and concurrent schema changes during this operation. No table replacement, truncation, destructive DDL, unplanned drift repair, or unsafe type override is permitted on this path.
+
+Unsupported changes require externally coordinated schema evolution and subsequent contract verification; the regular architecture review remains mandatory for controlled execution. Direct loads without a bound execution plan do not automatically evolve an existing external landing table.
+
+### Administrative reconciliation
+
+If a physical change has already completed but its applied-state commit did not, or a separately managed migration has established the declared dataset contracts, an administrator can reconcile the recorded state without re-running data loads. This is a recovery operation, not a bypass for executing a pending migration.
+
+Pause loads, scheduler finalization and metadata edits for the entire reconciliation (including review and confirmation), and retain verified backups. The target catalog must be visible to the configured connection.
+
+Restoring a known-good baseline backup is preferred to reconstructing a lost baseline.
+
+Review explicitly selected datasets (repeat `--reconcile-dataset` for a multi-dataset scope):
+
+```bash
+python manage.py elevata_state --target-system tstdwh --reconcile-dataset raw.raw_sap_lfa1
+```
+
+The active profile is used for both the target connection and baseline context. Alternatively, `--reconcile-all-recorded` selects the datasets in an existing recorded baseline, not all declared metadata.
+
+Review prints before/after dataset contracts and a reconciliation fingerprint without writing the baseline. Verify the selected data, identities, history, dependencies and other non-catalog semantics independently before confirming.
+
+Re-run the same command with `--confirm-reconciliation <reconciliation_fingerprint> --reason "<evidence and reason>"` to explicitly attest that the selected declared dataset contracts are already established. No DDL or DML is performed by either invocation.
+
+The command rechecks physical structure on confirmation.
+
+Tables require positive catalog evidence for relation kind, active column names, compatible native types and nullability; extra retained table columns are allowed.
+
+Views require positive view-kind evidence and matching active output columns and types; inferred string widths and view nullability are not certified.
+
+Catalog verification cannot establish historical identities, data correctness, view SQL or the full transformation definition. The operator's attestation is distinct from the catalog evidence. Unsupported or incomplete catalog evidence fails closed.
+
+Only selected dataset contracts advance. Unrelated dataset contracts and existing Semantic Catalog contracts remain unchanged; semantic changes must still go through their normal review and application path. Pending dataset renames are not implicitly retired by reconciliation.
+
+When the baseline is absent, explicitly select every existing managed relation; the command checks that no existing or unverified active declared relations remain outside that scope. This reconstructs declared dataset contracts, not unknown historical or retired contracts.
+
+An unreadable existing file requires restoration of a verified backup. No metadata or target data are repaired by this command.
+
+Confirmation is bound to the reviewed runtime, baseline, declared state and selected scope. The shared atomic state store rejects a changed baseline; metadata drift invalidates the review.
+
+A recorded transition is preceded by a JSON operator-attestation record under the runtime state's `reconciliations/` directory. The record authorizes the transition and is not by itself evidence that the subsequent write completed.
+
+Identical state is not rewritten. The old unverified `elevata_state --store` option is rejected; use `--output` for exports and the explicit reconciliation workflow for applied-state recovery.
+
+### Column contract completeness and upgrades
+
+The recorded Column State includes `max_length`, `decimal_precision`, `decimal_scale` and `surrogate_expression`. These properties participate in architecture fingerprints, change reports and immutable scheduler snapshots.
+
+A present JSON `null` is an explicit unset value. An absent property is unknown historical evidence, not an unset value.
+
+Older snapshots remain readable and retain their original fingerprints; the state format supports mixed legacy and complete dataset contracts without silently enriching unselected datasets.
+
+An existing dataset with unknown column-contract properties must be reconciled before the affected execution scope advances. No data rebuild or global state rewrite is required solely by the upgrade.
+
+Pause loads, retain a verified backup and compare current metadata against the actually applied definitions. Use the administrative review and confirmation described above; for verified unchanged recorded datasets, `--reconcile-all-recorded` is a convenient batched option.
+
+If there are pending changes, reconcile only verified scopes, or restore the last applied metadata through the normal metadata workflows before attesting and reapplying the changes.
+
+If a recorded relation is missing, investigate the missing data and restore or deliberately provision the intended physical state before attesting it. Do not edit or delete the recorded JSON to bypass the gate.
+
+Catalog discovery alone cannot establish historical logical type dimensions or stored expressions; a missing baseline on a populated target likewise requires verified reconciliation. Newly deployed datasets have no historical contract to reconcile.
+
+Complete scheduler runs before upgrading; an unfinalized older plan cannot advance a legacy snapshot under the extended contract. If a legacy interrupted deployment cannot establish its historical contract, use the administrative reconciliation workflow after verifying its outcomes and data.
+
+### Identity changes and execution safety
+
+A changed stored expression on an existing dataset, or an identity role change on an existing RAWCORE or higher-layer dataset, is a `RECONCILE_COLUMN` policy block rather than an automatic physical ALTER or rebuild. This also applies to identity column additions, removals and activation changes on existing datasets.
+
+A RAW or STAGE role-only update does not itself require an ALTER COLUMN. Known physical type dimension changes continue through normal migration planning and dialect-specific materialization preflight.
+
+Reconciliation is not approval for an unperformed migration: restore the applied definition or independently migrate and verify the data, history and every affected dependency before attesting the new contract.
+
+The new contract gate is evaluated for direct loads as well as controlled and scheduler runs when the architecture comparison is available.
+
+Unguarded direct loads without a recorded baseline retain their existing best-effort architecture diagnostics when state construction fails. Use controlled execution for an authoritative safety review.
+
+Neither this guard nor reconciliation automatically rewrites history or guarantees detection of arbitrary transformation or runtime configuration changes.
+
+### View reuse and physical availability
 
 A prospective view `REUSE` decision requires current target-catalog evidence. A missing view with an otherwise unchanged architecture contract is scheduled for `FULL_REBUILD` using its normal view creation path (`PHYSICAL_STATE_DRIFT`). Unknown availability or a conflicting relation kind blocks reuse (`PHYSICAL_STATE_UNAVAILABLE`).
 
@@ -439,16 +565,30 @@ python manage.py elevata_run_plan \
   --output .artifacts/sales.run_plan.json
 ```
 
-The Run Plan binds the scope identity, explicit root dataset keys, exact resolved dataset order, dependency mode, review status, approval identifier, Architecture State fingerprint, report fingerprint, Execution Impact fingerprint, Execution Preview fingerprint, and ExecutionPlan fingerprint. For a Partial Load, changing the explicit root definition changes the immutable Run Plan contract even when the resolved dataset set would remain unchanged. It is stored together with a matching Planned Architecture State snapshot.
+The Run Plan binds the scope identity, explicit root dataset keys, exact resolved dataset order, dependency mode, review status, approval identifier, Architecture State fingerprint, report fingerprint, Execution Impact fingerprint, Execution Preview fingerprint, and ExecutionPlan fingerprint.
 
-Each scheduler step validates its dataset metadata against that snapshot before execution and writes one structured outcome artifact. Finalization requires one semantically valid outcome for every planned dataset:
+For a Partial Load, changing the explicit root definition changes the immutable Run Plan contract even when the resolved dataset set would remain unchanged.
+
+It is stored together with a matching Planned Architecture State snapshot. New Run Plans (artifact version 2) also bind the recorded baseline snapshot, planned semantic fingerprint, initial-deployment evidence and approved metadata-only retirements, if any.
+
+Each scheduler step validates its dataset metadata against that snapshot and the relevant recorded baseline before execution and writes one structured outcome artifact. Finalization requires one semantically valid outcome for every planned dataset:
 
 ```bash
 python manage.py elevata_finalize_run_plan \
   .artifacts/full.run_plan.json
 ```
 
-Successful finalization persists exactly the Planned Architecture State applied by that run. Metadata changes detected after Run Plan creation are reported as post-plan drift and belong to a new run. They do not invalidate a successfully completed older plan and do not redefine it silently.
+Successful finalization merges only applied dataset contracts and explicitly approved metadata-only retirements into the recorded baseline, using the same atomic commit as a local load.
+
+An unchanged external RAW contract may be retained without fresh verification; a new or changed one requires verified landing evidence. No unexecuted dataset is adopted.
+
+Repeating finalization with existing finalization evidence does not restore an older baseline. A missing or unreadable recorded baseline requires recovery rather than automatic recreation from an old Run Plan.
+
+Metadata changes detected after Run Plan creation are reported as post-plan drift and belong to a new run. They do not invalidate a successfully completed older plan and do not redefine it silently.
+
+Before upgrading, drain active scheduler runs and finalize them in their original runtime; update scheduler integrations that validate Run Plan artifact versions.
+
+Legacy version 1 Run Plans remain readable, but new steps and normal finalization without existing finalization evidence require the version 2 baseline binding. Do not retry physical steps of a partially completed legacy run blindly.
 
 For a legacy interrupted initial deployment without a Planned Architecture State snapshot, recovery is available only through the explicit `--recover-interrupted-initial-deployment` option. Recovery validates complete outcomes, absence of another recorded state, current metadata scope, and the physical target architecture before writing state and recovery evidence.
 
@@ -487,7 +627,11 @@ Approval checks compare the stored Approval Artifact with the current scoped Arc
 
 Controlled execution runs through the load runner. It does not bypass preflight validation, materialization policy checks, Architecture Guard enforcement, or approval matching.
 
-Handle Deletes is an operational merge policy, not a standalone Architecture Change. Its activation or deactivation alone does not require an Architecture Approval or a full rebuild. The Execution Preview identifies steps with effective merge delete detection and binds that policy to interactive controlled execution. If the preview changes before execution, refresh Architecture Control and execute the current preview. Full rebuilds and reused datasets do not run explicit merge delete detection. The load runner still enforces applicable contracts and runtime safety checks and reports the executed load mode and delete policy in the captured output.
+Handle Deletes is an operational merge policy, not a standalone Architecture Change. Its activation or deactivation alone does not require an Architecture Approval or a full rebuild.
+
+The Execution Preview identifies steps with effective merge delete detection and binds that policy to interactive controlled execution. If the preview changes before execution, refresh Architecture Control and execute the current preview.
+
+Full rebuilds and reused datasets do not run explicit merge delete detection. The load runner still enforces applicable contracts and runtime safety checks and reports the executed load mode and delete policy in the captured output.
 
 Execution uses the selected Architecture Control scope:
 
@@ -727,14 +871,18 @@ Fingerprints are derived from canonical JSON representations and allow CI, revie
 
 ### 🧩 Semantic contract fingerprints
 
-Architecture state includes a deterministic semantic contract representation for Grain, Calendar Definitions, Domains, Dimensions, hierarchies, Models, Relationships, Metrics and contexts. Scoped change reports include the relevant semantic dependents and expose semantic fingerprints and change status independently of physical dataset differences. A semantic-only change is reviewable without inventing a DDL action. Generated Calendar changes also carry explicit Calendar change evidence for execution-impact decisions.
+Architecture state includes a deterministic semantic contract representation for Grain, Calendar Definitions, Domains, Dimensions, hierarchies, Models, Relationships, Metrics and contexts.
+
+Scoped change reports include the relevant semantic dependents and expose semantic fingerprints and change status independently of physical dataset differences.
+
+A semantic-only change is reviewable without inventing a DDL action. Generated Calendar changes also carry explicit Calendar change evidence for execution-impact decisions.
 
 See [Semantic Layer & Catalog](semantic_layer.md).
 
 ## 🔧 14. Operational Smoke Checks
- 
+
 The following commands provide a compact validation set for architecture artifacts.
- 
+
 Render one schema-scoped Target Generation Plan and Review:
 
 ```bash

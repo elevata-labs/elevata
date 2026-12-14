@@ -85,19 +85,24 @@ The internal ExecutionPlan answers how datasets are ordered. The Execution Run P
 
 ### 🧩 2.5 Planned Architecture State and Finalization
 
-Every newly created Run Plan is stored together with a matching **Planned Architecture State** snapshot.
+Every newly created Run Plan is stored together with a matching **Planned Architecture State** snapshot and binds the recorded baseline, planned semantic fingerprint and any approved metadata-only retirement selection.
 
 Before a scheduler step executes, elevata validates:
 
 - Run Plan runtime context  
 - dataset membership and decision  
-- dataset metadata against the planned snapshot
+- dataset metadata against the planned snapshot  
+- relevant recorded baseline contracts against the bound baseline
 
-Each step writes one structured outcome artifact. Finalization requires one semantically successful outcome for every planned dataset and then persists exactly the Planned Architecture State applied by that run.
+Each step writes one structured outcome artifact. Finalization requires one semantically successful outcome for every planned dataset and then atomically merges only the successfully applied contracts and approved metadata-only retirements from the planned state into the recorded baseline.
+
+Independent structural scopes can be merged without losing unrelated changes. Unverified new or changed external RAW contracts cannot be adopted.
 
 Metadata changes made after Run Plan creation are reported as post-plan drift. They do not redefine the active run and do not block successful finalization of the older architecture that was actually applied. The changed metadata belongs to a new Run Plan and a new scheduler run.
 
-When no recorded state exists, a first state can be established only after full-scope physical discovery verifies an empty managed target. Legacy interrupted initial deployments without a Planned Architecture State snapshot can be recovered only through an explicit, strictly validated recovery path.
+When no recorded state exists, a first scoped state requires physical discovery of an empty managed target before execution; full-scope reconciliation requires complete applied dataset coverage.
+
+Legacy interrupted initial deployments without a Planned Architecture State snapshot can be recovered only through an explicit, strictly validated recovery path.
 
 ### 🧩 2.6 Controlled Target Generation Boundary
 
@@ -543,7 +548,9 @@ They complement the load run log and load run snapshot:
 
 ### 🧩 Generated Calendar execution
 
-Calendar Definitions own generated Bizcore tables and ordinary Serving views. Calendar rows are maintained by the normal dataset load step using its existing engine and dialect; no separate scheduler job or side connection is required. Range planning, validation of existing rows, missing-date insertion and configured retention are handled by the Calendar runtime. Initialization is the repair path for invalid Calendar content. The physical Calendar load is distinct from Metric Time Context evaluation.
+Calendar Definitions own generated Bizcore tables and ordinary Serving views. Calendar rows are maintained by the normal dataset load step using its existing engine and dialect; no separate scheduler job or side connection is required.
+
+Range planning, validation of existing rows, missing-date insertion and configured retention are handled by the Calendar runtime. Initialization is the repair path for invalid Calendar content. The physical Calendar load is distinct from Metric Time Context evaluation.
 
 See [Semantic Layer & Catalog](semantic_layer.md).
 

@@ -30,7 +30,7 @@ from metadata.architecture.paths import (
   ArchitectureArtifactContext,
   resolve_architecture_artifact_context,
 )
-from metadata.architecture.state import ArchitectureState, ColumnState, DatasetState
+from metadata.architecture.state import ArchitectureState, ColumnState, DatasetState, COLUMN_CONTRACT_FIELDS
 from metadata.architecture.store import ArchitectureStateStore
 from metadata.config.profiles import load_profile
 from metadata.config.targets import get_target_system
@@ -260,12 +260,16 @@ def verify_initial_scoped_baseline(
     )
 
 
-def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> None:
+def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engine: Any,
+                                pending_columns: dict[str, Any] | None = None) -> set[str]:
   """Prove the declared active RAW landing structure without reading its data.
 
   Ordinary baseline discovery can normalize absent information to desired
   metadata. Adoption needs positive catalog evidence instead. Extra columns
   are allowed (retired/unintegrated fields can be retained physically).
+  During planned non-destructive evolution, pending_columns explicitly permits
+  the verified prior shape (or a missing nullable addition) and returns the
+  names still requiring DDL. Final adoption must use strict verification.
   """
   schema = getattr(target_dataset, "target_schema", None)
   schema_name = getattr(schema, "schema_name", None)
@@ -275,28 +279,62 @@ def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engin
     raise PhysicalArchitectureDiscoveryError(f"Invalid external RAW landing contract: {key}.")
   if getattr(target_dataset, "effective_materialization_type", None) != "table":
     raise PhysicalArchitectureDiscoveryError(f"External RAW landing {key} must be a table.")
+  return _verify_declared_relation(
+    target_dataset=target_dataset, dialect=dialect, exec_engine=exec_engine,
+    label=f"External RAW landing {key}", is_view=False, pending_columns=pending_columns,
+  )
+
+
+def verify_reconciliation_structure(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> None:
+  """Verify a managed relation's visible structure, not its data or SQL semantics.
+
+  Views may expose inferred string widths and nullability rather than storage
+  constraints. Those properties and the view definition require operator evidence.
+  """
+  schema = getattr(target_dataset, "target_schema", None)
+  materialization = getattr(target_dataset, "effective_materialization_type", None)
+  key = f"{getattr(schema, 'short_name', '?')}.{target_dataset.target_dataset_name}"
+  if materialization not in {"table", "incremental", "view"}:
+    raise PhysicalArchitectureDiscoveryError(f"Unsupported reconciliation materialization for {key}.")
+  _verify_declared_relation(
+    target_dataset=target_dataset, dialect=dialect, exec_engine=exec_engine,
+    label=f"Managed relation {key}", is_view=materialization == "view",
+  )
+
+
+def _verify_declared_relation(*, target_dataset, dialect, exec_engine, label, is_view,
+                              pending_columns=None):
+  schema_name = target_dataset.target_schema.schema_name
+  name = target_dataset.target_dataset_name
+  if not schema_name or not name:
+    raise PhysicalArchitectureDiscoveryError(f"{label}: incomplete physical identifier.")
   try:
     physical = dialect.introspect_external_landing(
       schema_name=schema_name, table_name=name, exec_engine=exec_engine,
     )
   except Exception as exc:
     raise PhysicalArchitectureDiscoveryError(
-      f"External RAW landing {key}: catalog verification failed: {exc}"
+      f"{label}: catalog verification failed: {exc}"
     ) from exc
   if not isinstance(physical, dict) or physical.get("table_exists") is not True:
     raise PhysicalArchitectureDiscoveryError(
-      f"External RAW landing {key}: physical table unavailable or existence unverified."
+      f"{label}: physical {'view' if is_view else 'table'} unavailable or existence unverified."
     )
-  if not dialect.external_landing_is_table(physical.get("physical_object_type")):
+  kind = physical.get("physical_object_type")
+  kind_matches = (str(kind or "").strip().lower() == "view" if is_view
+                  else dialect.external_landing_is_table(kind))
+  if not kind_matches:
     raise PhysicalArchitectureDiscoveryError(
-      f"External RAW landing {key}: physical table kind unverified or incompatible."
+      f"{label}: physical {'view' if is_view else 'table'} kind unverified or incompatible."
     )
   actual = physical.get("actual_cols_by_norm_name") or {}
   desired = list(dialect.get_effective_target_columns(target_dataset))
   if not desired:
-    raise PhysicalArchitectureDiscoveryError(f"External RAW landing {key}: no active target columns.")
+    raise PhysicalArchitectureDiscoveryError(f"{label}: no active target columns.")
   errors = []
   seen = set()
+  pending = set()
+  pending_columns = pending_columns or {}
   for col in desired:
     col_name = col.target_column_name
     normalized = _norm_name(col_name)
@@ -306,6 +344,9 @@ def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engin
     seen.add(normalized)
     actual_col = actual.get(normalized)
     if not isinstance(actual_col, dict):
+      if normalized not in actual and col_name in pending_columns and pending_columns[col_name] is None:
+        pending.add(col_name)
+        continue
       errors.append(f"{col_name}: missing physical column")
       continue
     if not dialect.external_landing_column_name_matches(
@@ -314,18 +355,38 @@ def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engin
       errors.append(f"{col_name}: physical column name does not match the declared identifier")
     expected_type = _desired_physical_type(target_column=col, dialect=dialect)
     actual_type = _raw_physical_datatype(actual_col)
-    if not dialect.external_landing_types_match(expected=expected_type, actual=actual_type):
+    types_match = dialect.external_landing_types_match(expected=expected_type, actual=actual_type)
+    if is_view and not types_match and expected_type and actual_type:
+      dialect_name = str(getattr(dialect, "DIALECT_NAME", "") or getattr(dialect, "dialect_name", "")).lower()
+      types_match = _is_view_string_width_inference(
+        physical_object_type="view",
+        desired=canonicalize_type(dialect_name, expected_type),
+        actual=canonicalize_type(dialect_name, actual_type),
+      )
+    if not types_match and col_name in pending_columns:
+      previous = pending_columns[col_name]
+      if previous is not None and dialect.external_landing_types_match(
+        expected=_desired_physical_type(target_column=previous, dialect=dialect), actual=actual_type,
+      ):
+        types_match = True
+        pending.add(col_name)
+    if not types_match:
       errors.append(f"{col_name}: physical datatype {actual_type or 'unknown'} does not match {expected_type or 'unknown'}")
+    if is_view:
+      continue
     actual_nullable = actual_col.get("nullable")
     if not isinstance(actual_nullable, bool):
       errors.append(f"{col_name}: physical nullability unverified")
     elif actual_nullable != bool(col.nullable):
       errors.append(f"{col_name}: physical nullable={actual_nullable}, expected {bool(col.nullable)}")
+  if is_view and set(actual) - seen:
+    errors.append("Unexpected view columns: " + ", ".join(sorted(set(actual) - seen)))
   if errors:
     raise PhysicalArchitectureDiscoveryError(
-      f"External RAW landing {key} does not match the declared contract: "
+      f"{label} does not match the declared contract: "
       + "; ".join(errors) + ". Reconcile the landing structure before applying its contract."
     )
+  return pending
 
 
 def probe_managed_view(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> bool | None:
@@ -595,6 +656,7 @@ def _discover_column_states(
       former_names=desired_col.former_names,
       is_system_managed=desired_col.is_system_managed,
       system_role=desired_col.system_role,
+      unknown_contract_fields=COLUMN_CONTRACT_FIELDS,
     ))
 
   for actual_key in sorted(set(actual_cols_by_norm_name.keys()) - used_actual_keys):
@@ -609,6 +671,7 @@ def _discover_column_states(
       former_names=(),
       is_system_managed=False,
       system_role=None,
+      unknown_contract_fields=COLUMN_CONTRACT_FIELDS,
     ))
 
   return discovered

@@ -63,6 +63,11 @@ def _as_str_tuple(value: Any) -> tuple[str, ...]:
   return ()
 
 
+# Field presence is part of the persisted contract: an omitted legacy value
+# is unknown, whereas an explicit JSON null is a known, unset property.
+COLUMN_CONTRACT_FIELDS = ("max_length", "decimal_precision", "decimal_scale", "surrogate_expression")
+
+
 @dataclass(frozen=True)
 class ColumnState:
   """
@@ -79,6 +84,18 @@ class ColumnState:
   former_names: tuple[str, ...] = ()
   is_system_managed: bool = False
   system_role: str | None = None
+  max_length: int | None = None
+  decimal_precision: int | None = None
+  decimal_scale: int | None = None
+  surrogate_expression: str | None = None
+  unknown_contract_fields: tuple[str, ...] = ()
+
+  def extended_contract_payload(self) -> dict[str, Any]:
+    """Preserve missing legacy evidence without promoting it to an explicit null."""
+    return {
+      key: getattr(self, key) for key in COLUMN_CONTRACT_FIELDS
+      if key not in self.unknown_contract_fields
+    }
 
   def fingerprint_payload(self) -> dict[str, Any]:
     """
@@ -96,6 +113,7 @@ class ColumnState:
       "former_names": list(sorted(_as_str_tuple(self.former_names))),
       "is_system_managed": self.is_system_managed,
       "system_role": "" if self.system_role is None else self.system_role,
+      **self.extended_contract_payload(),
     }
 
   @property

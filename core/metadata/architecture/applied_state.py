@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from .diff import diff_architecture_states
 from .report_builder import scoped_semantic_contract
 from .state import ArchitectureState
+from .store import ArchitectureStateConflict, ArchitectureStateStore
 
 
 def is_external_ingestion_handoff(result: Mapping) -> bool:
@@ -232,3 +233,105 @@ def _semantic_rows_for_applied_scope(
 
 def _semantic_row_key(row: dict) -> tuple[str, str]:
   return str(row["kind"]), str(row.get("key") or row.get("dataset"))
+
+
+def persist_applied_architecture_state(
+  *, store: ArchitectureStateStore,
+  expected_state: ArchitectureState | None,
+  current_state: ArchitectureState,
+  dataset_keys: Iterable[str],
+  relevant_dataset_keys: Iterable[str],
+  complete_scope: bool = False,
+  initial_scope_verified: bool = False,
+  allow_rebase: bool = True,
+  approved_retirement: AppliedRetirementSelection | None = None,
+  allow_already_applied: bool = False,
+) -> tuple[ArchitectureState | None, ArchitectureState | None]:
+  """Commit applied outcomes against the baseline used for execution.
+
+  Only unrelated structural changes may be rebased. Full-scope reviews,
+  retirement approvals and concurrent semantic changes retain strict snapshot
+  binding. The lock protects state persistence, not physical dataset writes.
+  """
+  keys = set(dataset_keys)
+  retired = set(approved_retirement.dataset_keys) if approved_retirement else set()
+  relevant = set(relevant_dataset_keys) | keys | retired
+  expected = expected_state if expected_state is not None else ArchitectureState()
+
+  def merge(recorded):
+    if allow_already_applied and recorded is not None and recorded != expected_state and (keys or retired):
+      # A scheduler may have committed the baseline before its finalization
+      # artifact was written. Only accept the exact reviewed result, never
+      # overwrite a newer baseline to recreate that result.
+      if approved_retirement is not None:
+        approved_retirement.validate(previous_state=expected_state, current_state=current_state)
+      if (expected_state is not None or initial_scope_verified
+          or (complete_scope and keys == set(current_state.datasets_by_key))):
+        proposed = merge_applied_architecture_state(
+          previous_state=expected_state, current_state=current_state,
+          dataset_keys=keys, complete_scope=complete_scope, retired_dataset_keys=retired,
+        )
+        if recorded == proposed:
+          return recorded
+    if expected_state is not None and recorded is None:
+      raise ArchitectureStateConflict("Recorded Architecture State disappeared during execution. Recover the recorded baseline.")
+    if expected_state is None and recorded is not None and not initial_scope_verified:
+      raise ArchitectureStateConflict("Recorded Architecture State was established during execution. Refresh Architecture Control.")
+    if approved_retirement is not None:
+      approved_retirement.validate(previous_state=recorded, current_state=current_state)
+    if expected_state is None and not initial_scope_verified and not (
+      complete_scope and keys == set(current_state.datasets_by_key)
+    ):
+      return None
+    if not keys and not retired and (not allow_already_applied or expected_state is None):
+      return None
+
+    proposed = expected if not keys and not retired else merge_applied_architecture_state(
+      previous_state=expected_state, current_state=current_state,
+      dataset_keys=keys, complete_scope=complete_scope, retired_dataset_keys=retired,
+    )
+    if recorded == expected_state:
+      return proposed
+
+    latest = recorded if recorded is not None else ArchitectureState()
+    if (
+      not allow_rebase or complete_scope or approved_retirement is not None
+      or latest.semantic_fingerprint != expected.semantic_fingerprint
+      or proposed.semantic_fingerprint != expected.semantic_fingerprint
+    ):
+      raise ArchitectureStateConflict("Recorded Architecture State changed during execution. Refresh Architecture Control before reconciliation.")
+    before = expected.datasets_by_key
+    after = proposed.datasets_by_key
+    live = latest.datasets_by_key
+    changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    # Include former dataset identities, even if a concurrent run added one
+    # after planning. Never silently reinterpret a rename on a newer baseline.
+    for key in keys:
+      ds = current_state.datasets_by_key[key]
+      for name in ds.former_names:
+        relevant.add(f"{ds.schema_short_name}.{name}")
+        if name.startswith(f"{ds.schema_short_name}."):
+          relevant.add(name)
+    conflicts = sorted(key for key in relevant | changed if before.get(key) != live.get(key))
+    if conflicts:
+      raise ArchitectureStateConflict(
+        "Recorded Architecture State changed during execution for: " + ", ".join(conflicts)
+        + ". Refresh Architecture Control before reconciliation."
+      )
+    # Apply only the delta derived from the reviewed baseline. Re-running the
+    # scoped merge against a newer baseline could adopt extra semantic rows.
+    merged = dict(live)
+    for key in changed:
+      if key in after:
+        merged[key] = after[key]
+      else:
+        merged.pop(key, None)
+    order = dict.fromkeys([ds.dataset_key for ds in current_state.datasets]
+                          + [ds.dataset_key for ds in latest.datasets]
+                          + list(after))
+    return ArchitectureState(
+      datasets=tuple(merged[key] for key in order if key in merged),
+      semantic_contract=proposed.semantic_contract,
+    )
+
+  return store.update(merge)

@@ -799,7 +799,12 @@ class TargetGenerationPlanner:
       "is_system_managed": True,
     }
     draft_role = (getattr(col_draft, "system_role", "") or "").strip()
-    if draft_role:
+    # A source-mapped business-key role follows the source key declaration
+    # in both directions. An empty draft must not clear other system roles.
+    if draft_role or (
+      getattr(col_draft, "source_column_id", None) is not None
+      and state["system_role"] == "business_key"
+    ):
       update_values["system_role"] = draft_role
     draft_origin = (
       getattr(col_draft, "lineage_origin", "") or ""
@@ -1668,6 +1673,7 @@ class TargetGenerationPlanner:
       actions.extend(
         self._actions_for_column(
           dataset_key=projection.dataset_key,
+          schema_short_name=projection.state["target_schema_short_name"],
           column=column,
         )
       )
@@ -1677,6 +1683,7 @@ class TargetGenerationPlanner:
     self,
     *,
     dataset_key: str,
+    schema_short_name: str,
     column: _ColumnProjection,
   ) -> list[TargetGenerationAction]:
     if column.state.get("present") is False:
@@ -1729,6 +1736,7 @@ class TargetGenerationPlanner:
           change_classification=self._column_update_classification(
             current_state,
             column.state,
+            schema_short_name=schema_short_name,
           ),
           source_keys=column.source_keys,
           before=current_state,
@@ -2130,6 +2138,8 @@ class TargetGenerationPlanner:
     self,
     before: dict[str, Any],
     after: dict[str, Any],
+    *,
+    schema_short_name: str,
   ) -> str:
     if before["target_column_name"] != after["target_column_name"]:
       return "BREAKING"
@@ -2139,6 +2149,31 @@ class TargetGenerationPlanner:
       return "BREAKING"
     if before["active"] and not after["active"]:
       return "BREAKING"
+    if schema_short_name == "rawcore":
+      # RAWCORE identity and change detection are runtime contracts, including
+      # the corresponding roles in generated history companions.
+      before_role = before.get("system_role") or ""
+      after_role = after.get("system_role") or ""
+      roles = {before_role, after_role}
+      if before_role != after_role and roles & {
+        "business_key", "surrogate_key", "entity_key", "row_hash",
+      }:
+        return "BREAKING"
+
+      if roles & {"surrogate_key", "row_hash"}:
+        before_expression = before.get("surrogate_expression") or ""
+        after_expression = after.get("surrogate_expression") or ""
+        if before_expression != after_expression:
+          # Completing a previously undefined SK establishes an identity;
+          # it does not replace an existing executable identity expression.
+          if (
+            before_role == after_role == "surrogate_key"
+            and not before_expression.strip()
+            and after_expression.strip()
+          ):
+            return "ADDITIVE"
+          return "BREAKING"
+
     if not before["active"] and after["active"]:
       return "ADDITIVE"
     return "NEUTRAL"

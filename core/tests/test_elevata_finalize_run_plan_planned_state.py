@@ -22,6 +22,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+from django.core.management.base import CommandError
+
 from metadata.architecture.execution_run_outcome import (
   write_execution_run_plan_step_outcome,
 )
@@ -31,13 +36,17 @@ from metadata.architecture.execution_run_plan import (
 )
 from metadata.architecture.execution_run_plan_state import (
   save_execution_run_plan_bundle,
+  ExecutionRunPlanAppliedBinding,
+  require_execution_run_plan_applied_binding,
+  validate_scheduler_recorded_baseline,
 )
 from metadata.architecture.state import (
   ArchitectureState,
   ColumnState,
   DatasetState,
 )
-from metadata.architecture.store import ArchitectureStateStore
+from metadata.architecture.store import ArchitectureStateStore, ArchitectureStateConflict
+from metadata.architecture.applied_state import AppliedRetirementSelection
 from metadata.management.commands import elevata_finalize_run_plan
 
 
@@ -90,6 +99,9 @@ def _plan(state: ArchitectureState) -> ExecutionRunPlan:
     execution_plan_fingerprint="e" * 64,
     root_dataset_keys=("rawcore.customer",),
     dataset_decisions=(("rawcore.customer", "FULL_REBUILD"),),
+    applied_state_binding=ExecutionRunPlanAppliedBinding(
+      None, True, state.semantic_fingerprint,
+    ).serialize(),
   )
 
 
@@ -183,3 +195,164 @@ def test_finalizer_persists_planned_state_and_reports_later_drift(
 
   assert second_state_path == state_path
   assert ArchitectureStateStore.load_file(state_path) == current
+
+
+@pytest.fixture
+def scheduler_store(monkeypatch, tmp_path):
+  store = ArchitectureStateStore(base_path=tmp_path / "applied")
+  monkeypatch.setattr(elevata_finalize_run_plan, "ArchitectureStateStore", lambda **kwargs: store)
+  return store
+
+
+def _dataset(key, *, nullable=False):
+  original = _state(nullable).datasets[0]
+  schema, name = key.split(".")
+  return replace(original, dataset_key=key, schema_short_name=schema,
+                 dataset_name=name, historize=False)
+
+
+def _bound_plan(planned, expected, key, *, retirement=None, initial=False):
+  plan = replace(
+    _plan(planned), scope_mode="target_dataset", scope_key=key,
+    root_dataset_keys=(key,), dataset_decisions=((key, "FULL_REBUILD"),),
+    review_status="approved" if retirement else "no_changes",
+    approval_id="approved-retirement" if retirement else None,
+    applied_state_binding=ExecutionRunPlanAppliedBinding(
+      expected, initial, planned.semantic_fingerprint, retirement,
+    ).serialize(),
+  )
+  return plan
+
+
+def _result(key, **overrides):
+  return {"outcome": {"dataset": key, "status": "success", "kind": "sql", **overrides}}
+
+
+def _commit(plan, planned, *outcomes):
+  return elevata_finalize_run_plan._persist_planned_architecture_state(
+    plan=plan, planned_state=planned, outcomes=outcomes,
+  )
+
+
+def test_scoped_scheduler_finalization_merges_disjoint_updates(scheduler_store):
+  a, b = _dataset("stage.a"), _dataset("stage.b")
+  expected = ArchitectureState()
+  planned = ArchitectureState(datasets=(a, b))
+  scheduler_store.save(expected)
+  plan_a = _bound_plan(planned, expected, a.dataset_key)
+  plan_b = _bound_plan(planned, expected, b.dataset_key)
+  _commit(plan_a, planned, _result(a.dataset_key))
+  assert scheduler_store.load().datasets == (a,)
+  _commit(plan_b, planned, _result(b.dataset_key))
+  assert scheduler_store.load() == planned
+
+
+def test_scheduler_finalization_rejects_changed_relevant_baseline(scheduler_store):
+  a = _dataset("stage.a")
+  changed = _dataset("stage.a", nullable=True)
+  expected = ArchitectureState(datasets=(a,))
+  planned = ArchitectureState(datasets=(a, _dataset("stage.b")))
+  latest = ArchitectureState(datasets=(changed,))
+  scheduler_store.save(latest)
+  plan = _bound_plan(planned, expected, a.dataset_key)
+  with pytest.raises(CommandError, match="changed during execution"):
+    _commit(plan, planned, _result(a.dataset_key))
+  assert scheduler_store.load() == latest
+  binding = require_execution_run_plan_applied_binding(plan=plan, planned_state=planned)
+  with pytest.raises(ArchitectureStateConflict, match="Relevant recorded"):
+    validate_scheduler_recorded_baseline(plan=plan, planned_state=planned,
+                                        binding=binding, recorded_state=latest)
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_scheduler_external_raw_requires_new_landing_evidence(scheduler_store, verified):
+  raw = _dataset("raw.customer")
+  planned = ArchitectureState(datasets=(raw, _dataset("stage.customer")))
+  plan = _bound_plan(planned, None, raw.dataset_key, initial=True)
+  outcome = _result(raw.dataset_key, status="skipped", kind="ingestion",
+                    status_reason="external_ingest", external_contract_verified=verified)
+  if verified:
+    _commit(plan, planned, outcome)
+    assert scheduler_store.load().datasets == (raw,)
+  else:
+    with pytest.raises(CommandError, match="lacks applied contract evidence"):
+      _commit(plan, planned, outcome)
+    assert scheduler_store.load() is None
+
+
+def test_scheduler_unchanged_external_raw_does_not_rewrite_baseline(scheduler_store):
+  raw = _dataset("raw.customer")
+  expected = ArchitectureState(datasets=(raw,))
+  planned = ArchitectureState(datasets=(raw, _dataset("stage.customer")))
+  scheduler_store.save(expected)
+  before = scheduler_store.state_file_path().stat().st_mtime_ns
+  plan = _bound_plan(planned, expected, raw.dataset_key)
+  _commit(plan, planned, _result(raw.dataset_key, status="skipped", kind="ingestion",
+                                status_reason="external_ingest"))
+  assert scheduler_store.load() == expected
+  assert scheduler_store.state_file_path().stat().st_mtime_ns == before
+
+
+def test_scheduler_reuse_applies_only_planned_dataset(scheduler_store):
+  a, b = _dataset("serving.a"), _dataset("serving.b")
+  expected = ArchitectureState(datasets=(a,))
+  planned = ArchitectureState(datasets=(a, b))
+  scheduler_store.save(expected)
+  plan = replace(_bound_plan(planned, expected, a.dataset_key),
+                 dataset_decisions=((a.dataset_key, "REUSE"),))
+  _commit(plan, planned, _result(a.dataset_key, status="skipped", kind="impact_reuse",
+                              status_reason="execution_impact_reuse"))
+  assert scheduler_store.load() == expected
+
+
+def test_scheduler_finalizer_retry_after_commit_is_idempotent(scheduler_store):
+  a = _dataset("stage.a")
+  planned = ArchitectureState(datasets=(a,))
+  plan = _bound_plan(planned, None, a.dataset_key, initial=True)
+  _commit(plan, planned, _result(a.dataset_key))
+  before = scheduler_store.state_file_path().stat().st_mtime_ns
+  _commit(plan, planned, _result(a.dataset_key))
+  assert scheduler_store.load() == planned
+  assert scheduler_store.state_file_path().stat().st_mtime_ns == before
+
+
+def test_scheduler_finalization_applies_only_approved_retirement(scheduler_store):
+  a, retired, other = _dataset("stage.a"), _dataset("stage.retired"), _dataset("stage.other")
+  expected = ArchitectureState(datasets=(a, retired, other))
+  planned = ArchitectureState(datasets=(a,))
+  scheduler_store.save(expected)
+  retirement = AppliedRetirementSelection(
+    (retired.dataset_key,), expected.fingerprint, expected.semantic_fingerprint,
+    planned.fingerprint, planned.semantic_fingerprint,
+  )
+  plan = replace(_bound_plan(planned, expected, a.dataset_key, retirement=retirement),
+                 scope_mode="schema", scope_key="stage")
+  _commit(plan, planned, _result(a.dataset_key))
+  assert scheduler_store.load().datasets == (a, other)
+
+
+def test_legacy_plan_cannot_overwrite_baseline(scheduler_store):
+  planned = _state()
+  expected = _state(nullable=True)
+  scheduler_store.save(expected)
+  plan = replace(_plan(planned), applied_state_binding=None)
+  with pytest.raises(CommandError, match="predates applied-state binding"):
+    _commit(plan, planned, _result("rawcore.customer"))
+  assert scheduler_store.load() == expected
+
+
+def test_finalized_plan_does_not_restore_lost_baseline(scheduler_store):
+  planned = _state()
+  with pytest.raises(CommandError, match="no readable recorded Architecture State"):
+    elevata_finalize_run_plan._resolve_existing_finalized_state_path(
+      plan=_plan(planned), planned_state=planned,
+    )
+  assert scheduler_store.load() is None
+
+
+def test_planned_semantic_state_is_bound_to_run_plan():
+  planned = _state()
+  altered = replace(planned, semantic_contract=({"kind": "grain", "dataset": "rawcore.customer"},))
+  assert altered.fingerprint == planned.fingerprint
+  with pytest.raises(ValueError, match="Planned semantic Architecture State differs"):
+    require_execution_run_plan_applied_binding(plan=_plan(planned), planned_state=altered)

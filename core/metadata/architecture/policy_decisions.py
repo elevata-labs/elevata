@@ -123,6 +123,20 @@ def evaluate_migration_policy_decisions(
     dataset_key = action.dataset_key
     is_hist = _is_hist_dataset(dataset_key)
 
+    if action_type == "RECONCILE_COLUMN":
+      decisions.append(_decision(
+        action=action, status="BLOCKED_BY_POLICY", code="COLUMN_RECONCILIATION_REQUIRED",
+        message=action.reason or "Controlled column reconciliation required.",
+      ))
+      continue
+
+    if action_type == "UPDATE_COLUMN_CONTRACT":
+      decisions.append(_decision(
+        action=action, status="ALLOW", code="COLUMN_ROLE_UPDATE_ALLOWED",
+        message="The declaration can be applied without a physical column alteration.",
+      ))
+      continue
+
     if action_type in {
       "RETIRE_DATASET",
       "RETIRE_COLUMN",

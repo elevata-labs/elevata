@@ -344,7 +344,6 @@ def _validate_execution_run_plan_payload(
 
   expected_values = {
     "artifact_type": "execution_run_plan",
-    "artifact_version": 1,
     "run_plan_id": expected_run_plan_id,
     "batch_run_id": expected_batch_run_id,
     "profile_name": expected_profile_name,
@@ -353,6 +352,9 @@ def _validate_execution_run_plan_payload(
     "scope_key": expected_scope_key,
     "dependency_mode": "with_dependencies",
   }
+
+  if payload.get("artifact_version") not in (1, 2):
+    raise RuntimeError("Unsupported Execution Run Plan artifact version.")
 
   mismatches = [
     f"{field}={payload.get(field)!r}, expected={expected!r}"

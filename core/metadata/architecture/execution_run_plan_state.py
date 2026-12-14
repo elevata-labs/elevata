@@ -22,10 +22,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 from pathlib import Path
 from typing import Any
 
+from metadata.architecture.applied_state import AppliedRetirementSelection
+from metadata.architecture.scope import dataset_keys_from_execution_items
 from metadata.architecture.diff import (
   ArchitectureDiff,
   diff_architecture_states,
@@ -38,7 +41,99 @@ from metadata.architecture.state import (
   ArchitectureState,
   DatasetState,
 )
-from metadata.architecture.store import ArchitectureStateStore
+from metadata.architecture.store import ArchitectureStateStore, ArchitectureStateConflict
+
+
+@dataclass(frozen=True)
+class ExecutionRunPlanAppliedBinding:
+  """Immutable baseline evidence for a scheduler run, not physical discovery."""
+  expected_state: ArchitectureState | None
+  initial_scope_verified: bool
+  planned_semantic_fingerprint: str
+  approved_retirement: AppliedRetirementSelection | None = None
+
+  def serialize(self) -> str:
+    return json.dumps({
+      "expected_state": (ArchitectureStateStore.serialize(self.expected_state)
+                         if self.expected_state is not None else None),
+      "initial_scope_verified": self.initial_scope_verified,
+      "planned_semantic_fingerprint": self.planned_semantic_fingerprint,
+      "approved_retirement": (asdict(self.approved_retirement)
+                              if self.approved_retirement is not None else None),
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def require_execution_run_plan_applied_binding(
+  *, plan: ExecutionRunPlan, planned_state: ArchitectureState,
+) -> ExecutionRunPlanAppliedBinding:
+  """Validate the baseline evidence covered by the immutable plan fingerprint."""
+  if plan.applied_state_binding is None:
+    raise ValueError(
+      "Execution Run Plan predates applied-state binding. Finish in its original "
+      "runtime before upgrading, or reconcile already executed physical changes "
+      "before starting a new DAG run. Do not retry physical steps blindly."
+    )
+  try:
+    payload = json.loads(plan.applied_state_binding)
+    if set(payload) != {"expected_state", "initial_scope_verified",
+                        "planned_semantic_fingerprint", "approved_retirement"}:
+      raise ValueError("Invalid applied-state binding fields.")
+    raw_state = payload["expected_state"]
+    if raw_state is not None and (not isinstance(raw_state, dict) or "datasets" not in raw_state):
+      raise ValueError("Invalid recorded baseline snapshot.")
+    expected = ArchitectureStateStore.deserialize(raw_state) if raw_state is not None else None
+    initial = payload["initial_scope_verified"]
+    if type(initial) is not bool or (initial and expected is not None):
+      raise ValueError("Invalid initial baseline evidence.")
+    retirement = payload["approved_retirement"]
+    if retirement is not None:
+      retirement = AppliedRetirementSelection(**{
+        **retirement, "dataset_keys": tuple(retirement["dataset_keys"]),
+      })
+      if not plan.approval_id:
+        raise ValueError("Retirement requires bound approval evidence.")
+      retirement.validate(previous_state=expected, current_state=planned_state)
+    binding = ExecutionRunPlanAppliedBinding(
+      expected, initial, payload["planned_semantic_fingerprint"], retirement,
+    )
+    if binding.serialize() != plan.applied_state_binding:
+      raise ValueError("Applied-state binding is not canonical.")
+    if binding.planned_semantic_fingerprint != planned_state.semantic_fingerprint:
+      raise ValueError("Planned semantic Architecture State differs from the immutable plan.")
+    return binding
+  except (TypeError, KeyError, AttributeError, ValueError) as exc:
+    raise ValueError(f"Invalid Execution Run Plan applied-state binding: {exc}") from exc
+
+
+def validate_scheduler_recorded_baseline(
+  *, plan: ExecutionRunPlan, planned_state: ArchitectureState,
+  binding: ExecutionRunPlanAppliedBinding, recorded_state: ArchitectureState | None,
+) -> None:
+  """Reject stale relevant contracts before a scheduler step mutates data."""
+  expected = binding.expected_state
+  if recorded_state == expected:
+    return
+  if expected is not None and recorded_state is None:
+    raise ArchitectureStateConflict("Recorded Architecture State disappeared after Run Plan creation.")
+  if expected is None and not binding.initial_scope_verified:
+    raise ArchitectureStateConflict("Recorded Architecture State was established after Run Plan creation.")
+  previous = expected if expected is not None else ArchitectureState()
+  latest = recorded_state if recorded_state is not None else ArchitectureState()
+  if (plan.scope_mode == "all" or plan.dependency_mode == "target_only"
+      or binding.approved_retirement is not None
+      or previous.semantic_fingerprint != latest.semantic_fingerprint):
+    raise ArchitectureStateConflict("Recorded Architecture State changed after Run Plan creation.")
+  keys = dataset_keys_from_execution_items(plan.dataset_keys, architecture_state=planned_state)
+  for key in tuple(keys):
+    dataset = planned_state.datasets_by_key.get(key)
+    if dataset is not None:
+      for name in dataset.former_names:
+        keys.add(f"{dataset.schema_short_name}.{name}")
+        if name.startswith(f"{dataset.schema_short_name}."):
+          keys.add(name)
+  before, after = previous.datasets_by_key, latest.datasets_by_key
+  if any(before.get(key) != after.get(key) for key in keys):
+    raise ArchitectureStateConflict("Relevant recorded Architecture State changed after Run Plan creation.")
 
 
 @dataclass(frozen=True)
@@ -110,6 +205,9 @@ def validate_execution_run_plan_planned_state(
       f"planned={plan.architecture_fingerprint} "
       f"state={planned_state.fingerprint}."
     )
+
+  if plan.applied_state_binding is not None:
+    require_execution_run_plan_applied_binding(plan=plan, planned_state=planned_state)
 
   missing_dataset_keys = tuple(
     dataset_key

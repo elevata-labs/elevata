@@ -89,6 +89,10 @@ class ArchitectureStateService:
         former_names=tuple(getattr(col, "former_names", []) or []),
         is_system_managed=bool(getattr(col, "is_system_managed", False)),
         system_role=getattr(col, "system_role", None),
+        max_length=getattr(col, "max_length", None),
+        decimal_precision=getattr(col, "decimal_precision", None),
+        decimal_scale=getattr(col, "decimal_scale", None),
+        surrogate_expression=getattr(col, "surrogate_expression", None) or None,
       )
       for col in columns_qs
     )

@@ -41,6 +41,7 @@ from metadata.architecture.execution_run_plan_state import (
   execution_run_plan_planned_state_path,
   load_execution_run_plan_planned_state,
   save_execution_run_plan_bundle,
+  require_execution_run_plan_applied_binding,
 )
 from metadata.architecture.paths import (
   ArchitectureArtifactContext,
@@ -190,10 +191,11 @@ class Command(BaseCommand):
           raise CommandError(str(exc)) from exc
 
         try:
-          load_execution_run_plan_planned_state(
+          planned_state = load_execution_run_plan_planned_state(
             run_plan_path=existing_path,
             plan=plan,
           )
+          require_execution_run_plan_applied_binding(plan=plan, planned_state=planned_state)
         except ValueError as exc:
           raise CommandError(str(exc)) from exc
 

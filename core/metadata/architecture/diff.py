@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Literal
 
-from .state import ArchitectureState, ColumnState, DatasetState
+from .state import ArchitectureState, ColumnState, DatasetState, COLUMN_CONTRACT_FIELDS
 
 
 DatasetChangeType = Literal[
@@ -350,6 +350,7 @@ def _diff_dataset_columns(
         dataset_key=current.dataset_key,
         change_type="COLUMN_REMOVED",
         column_name=col.column_name,
+        details=_existing_dataset_column_details(col, removed=True),
       )
     )
 
@@ -359,10 +360,61 @@ def _diff_dataset_columns(
         dataset_key=current.dataset_key,
         change_type="COLUMN_ADDED",
         column_name=col.column_name,
+        details=_existing_dataset_column_details(col, removed=False),
       )
     )
 
   return changes
+
+
+_IDENTITY_ROLES = frozenset({"business_key", "surrogate_key", "entity_key", "foreign_key", "row_hash"})
+
+
+def _existing_dataset_column_details(col: ColumnState, *, removed: bool) -> dict[str, Any]:
+  # Only an addition/removal on an already existing dataset can constitute
+  # identity evolution. New dataset creation never needs this annotation.
+  if (col.system_role in _IDENTITY_ROLES or col.surrogate_expression
+      or (removed and col.unknown_contract_fields)):
+    details = {
+      "previous" if removed else "current": col.fingerprint_payload(),
+      "existing_dataset_column_change": True,
+    }
+    if removed and col.unknown_contract_fields:
+      details["unknown_previous_fields"] = list(col.unknown_contract_fields)
+    return details
+  return {}
+
+
+def column_reconciliation_reason(change: ColumnChange) -> str | None:
+  """Explain contract evolution that cannot be safely migrated automatically."""
+  details = change.details or {}
+  prev = details.get("previous") or {}
+  cur = details.get("current") or {}
+  fields = set(details.get("changed_fields") or ())
+  existing_change = details.get("existing_dataset_column_change", False)
+  if details.get("unknown_previous_fields"):
+    return (
+      "Historical column contract properties are unknown. Verify and attest the applied "
+      f"dataset contract using elevata_state --reconcile-dataset {change.dataset_key} "
+      "(or --reconcile-all-recorded for a verified recorded scope)."
+    )
+  if "surrogate_expression" in fields or (existing_change and (prev.get("surrogate_expression") or cur.get("surrogate_expression"))):
+    return (
+      "Stored expression changed on an existing dataset. Restore the applied definition "
+      "or migrate data, history and affected dependencies, then use "
+      f"elevata_state --reconcile-dataset {change.dataset_key}."
+    )
+  schema = change.dataset_key.split(".", 1)[0].lower()
+  if schema not in {"raw", "stage"}:
+    before_identity = prev.get("system_role") in _IDENTITY_ROLES and prev.get("active", True)
+    after_identity = cur.get("system_role") in _IDENTITY_ROLES and cur.get("active", True)
+    if (before_identity or after_identity) and (existing_change or fields & {"system_role", "active"}):
+      return (
+        "Identity role changed on an existing dataset. Restore the applied definition "
+        "or migrate data, history and affected dependencies, then use "
+        f"elevata_state --reconcile-dataset {change.dataset_key}."
+      )
+  return None
 
 
 def _as_str_tuple(value: Any) -> tuple[str, ...]:
@@ -519,7 +571,7 @@ def _build_change_details(
   changed_fields: list[str] = []
   keys = sorted(set(prev.keys()) | set(cur.keys()))
   for k in keys:
-    if prev.get(k) != cur.get(k):
+    if (k in prev) != (k in cur) or prev.get(k) != cur.get(k):
       changed_fields.append(k)
 
   # Only expose a projected payload to keep logs stable and readable.
@@ -532,17 +584,22 @@ def _build_change_details(
     "lineage_key",
     "is_system_managed",
     "system_role",
+    *COLUMN_CONTRACT_FIELDS,
   )
   prev_proj = {k: prev.get(k) for k in projection_keys if k in prev}
   cur_proj = {k: cur.get(k) for k in projection_keys if k in cur}
 
-  return {
+  result = {
     "previous_fingerprint": prev_fp,
     "current_fingerprint": cur_fp,
     "changed_fields": changed_fields,
     "previous": prev_proj,
     "current": cur_proj,
   }
+  unknown = [key for key in COLUMN_CONTRACT_FIELDS if key not in prev and key in cur]
+  if unknown:
+    result["unknown_previous_fields"] = unknown
+  return result
 
 
 def _index_columns(columns: list[ColumnState]) -> dict[str, ColumnState]:

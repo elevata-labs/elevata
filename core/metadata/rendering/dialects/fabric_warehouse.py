@@ -359,6 +359,12 @@ class FabricWarehouseDialect(SqlDialect):
     return f"CREATE OR ALTER VIEW {target} AS\n{select_sql}"
   
 
+  def render_landing_nullable_column(self, *, schema, table, column, physical_type):
+    sql = super().render_landing_nullable_column(
+      schema=schema, table=table, column=column, physical_type=physical_type,
+    )
+    return sql.rstrip().rstrip(";") + " NULL;" if sql else ""
+
   def render_add_column(self, schema: str, table: str, col_name: str, physical_type: str) -> str:
     """
     T-SQL family (MSSQL/Fabric Warehouse) does NOT use 'ADD COLUMN'.
@@ -1067,6 +1073,12 @@ CREATE TABLE {target} (
   # ---------------------------------------------------------------------------
   def render_function_call(self, name: str, args) -> str:
     normalized = str(name or "").strip().upper()
+
+    if normalized == "CONCAT_WS" and len(args) == 2:
+      # T-SQL needs two values; NULL adds neither content nor a separator.
+      sep_sql = self.render_expr(args[0])
+      value_sql = self.render_expr(args[1])
+      return f"CONCAT_WS({sep_sql}, {value_sql}, NULL)"
 
     if normalized == "LENGTH":
       if len(args) != 1:

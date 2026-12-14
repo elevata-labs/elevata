@@ -252,7 +252,7 @@ def test_execution_run_plan_rejects_unknown_artifact_version() -> None:
   payload = json.loads(
     render_execution_run_plan_json(_run_plan())
   )
-  payload["artifact_version"] = 2
+  payload["artifact_version"] = 3
 
   with pytest.raises(
     ValueError,

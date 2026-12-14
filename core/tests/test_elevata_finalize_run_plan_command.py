@@ -229,6 +229,7 @@ def test_finalize_adapter_writes_artifact(
   assert calls["persist_state"] == {
     "plan": plan,
     "planned_state": planned_state,
+    "outcomes": outcomes,
   }
   assert calls["write_finalization"] == {
     "run_plan_path": run_plan_path,

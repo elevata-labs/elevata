@@ -38,6 +38,8 @@ MigrationActionType = Literal[
   "REBUILD_DATASET",
   "RETIRE_COLUMN",
   "UNRETIRE_COLUMN",
+  "RECONCILE_COLUMN",
+  "UPDATE_COLUMN_CONTRACT",
 ]
 
 
@@ -50,6 +52,7 @@ MigrationStrategy = Literal[
   "REBUILD",
   "UNKNOWN",
   "METADATA_ONLY",
+  "MANUAL_RECONCILIATION",
 ]
 
 
@@ -94,6 +97,8 @@ class MigrationAction:
       return f"~ RETIRE_COLUMN ({self.strategy}): {self.dataset_key}.{self.column_name}"
     if self.action_type == "UNRETIRE_COLUMN":
       return f"~ UNRETIRE_COLUMN ({self.strategy}): {self.dataset_key}.{self.column_name}"
+    if self.action_type in {"RECONCILE_COLUMN", "UPDATE_COLUMN_CONTRACT"}:
+      return f"~ {self.action_type} ({self.strategy}): {self.dataset_key}.{self.column_name}"
     if self.action_type == "ALTER_COLUMN":
       return f"~ ALTER_COLUMN ({self.strategy}): {self.dataset_key}.{self.column_name}"
     if self.action_type == "REBUILD_DATASET":

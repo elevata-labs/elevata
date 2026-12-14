@@ -269,6 +269,13 @@ def validate_recovery_architecture(
       + ". Start a new DAG run after establishing a safe baseline."
     )
 
+  if any(col.unknown_contract_fields for ds in physical_state.datasets for col in ds.column_states):
+    raise ValueError(
+      "Physical discovery cannot establish historical column contracts. "
+      "Use elevata_state --reconcile-dataset for each existing managed dataset "
+      "after verifying data, history and dependencies."
+    )
+
   drift = build_execution_run_plan_architecture_drift(
     planned_state=physical_state,
     current_state=current_state,

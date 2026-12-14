@@ -27,7 +27,7 @@ from typing import Iterable
 
 from metadata.models import TargetDataset
 
-from .diff import ArchitectureDiff
+from .diff import ArchitectureDiff, column_reconciliation_reason
 from .migration_plan import MigrationAction, MigrationPlan
 from .state import ArchitectureState
 
@@ -188,6 +188,17 @@ class MigrationPlanner:
       if ch.dataset_key in removed_dataset_keys:
         continue
 
+      reconciliation_reason = column_reconciliation_reason(ch)
+      if reconciliation_reason:
+        actions.append(MigrationAction(
+          action_type="RECONCILE_COLUMN",
+          strategy="MANUAL_RECONCILIATION",
+          dataset_key=ch.dataset_key,
+          column_name=ch.column_name,
+          reason=reconciliation_reason,
+        ))
+        continue
+
       if _is_view_dataset(ch.dataset_key):
         _append_view_rebuild(
           ch.dataset_key,
@@ -225,6 +236,17 @@ class MigrationPlanner:
         changed_fields = list(details.get("changed_fields") or [])
         prev = dict(details.get("previous") or {})
         cur = dict(details.get("current") or {})
+
+        if (changed_fields == ["system_role"]
+            and ch.dataset_key.split(".", 1)[0].lower() in {"raw", "stage"}):
+          actions.append(MigrationAction(
+            action_type="UPDATE_COLUMN_CONTRACT",
+            strategy="METADATA_ONLY",
+            dataset_key=ch.dataset_key,
+            column_name=ch.column_name,
+            reason="Source or staging column role changed without a physical type change.",
+          ))
+          continue
 
         # Retire/unretire is metadata-only (no automatic DDL)
         if changed_fields == ["active"]:

@@ -51,9 +51,15 @@ A Target Generation Plan never contains physical DDL, DML, or load steps.
 
 Selecting a new source key component in the column editor or grid automatically enables integration. Integration remains an explicit authoring decision: existing key components can be excluded, and removing a key role does not automatically exclude the column. Metadata import retains its explicit auto-integration option.
 
+Removing a source key flag clears the corresponding generated business-key roles when the affected layers are applied, while keeping the integrated columns and recalculating the identity and row-hash expressions.
+
 RAW, STAGE and RAWCORE generation require at least one integrated source column per participating SourceDataset. A technical payload or generated audit column does not replace the source integration selection. An empty selection is reported before metadata changes are applied. Existing source metadata is never silently modified by generation.
 
-A physical primary key in the source is not required for metadata generation. The source key flag declares a natural/business key for the generated layers, including when the source has no physical key constraint. If a RAWCORE schema requires a generated surrogate key, its metadata can be generated before a complete integrated business key has been defined. In that case the system-managed surrogate key column has no generation expression and the review indicates the outstanding identity requirement. A source identity discriminator alone is not a row-level business key. Define and integrate the complete key in Source Columns and regenerate the affected layers before executing the dataset.
+A physical primary key in the source is not required for metadata generation. The source key flag declares a natural/business key for the generated layers, including when the source has no physical key constraint.
+
+If a RAWCORE schema requires a generated surrogate key, its metadata can be generated before a complete integrated business key has been defined. In that case the system-managed surrogate key column has no generation expression and the review indicates the outstanding identity requirement.
+
+A source identity discriminator alone is not a row-level business key. Define and integrate the complete key in Source Columns and regenerate the affected layers before executing the dataset.
 
 The existing execution-time identity validation remains authoritative. Missing required keys or expressions prevent execution; metadata generation does not establish a new keyless materialization strategy.
 
@@ -116,6 +122,14 @@ Actions are classified as:
 - `NEUTRAL`
 
 The classification summarizes review impact. It does not replace the canonical before and after state, which remains the authoritative description of the planned mutation.
+
+In RAW and STAGE, a change limited to the business-key role is neutral.
+
+In RAWCORE, changing an existing column's business-key or technical identity role (including history companions), replacing or removing a surrogate-key expression, or changing an existing row-hash expression is breaking. These changes can alter entity identity or change detection even when column names and physical types remain stable.
+
+Completing an otherwise unchanged, previously undefined surrogate-key expression is additive; any accompanying breaking actions still require Generation Approval. Initial column creation remains additive.
+
+Generation Approval authorizes metadata changes only. It does not authorize physical execution or replace Architecture Review and Approval.
 
 ---
 
@@ -339,9 +353,17 @@ Review the integration selection and business key in Source Columns, including a
 
 For an actionable schema, the review shows the proposed metadata changes, affected datasets and breaking changes. The action list is collapsed by default, including for breaking changes and after approval. Expand it to see individual operations, new column types and changed properties. Complete before/after states, plan fingerprints, approval information and JSON downloads remain available in technical details.
 
-Use **Apply RAW metadata changes**, **Apply STAGE metadata changes** or **Apply RAWCORE metadata changes** to apply the reviewed plan. Breaking changes require Generation Approval first; additive and neutral changes may be approved optionally. All applies remain guarded against plan drift. The current layer is identified without a redundant review link, and the next pending layer can be opened after the current layer converges.
+Use **Apply RAW metadata changes**, **Apply STAGE metadata changes** or **Apply RAWCORE metadata changes** to apply the reviewed plan. Breaking changes require Generation Approval first; additive and neutral changes may be approved optionally. All applies remain guarded against plan drift.
 
-When all three layers are up to date, continue with Architecture Control to review physical changes. Generation changes metadata only; Architecture Approval and controlled execution are separate decisions. An empty plan requires no Generation Approval. Successful approvals and applies report the outcome in plain language; the exact approval and plan identifiers remain available in the expandable details. SQL previews for generated STAGE and RAWCORE datasets report incomplete required identity contracts instead of rendering unusable SQL. Earlier layer reviews already calculated for the current page can be reused in the sequence; approval and apply still build fresh plans.
+The current layer is identified without a redundant review link, and the next pending layer can be opened after the current layer converges.
+
+When all three layers are up to date, continue with Architecture Control to review physical changes. Generation changes metadata only; Architecture Approval and controlled execution are separate decisions. An empty plan requires no Generation Approval.
+
+Successful approvals and applies report the outcome in plain language; the exact approval and plan identifiers remain available in the expandable details.
+
+SQL previews for generated STAGE and RAWCORE datasets report incomplete required identity contracts instead of rendering unusable SQL.
+
+Earlier layer reviews already calculated for the current page can be reused in the sequence; approval and apply still build fresh plans.
 
 ---
 
@@ -413,20 +435,11 @@ Controlled Target Generation guarantees:
 
 ---
 
-Target fingerprint calculation batches dataset, column, and lineage input reads
-within each plan. It retains the canonical ordering and includes inactive inputs
-as before. No fingerprint state is cached across plans.
+Target fingerprint calculation batches dataset, column, and lineage input reads within each plan. It retains the canonical ordering and includes inactive inputs as before. No fingerprint state is cached across plans.
 
-Column projection also batches column and lineage reads per dataset within a
-single plan. Unambiguous foreign-key lineage matches reuse these reads;
-ambiguous matches and name-based lookups retain the existing ORM resolution
-semantics. Each new plan starts with fresh metadata reads.
+Column projection also batches column and lineage reads per dataset within a single plan. Unambiguous foreign-key lineage matches reuse these reads; ambiguous matches and name-based lookups retain the existing ORM resolution semantics. Each new plan starts with fresh metadata reads.
 
-At INFO logging level, the generation operations report elapsed plan time,
-metadata query count and cumulative SQL execute time on the default metadata
-connection. SQL execute time excludes ORM materialization and is not the complete
-cost of database access. SQL text and parameter values are not logged by these
-measurements.
+At INFO logging level, the generation operations report elapsed plan time, metadata query count and cumulative SQL execute time on the default metadata connection. SQL execute time excludes ORM materialization and is not the complete cost of database access. SQL text and parameter values are not logged by these measurements.
 
 ---
 

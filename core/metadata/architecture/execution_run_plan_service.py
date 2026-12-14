@@ -47,6 +47,10 @@ from metadata.architecture.execution_run_plan import (
   build_execution_plan_fingerprint,
   build_execution_run_plan,
 )
+from metadata.architecture.applied_state import approved_retirement_selection
+from metadata.architecture.execution_run_plan_state import ExecutionRunPlanAppliedBinding
+from metadata.architecture.physical_state import verify_initial_scoped_baseline
+from metadata.architecture.scope import dataset_keys_from_execution_items
 from metadata.architecture.paths import (
   ArchitectureArtifactContext,
   resolve_architecture_artifact_context,
@@ -206,6 +210,32 @@ def build_architecture_execution_run_plan(
   )
 
   try:
+    current_state = control_context.current_state
+    baseline = control_context.baseline_resolution
+    expected_state = baseline.previous_state if baseline.is_recorded else None
+    initial_scope_verified = False
+    if not baseline.is_recorded:
+      if baseline.state_file is not None and baseline.state_file.exists():
+        raise ValueError("Recorded Architecture State is unreadable. Recover it before scheduling execution.")
+      keys = dataset_keys_from_execution_items(
+        preview.execution_dataset_keys, architecture_state=current_state,
+      )
+      complete = scope.mode == "all" and keys == set(current_state.datasets_by_key)
+      if not complete:
+        verify_initial_scoped_baseline(
+          baseline=baseline, current_state=current_state, relevant_dataset_keys=keys,
+          artifact_context=runtime_context,
+        )
+        initial_scope_verified = True
+      else:
+        initial_scope_verified = baseline.previous_state is not None and not baseline.previous_state.datasets
+    retirement = approved_retirement_selection(
+      report=control_context.report, previous_state=expected_state,
+      current_state=current_state, approval_id=preview.approval_id,
+    )
+    binding = ExecutionRunPlanAppliedBinding(
+      expected_state, initial_scope_verified, current_state.semantic_fingerprint, retirement,
+    )
     run_plan = build_execution_run_plan(
       run_plan_id=run_plan_id or uuid.uuid4().hex,
       batch_run_id=batch_run_id or str(uuid.uuid4()),
@@ -233,6 +263,7 @@ def build_architecture_execution_run_plan(
       ),
       root_dataset_keys=preview.root_dataset_keys,
       impact_selection=impact_selection,
+      applied_state_binding=binding.serialize(),
     )
   except ValueError as exc:
     raise ArchitectureExecutionRunPlanError(str(exc)) from exc

@@ -23,6 +23,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 import json
+import errno
+import os
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
@@ -35,6 +41,51 @@ from .paths import (
 )
 
 from .state import ArchitectureState
+
+
+class ArchitectureStateConflict(ValueError):
+  """The recorded state cannot safely be advanced from the reviewed baseline."""
+
+
+@contextmanager
+def _state_write_lock(path: Path, *, timeout: float = 30.0) -> Iterator[None]:
+  """Serialize short state transactions across processes on the same filesystem.
+
+  Keep the lock file: replacing or unlinking it would allow different processes
+  to lock different inodes. The OS releases the lock on process termination.
+  """
+  resolved = path.resolve()
+  lock_path = resolved.with_name(resolved.name + ".lock")
+  lock_path.parent.mkdir(parents=True, exist_ok=True)
+  with lock_path.open("a+b") as handle:
+    # Windows byte-range locking also works beyond EOF.
+    deadline = time.monotonic() + timeout
+    while True:
+      try:
+        handle.seek(0)
+        if os.name == "nt":
+          import msvcrt
+          msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+          import fcntl
+          fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+      except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+          raise
+        if time.monotonic() >= deadline:
+          raise ArchitectureStateConflict(
+            "Architecture State is locked by another writer. Retry after the writer finishes."
+          ) from exc
+        time.sleep(0.05)
+    try:
+      yield
+    finally:
+      handle.seek(0)
+      if os.name == "nt":
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+      else:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 class ArchitectureStateStore:
@@ -88,7 +139,27 @@ class ArchitectureStateStore:
     """
     Persist the given architecture state to disk.
     """
-    self.save_file(self._state_file(), state)
+    with _state_write_lock(self._state_file()):
+      self.save_file(self._state_file(), state)
+
+  def update(
+    self, transform: Callable[[ArchitectureState | None], ArchitectureState | None],
+  ) -> tuple[ArchitectureState | None, ArchitectureState | None]:
+    """Read, validate, merge and replace under one short writer lock.
+
+    Returning None from transform leaves the file untouched. An unreadable
+    existing baseline is never treated as an empty target.
+    """
+    with _state_write_lock(self._state_file()):
+      previous = self.load()
+      if previous is None and self._state_file().exists():
+        raise ArchitectureStateConflict(
+          "Recorded Architecture State is unreadable. Recover the recorded baseline before advancing it."
+        )
+      current = transform(previous)
+      if current is not None and current != previous:
+        self.save_file(self._state_file(), current)
+      return previous, current if current is not None else previous
 
   @classmethod
   def load_file(cls, path: str | Path) -> ArchitectureState | None:
@@ -121,17 +192,15 @@ class ArchitectureStateStore:
     """
     state_path = Path(path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = state_path.with_suffix(".tmp")
-
-    with tmp_path.open("w", encoding="utf-8") as f:
-      json.dump(
-        cls.serialize(state),
-        f,
-        ensure_ascii=False,
-        indent=2,
-      )
-
-    tmp_path.replace(state_path)
+    tmp_path = state_path.with_name(f".{state_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+      with tmp_path.open("x", encoding="utf-8") as f:
+        json.dump(cls.serialize(state), f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+      os.replace(tmp_path, state_path)
+    finally:
+      tmp_path.unlink(missing_ok=True)
 
   # ---------------------------
   # Serialization
@@ -164,6 +233,7 @@ class ArchitectureStateStore:
               "former_names": list(col.former_names),
               "is_system_managed": col.is_system_managed,
               "system_role": col.system_role,
+              **col.extended_contract_payload(),
             }
             for col in ds.column_states
           ],
@@ -180,7 +250,7 @@ class ArchitectureStateStore:
     """
     Build an architecture state from a JSON-compatible dictionary.
     """
-    from .state import DatasetState, ColumnState
+    from .state import DatasetState, ColumnState, COLUMN_CONTRACT_FIELDS
 
     datasets = []
 
@@ -195,6 +265,11 @@ class ArchitectureStateStore:
           former_names=tuple(col.get("former_names", [])),
           is_system_managed=col.get("is_system_managed", False),
           system_role=col.get("system_role"),
+          max_length=col.get("max_length"),
+          decimal_precision=col.get("decimal_precision"),
+          decimal_scale=col.get("decimal_scale"),
+          surrogate_expression=col.get("surrogate_expression"),
+          unknown_contract_fields=tuple(key for key in COLUMN_CONTRACT_FIELDS if key not in col),
         )
         for col in ds.get("columns", [])
       ]

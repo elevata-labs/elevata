@@ -773,3 +773,171 @@ def test_projection_batch_reads_preserve_plan_and_reduce_queries(monkeypatch, ch
   assert batched.plan_fingerprint == unbatched_plan.plan_fingerprint
   assert batched.actions == unbatched_plan.actions
   assert len(batched_queries) < len(unbatched_queries)
+
+
+@pytest.mark.parametrize(
+  "schema, before_role, after_role, before_expression, after_expression, expected",
+  [
+    ("raw", "", "business_key", None, None, "NEUTRAL"),
+    ("stage", "business_key", "", None, None, "NEUTRAL"),
+    ("rawcore", "", "business_key", None, None, "BREAKING"),
+    ("rawcore", "business_key", "", None, None, "BREAKING"),
+    ("rawcore", "entity_key", "", None, None, "BREAKING"),
+    ("rawcore", "surrogate_key", "surrogate_key", "old", "new", "BREAKING"),
+    ("rawcore", "surrogate_key", "surrogate_key", "old", None, "BREAKING"),
+    ("rawcore", "surrogate_key", "surrogate_key", None, "new", "ADDITIVE"),
+    ("rawcore", "row_hash", "row_hash", "old", "new", "BREAKING"),
+    ("rawcore", "row_hash", "row_hash", "old", None, "BREAKING"),
+    ("rawcore", "row_hash", "row_hash", "same", "same", "NEUTRAL"),
+    ("rawcore", "", "", None, None, "NEUTRAL"),
+  ],
+)
+def test_generated_identity_column_update_classification(
+  schema, before_role, after_role, before_expression, after_expression, expected,
+):
+  from metadata.generation.target_generation_planner import TargetGenerationPlanner
+
+  planner = TargetGenerationPlanner(TargetGenerationService(pepper="test-pepper"))
+  before = {
+    "target_column_name": "test_column",
+    "datatype": "STRING",
+    "nullable": False,
+    "active": True,
+    "system_role": before_role,
+    "surrogate_expression": before_expression,
+  }
+  after = dict(before, system_role=after_role, surrogate_expression=after_expression)
+  assert planner._column_update_classification(
+    before, after, schema_short_name=schema,
+  ) == expected
+
+
+@pytest.mark.django_db(transaction=True)
+def test_rawcore_composite_key_evolution_requires_generation_approval(tmp_path):
+  from metadata.generation.target_generation_control import TargetGenerationApprovalStore
+  from metadata.generation.target_generation_operations import (
+    TargetGenerationOperationsError,
+    apply_target_generation_operations_plan,
+    build_target_generation_operations_context,
+    create_target_generation_operations_approval,
+  )
+
+  raw = _target_schema("raw")
+  stage = _target_schema("stage")
+  rawcore = _target_schema("rawcore", default_historize=True, surrogate_keys_enabled=True)
+  source, _ = _source_dataset(system_short_name="identity_evolution")
+  SourceColumn.objects.create(
+    source_dataset=source, source_column_name="customer_region", ordinal_position=3,
+    datatype="STRING", max_length=50, nullable=True, integrate=True,
+  )
+  service = TargetGenerationService(pepper="test-pepper")
+  for schema in (raw, stage, rawcore):
+    plan = service.build_plan([source], schema, reconcile_lifecycle=True)
+    assert not build_target_generation_review(plan).has_breaking_changes
+    assert service.apply_plan(plan).converged
+
+  SourceColumn.objects.filter(source_dataset=source, source_column_name="customer_name").update(
+    primary_key_column=True,
+  )
+  for schema in (raw, stage):
+    plan = service.build_plan([source], schema, reconcile_lifecycle=True)
+    updates = _action_payloads(plan, "UPDATE_TARGET_COLUMN")
+    assert len(updates) == 1
+    assert updates[0]["after"]["system_role"] == "business_key"
+    assert updates[0]["change_classification"] == "NEUTRAL"
+    assert not build_target_generation_review(plan).has_breaking_changes
+    assert service.apply_plan(plan).converged
+
+  store = TargetGenerationApprovalStore(tmp_path)
+  context = build_target_generation_operations_context(
+    "rawcore", approval_store=store, service=service,
+  )
+  breaking = [
+    action for action in _action_payloads(context.plan, "UPDATE_TARGET_COLUMN")
+    if action["change_classification"] == "BREAKING"
+  ]
+  assert len(breaking) == 4
+  assert sorted(action["after"]["system_role"] for action in breaking) == [
+    "business_key", "business_key", "row_hash", "surrogate_key",
+  ]
+  key_updates = [action for action in breaking if action["after"]["system_role"] == "business_key"]
+  assert {action["effect_origin"] for action in key_updates} == {"DIRECT", "HISTORY_COMPANION"}
+  sk = next(action for action in breaking if action["after"]["system_role"] == "surrogate_key")
+  row_hash = next(action for action in breaking if action["after"]["system_role"] == "row_hash")
+  assert "{expr:customer_id}" in sk["after"]["surrogate_expression"]
+  assert "{expr:customer_name}" in sk["after"]["surrogate_expression"]
+  assert "{expr:customer_name}" in row_hash["before"]["surrogate_expression"]
+  assert "{expr:customer_name}" not in row_hash["after"]["surrogate_expression"]
+  assert "{expr:customer_region}" in row_hash["after"]["surrogate_expression"]
+  assert context.approval_required and not context.can_apply
+
+  fingerprint = context.review.review_fingerprint
+  with pytest.raises(TargetGenerationOperationsError, match="matching Generation Approval is required"):
+    apply_target_generation_operations_plan(
+      "rawcore", expected_review_fingerprint=fingerprint,
+      approval_store=store, service=service,
+    )
+  unchanged = build_target_generation_operations_context(
+    "rawcore", approval_store=store, service=service,
+  )
+  assert unchanged.plan.plan_fingerprint == context.plan.plan_fingerprint
+
+  approved = create_target_generation_operations_approval(
+    "rawcore", expected_review_fingerprint=fingerprint, approved_by="reviewer",
+    approval_store=store, service=service,
+  )
+  result = apply_target_generation_operations_plan(
+    "rawcore", expected_review_fingerprint=fingerprint,
+    approval_store=store, service=service,
+  )
+  assert result.apply_result.generation_approval_id == approved.artifact.approval_id
+  assert result.apply_result.converged
+  assert result.residual_context.plan.action_count == 0
+
+  # Reversing the source declaration must clear the generated BK role in
+  # every layer, and restore the original identity/change-detection expressions.
+  SourceColumn.objects.filter(source_dataset=source, source_column_name="customer_name").update(
+    primary_key_column=False,
+  )
+  for schema in (raw, stage):
+    plan = service.build_plan([source], schema, reconcile_lifecycle=True)
+    updates = _action_payloads(plan, "UPDATE_TARGET_COLUMN")
+    assert len(updates) == 1
+    assert updates[0]["before"]["system_role"] == "business_key"
+    assert updates[0]["after"]["system_role"] == ""
+    assert updates[0]["after"]["active"] is True
+    assert updates[0]["change_classification"] == "NEUTRAL"
+    assert service.apply_plan(plan).converged
+    assert service.build_plan([source], schema, reconcile_lifecycle=True).action_count == 0
+
+  reverse = build_target_generation_operations_context(
+    "rawcore", approval_store=store, service=service,
+  )
+  updates = _action_payloads(reverse.plan, "UPDATE_TARGET_COLUMN")
+  assert len(updates) == 4
+  assert all(action["change_classification"] == "BREAKING" for action in updates)
+  removals = [action for action in updates if action["before"]["system_role"] == "business_key"]
+  assert {action["effect_origin"] for action in removals} == {"DIRECT", "HISTORY_COMPANION"}
+  assert all(action["after"]["system_role"] == "" and action["after"]["active"] for action in removals)
+  reverse_sk = next(action for action in updates if action["after"]["system_role"] == "surrogate_key")
+  reverse_hash = next(action for action in updates if action["after"]["system_role"] == "row_hash")
+  assert reverse_sk["after"]["surrogate_expression"] == sk["before"]["surrogate_expression"]
+  assert reverse_hash["after"]["surrogate_expression"] == row_hash["before"]["surrogate_expression"]
+  assert reverse.approval_required and not reverse.can_apply
+  with pytest.raises(TargetGenerationOperationsError, match="matching Generation Approval is required"):
+    apply_target_generation_operations_plan(
+      "rawcore", expected_review_fingerprint=reverse.review.review_fingerprint,
+      approval_store=store, service=service,
+    )
+  create_target_generation_operations_approval(
+    "rawcore", expected_review_fingerprint=reverse.review.review_fingerprint,
+    approved_by="reviewer", approval_store=store, service=service,
+  )
+  restored = apply_target_generation_operations_plan(
+    "rawcore", expected_review_fingerprint=reverse.review.review_fingerprint,
+    approval_store=store, service=service,
+  )
+  assert restored.apply_result.converged
+  assert restored.residual_context.plan.action_count == 0
+  for schema in (raw, stage, rawcore):
+    assert service.build_plan([source], schema, reconcile_lifecycle=True).action_count == 0

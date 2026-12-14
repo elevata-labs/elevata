@@ -254,3 +254,154 @@ def test_first_scoped_fact_load_does_not_adopt_unapplied_dimension_or_model():
     previous_state=second, current_state=current, dataset_keys={fact_key},
   )
   assert final == current
+
+
+def test_concurrent_disjoint_applied_scopes_merge_against_reviewed_baseline(tmp_path):
+  from concurrent.futures import ThreadPoolExecutor
+  from threading import Barrier
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateStore
+
+  a, b = "rawcore.a", "rawcore.b"
+  initial = ArchitectureState(datasets=(_dataset(a), _dataset(b)))
+  desired = ArchitectureState(datasets=(_dataset(a, "merge"), _dataset(b, "merge")))
+  store = ArchitectureStateStore(tmp_path)
+  store.save(initial)
+  barrier = Barrier(2)
+
+  def apply(key):
+    barrier.wait(timeout=10)
+    persist_applied_architecture_state(
+      store=ArchitectureStateStore(tmp_path), expected_state=initial,
+      current_state=desired, dataset_keys={key}, relevant_dataset_keys={key},
+    )
+
+  with ThreadPoolExecutor(max_workers=2) as pool:
+    futures = [pool.submit(apply, key) for key in (a, b)]
+    for future in futures:
+      future.result(timeout=40)
+  assert store.load() == desired
+
+
+def test_concurrent_applied_scope_rejects_stale_dependency(tmp_path):
+  import pytest
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateConflict, ArchitectureStateStore
+
+  a, b = "rawcore.a", "rawcore.b"
+  initial = ArchitectureState(datasets=(_dataset(a), _dataset(b)))
+  latest = ArchitectureState(datasets=(_dataset(a, "merge"), _dataset(b)))
+  desired = ArchitectureState(datasets=(_dataset(a), _dataset(b, "merge")))
+  store = ArchitectureStateStore(tmp_path)
+  store.save(latest)
+  before = store.state_file_path().read_bytes()
+  with pytest.raises(ArchitectureStateConflict, match="rawcore.a"):
+    persist_applied_architecture_state(
+      store=store, expected_state=initial, current_state=desired,
+      dataset_keys={b}, relevant_dataset_keys={a, b},
+    )
+  assert store.state_file_path().read_bytes() == before
+
+
+def test_concurrent_applied_scope_rejects_overlapping_change(tmp_path):
+  import pytest
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateConflict, ArchitectureStateStore
+
+  key = "rawcore.a"
+  initial = ArchitectureState(datasets=(_dataset(key),))
+  latest = ArchitectureState(datasets=(_dataset(key, "merge"),))
+  store = ArchitectureStateStore(tmp_path)
+  store.save(latest)
+  with pytest.raises(ArchitectureStateConflict, match=key):
+    persist_applied_architecture_state(
+      store=store, expected_state=initial, current_state=latest,
+      dataset_keys={key}, relevant_dataset_keys={key},
+    )
+  assert store.load() == latest
+
+
+def test_applied_state_cannot_recreate_disappeared_baseline(tmp_path):
+  import pytest
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateConflict, ArchitectureStateStore
+
+  key = "rawcore.a"
+  initial = ArchitectureState(datasets=(_dataset(key),))
+  store = ArchitectureStateStore(tmp_path)
+  with pytest.raises(ArchitectureStateConflict, match="disappeared"):
+    persist_applied_architecture_state(
+      store=store, expected_state=initial, current_state=initial,
+      dataset_keys={key}, relevant_dataset_keys={key},
+    )
+  assert not store.state_file_path().exists()
+
+
+def test_applied_state_does_not_overwrite_unreadable_baseline(tmp_path):
+  import pytest
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateConflict, ArchitectureStateStore
+
+  key = "rawcore.a"
+  store = ArchitectureStateStore(tmp_path)
+  store.state_file_path().write_text("{invalid", encoding="utf-8")
+  with pytest.raises(ArchitectureStateConflict, match="unreadable"):
+    persist_applied_architecture_state(
+      store=store, expected_state=None,
+      current_state=ArchitectureState(datasets=(_dataset(key),)),
+      dataset_keys={key}, relevant_dataset_keys={key}, initial_scope_verified=True,
+    )
+  assert store.state_file_path().read_text(encoding="utf-8") == "{invalid"
+
+
+def test_verified_initial_disjoint_scopes_preserve_first_contract(tmp_path):
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateStore
+
+  a, b = "rawcore.a", "rawcore.b"
+  desired = ArchitectureState(datasets=(_dataset(a), _dataset(b)))
+  store = ArchitectureStateStore(tmp_path)
+  for key in (a, b):
+    persist_applied_architecture_state(
+      store=store, expected_state=None, current_state=desired,
+      dataset_keys={key}, relevant_dataset_keys={key}, initial_scope_verified=True,
+    )
+  assert store.load() == desired
+
+
+def test_applied_state_rejects_concurrent_semantic_change(tmp_path):
+  import pytest
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateConflict, ArchitectureStateStore
+
+  a, b = "bizcore.a", "bizcore.b"
+  initial = ArchitectureState(datasets=(_dataset(a), _dataset(b)))
+  latest = ArchitectureState(datasets=initial.datasets, semantic_contract=(_calendar_contract(a),))
+  desired = ArchitectureState(datasets=(_dataset(a), _dataset(b, "merge")))
+  store = ArchitectureStateStore(tmp_path)
+  store.save(latest)
+  with pytest.raises(ArchitectureStateConflict, match="changed during execution"):
+    persist_applied_architecture_state(
+      store=store, expected_state=initial, current_state=desired,
+      dataset_keys={b}, relevant_dataset_keys={b},
+    )
+  assert store.load() == latest
+
+
+def test_applied_state_idempotent_commit_does_not_write(tmp_path, monkeypatch):
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateStore
+
+  key = "rawcore.a"
+  initial = ArchitectureState(datasets=(_dataset(key),))
+  store = ArchitectureStateStore(tmp_path)
+  store.save(initial)
+
+  def unexpected_write(*args, **kwargs):
+    raise AssertionError("An unchanged applied contract must not rewrite the baseline.")
+
+  monkeypatch.setattr(store, "save_file", unexpected_write)
+  assert persist_applied_architecture_state(
+    store=store, expected_state=initial, current_state=initial,
+    dataset_keys={key}, relevant_dataset_keys={key},
+  ) == (initial, initial)

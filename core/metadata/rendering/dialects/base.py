@@ -631,6 +631,19 @@ class SqlDialect(ABC):
     return ""
 
 
+  def render_landing_column_widening(self, *, schema, table, column, new_type, old_type, nullable):
+    """In-place type widening, retaining the existing NULL constraint."""
+    if not self.supports_alter_column_type:
+      return ""
+    return self.render_alter_column_type(
+      schema=schema, table=table, column=column, new_type=new_type, old_type=old_type,
+    )
+
+  def render_landing_nullable_column(self, *, schema, table, column, physical_type):
+    """Add a nullable field without backfilling existing landing rows."""
+    return self.render_add_column(schema, table, column, physical_type)
+
+
   def render_drop_table(self, *, schema: str, table: str, cascade: bool = False) -> str:
     """
     Drop a table (no IF EXISTS).

@@ -38,6 +38,7 @@ from metadata.architecture.execution_run_plan import (
 from metadata.architecture.execution_run_plan_state import (
   execution_run_plan_planned_state_path,
   save_execution_run_plan_bundle,
+  ExecutionRunPlanAppliedBinding,
 )
 from metadata.architecture.paths import ArchitectureArtifactContext
 from metadata.architecture.state import (
@@ -123,6 +124,7 @@ def _plan(
     execution_plan_fingerprint=_fingerprint("e"),
     root_dataset_keys=("raw.customer",),
     impact_selection=selection,
+    applied_state_binding=ExecutionRunPlanAppliedBinding(state, False, state.semantic_fingerprint).serialize(),
   )
 
 

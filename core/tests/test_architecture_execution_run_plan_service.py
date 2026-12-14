@@ -42,6 +42,8 @@ from metadata.architecture.execution_run_plan_service import (
   build_architecture_execution_run_plan,
 )
 from metadata.architecture.paths import ArchitectureArtifactContext
+from metadata.architecture.state import ArchitectureState, DatasetState
+from metadata.architecture.physical_state import ArchitectureBaselineResolution
 from metadata.architecture import execution_run_plan_service
 
 
@@ -224,13 +226,20 @@ def _patch_run_plan_service(
       "rawcore.customer",
     ),
   )
+  current_state = ArchitectureState(datasets=tuple(
+    DatasetState(key, key.split(".")[0], key.split(".")[1], None, "full", False, False, True)
+    for key in execution_scope.execution_dataset_keys
+  ))
   impact_plan = SimpleNamespace(
-    architecture_fingerprint=_fingerprint("a"),
+    architecture_fingerprint=current_state.fingerprint,
     plan_fingerprint=selection.plan_fingerprint,
   )
   control_context = SimpleNamespace(
     execution_impact_plan=impact_plan,
     execution_impact_plan_error=None,
+    current_state=current_state,
+    baseline_resolution=ArchitectureBaselineResolution(current_state, "recorded_state", True, "Recorded"),
+    report=SimpleNamespace(migration_actions=()),
   )
   preview = SimpleNamespace(
     gate=SimpleNamespace(
