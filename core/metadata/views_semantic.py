@@ -20,6 +20,9 @@ along with elevata. If not, see <https://www.gnu.org/licenses/>.
 Contact: <https://github.com/elevata-labs/elevata>.
 """
 
+from hashlib import sha256
+import json
+
 from django import forms
 from django.conf import settings
 from django.contrib import messages
@@ -27,15 +30,19 @@ from django.contrib.auth.decorators import login_required, permission_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.http import content_disposition_header
+from django.utils.text import slugify
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
 from metadata.models import (
   SemanticDomain, SemanticModel, SemanticDimension, SemanticHierarchy,
   SemanticHierarchyLevel, SemanticRelationship, SemanticMetric, SemanticMetricExpressionNode, TargetDataset, TargetColumn,
   SemanticMetricContextOverride, SemanticMetricTimeContext, CalendarDefinition,
-  SemanticMetricRollupBehavior,
+  SemanticMetricRollupBehavior, System,
 )
 from metadata.services.calendar_authoring import (
   create_calendar_architecture, calendar_delete_blockers, delete_calendar_architecture,
@@ -82,6 +89,40 @@ from metadata.services.semantic_lifecycle import (
 from metadata.services.semantic_validation import (
   validate_semantic_model_contract, validate_semantic_metric,
 )
+
+from metadata.services.semantic_consumer_contract import build_semantic_consumer_contract
+from metadata.services.semantic_tmdl import (
+  TMDLCompatibilityError, render_semantic_tmdl, semantic_tmdl_type_limitations,
+)
+
+from metadata.config.profiles import load_profile
+from metadata.config.targets import resolve_target_system_name
+from metadata.services.semantic_tmdl_binding import (
+  target_tmdl_binding, target_binding_defaults, merge_binding_values,
+)
+
+
+# The export includes all active Serving fields and semantic definitions, not only
+# the information visible on the model detail page.
+TMDL_EXPORT_PERMISSIONS = (
+  "metadata.view_semanticmodel", "metadata.view_semanticdomain",
+  "metadata.view_semanticdimension", "metadata.view_semantichierarchy",
+  "metadata.view_semanticrelationship", "metadata.view_semanticmetric",
+  "metadata.view_calendardefinition", "metadata.view_targetdataset",
+  "metadata.view_targetcolumn", "metadata.view_targetschema", "metadata.view_system",
+)
+
+
+class SemanticTMDLExportForm(forms.Form):
+  def __init__(self, *args, binding, defaults, **kwargs):
+    super().__init__(*args, **kwargs)
+    for spec in binding.fields:
+      default = defaults.get(spec.name)
+      self.fields[spec.name] = forms.CharField(
+        required=False, max_length=spec.max_length, label=spec.label,
+        help_text="Leave blank to use the resolved target connection." if default else "Required if not available from the target connection.",
+        widget=forms.TextInput(attrs={"placeholder": default or "", "autocomplete": "off"}),
+      )
 
 
 class CalendarDefinitionForm(forms.ModelForm):
@@ -374,6 +415,7 @@ def semantic_model_detail(request, pk):
   return render(request, "metadata/semantic/model_detail.html", {
     "semantic_model": model,
     "report": report,
+    "can_export_tmdl": request.user.has_perms(TMDL_EXPORT_PERMISSIONS),
     "can_delete": request.user.has_perm("metadata.delete_semanticmodel") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "delete_blockers": model_delete_blockers(model),
     "relationships": model.relationships.select_related("dimension").order_by("role"),
@@ -381,6 +423,72 @@ def semantic_model_detail(request, pk):
     "metrics": model.metrics.order_by("name"),
     "can_add_metric": request.user.has_perm("metadata.add_semanticmetric") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "can_edit": request.user.has_perm("metadata.change_semanticmodel") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+  })
+
+
+@login_required
+@permission_required(TMDL_EXPORT_PERMISSIONS, raise_exception=True)
+@never_cache
+@require_http_methods(["GET", "POST"])
+def semantic_model_export_tmdl(request, pk):
+  model = get_object_or_404(SemanticModel, pk=pk)
+  targets = list(System.objects.filter(active=True, is_target=True).order_by("short_name"))
+  selected_name = (request.POST if request.method == "POST" else request.GET).get("target_system")
+  if selected_name is None and request.method == "GET":
+    try:
+      selected_name = resolve_target_system_name()
+    except RuntimeError:
+      selected_name = targets[0].short_name if len(targets) == 1 else None
+  target = next((item for item in targets if item.short_name == selected_name), None)
+  form, fingerprint, limitations, changed = None, None, (), False
+  binding, defaults, profile_name, error = None, {}, None, None
+  reviewed_connection = ()
+  if target is None:
+    error = "Select an active Target System." if targets else "No active Target System is configured."
+  else:
+    try:
+      binding = target_tmdl_binding(target)
+    except TMDLCompatibilityError as exc:
+      error = str(exc)
+    if binding is not None:
+      try:
+        profile_name = load_profile(None).name
+      except Exception:
+        error = "The active runtime profile could not be resolved. Check the runtime configuration."
+      if not error:
+        defaults = target_binding_defaults(target, binding)
+        form = _field_styles(SemanticTMDLExportForm(
+          request.POST if request.method == "POST" else None, binding=binding, defaults=defaults,
+        ))
+  if request.method == "POST" and form is not None and form.is_valid():
+    try:
+      values = merge_binding_values(binding, defaults, form.cleaned_data)
+      with transaction.atomic():
+        contract = build_semantic_consumer_contract(model)
+        script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
+        limitations = semantic_tmdl_type_limitations(contract)
+      evidence = json.dumps([profile_name, target.short_name, target.type, script, limitations], ensure_ascii=False)
+      fingerprint = sha256(evidence.encode("utf-8")).hexdigest()
+      reviewed_connection = tuple((field.label, values[field.name]) for field in binding.fields)
+    except (ValidationError, TMDLCompatibilityError) as exc:
+      form.add_error(None, " ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc))
+    else:
+      if request.POST.get("action") == "download":
+        if request.POST.get("review_fingerprint") == fingerprint:
+          filename = (slugify(model.name) or str(model.logical_key)) + ".tmdl"
+          response = HttpResponse(script, content_type="text/plain; charset=utf-8")
+          response["Content-Disposition"] = content_disposition_header(True, filename)
+          response["X-Content-Type-Options"] = "nosniff"
+          return response
+        changed = True
+  return render(request, "metadata/semantic/tmdl_export.html", {
+    "semantic_model": model, "form": form, "review_fingerprint": fingerprint,
+    "limitations": limitations, "review_changed": changed, "targets": targets,
+    "target": target, "profile_name": profile_name, "preview": bool(binding and binding.preview),
+    "binding_error": error, "reviewed_connection": reviewed_connection,
+    "show_overrides": bool(form is not None and (form.errors or any(
+      request.POST.get(field.name) or not defaults.get(field.name) for field in binding.fields
+    ))),
   })
 
 

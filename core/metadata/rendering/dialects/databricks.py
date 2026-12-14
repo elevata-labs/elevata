@@ -436,6 +436,12 @@ class DatabricksDialect(SqlDialect):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "databricks"
+
+  @classmethod
+  def tmdl_binding(cls):
+    from metadata.services.semantic_tmdl_binding import DatabricksTMDLBinding
+    return DatabricksTMDLBinding()
+
   RESERVED_KEYWORDS = DATABRICKS_RESERVED_KEYWORDS
 
   @property

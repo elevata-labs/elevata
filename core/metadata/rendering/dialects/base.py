@@ -113,6 +113,12 @@ class SqlDialect(ABC):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "base"
+
+  @classmethod
+  def tmdl_binding(cls):
+    """Return the platform-owned Power BI binding, if supported."""
+    return None
+
   # Dialect-specific reserved keywords (UPPERCASE tokens).
   # Dialects must override this. Base stays empty by design (no implicit fallback).
   RESERVED_KEYWORDS: set[str] = set()

@@ -90,9 +90,42 @@ Semantic entities use their Logical Keys. Serving dataset and field references u
 
 ## 🔧 8. TMDL model export
 
-The local management command `elevata_export_tmdl` generates a model definition in Tabular Model Definition Language (TMDL), a model language defined by Microsoft, from a validated consumer contract. The artifact is intended for use in compatible analytical environments, such as a new Microsoft Power BI Desktop report. Model import, data access, analytical execution and visualization remain the responsibility of the consuming platform.
+The Semantic Catalog generates a model definition in Tabular Model Definition Language (TMDL), a model language defined by Microsoft, from a validated consumer contract. The artifact is intended for use in compatible analytical environments, such as a new Microsoft Power BI Desktop report. Model import, data access, analytical execution and visualization remain the responsibility of the consuming platform.
 
-It requires a trusted local operator, a Semantic Model Logical Key and explicit SQL Server and database names. Credentials remain in Power BI. The command creates a new file and does not overwrite existing files.
+### 🧩 Export from the Semantic Catalog
+
+Open a Semantic Model and select **Export TMDL** in Consumer Integration. The export requires read permissions for the Semantic Model, its related semantic object types, Serving metadata and Systems.
+
+Select the Target System. The active runtime target is selected by default when available. The binding is resolved from the selected target and active profile without changing the execution target.
+
+Use **Connection details and optional overrides** only when the connection cannot be resolved or Power BI needs a different endpoint. Enter endpoint parameters, never credentials. Select **Review export** to inspect the effective connection, adapter compatibility and datatype range limitations.
+
+Semantic publication validity alone does not establish consumer compatibility.
+
+Select **Download TMDL** to download the reviewed script. If the generated script, binding or range limitations change, review the new result before downloading. The export does not connect to the target database, persist a server-side file or change metadata. Credentials remain in Power BI.
+
+### 🧩 Target platform capabilities
+
+The common TMDL adapter renders the semantic model independently of the platform. Each supported target dialect provides its own native Power Query source binding.
+
+| Target platform | Power BI Import binding | Validation |
+| --- | --- | --- |
+| SQL Server | SQL Server connector | Native import and refresh verified |
+| Databricks SQL | Databricks connector | Automated rendering tests; verify native import and refresh |
+| Fabric Warehouse | SQL endpoint (Preview) | Automated rendering tests; native import and refresh not verified |
+| Other target platforms | Not currently supported | — |
+
+Databricks requires a server hostname, HTTP path and explicit catalog. The binding navigates the catalog, Serving schema and view. Fabric Warehouse requires its SQL endpoint and warehouse name. DirectQuery and Direct Lake are outside the Import adapter capabilities.
+
+### 🧩 Command-line export
+
+The equivalent local command `elevata_export_tmdl` requires a trusted local operator and a Semantic Model Logical Key. Select a modeled Target System to resolve the connection from the active profile. The command creates a new file and does not overwrite existing files.
+
+```powershell
+python core/manage.py elevata_export_tmdl --model-key <uuid> --target-system <target> --output model.tmdl
+```
+
+Optional endpoint overrides use `--server` and `--database` for SQL Server and Fabric, or `--server`, `--http-path` and `--catalog` for Databricks. An explicit SQL Server binding without a modeled target is also supported.
 
 ```powershell
 python core/manage.py elevata_export_tmdl --model-key <uuid> --server <server> --database <database> --output model.tmdl
@@ -104,7 +137,33 @@ The exporter supports one Serving Fact Dataset and optional Serving Dimensions c
 
 All active Serving fields are imported, including the declared dimension keys, labels and attributes. Label and attribute classifications are not separate native presentation properties. Composite Relationship keys and other cardinalities are rejected. Calendar roles require a qualified single daily key and a typed hierarchy. Physical key uniqueness, matching values, text comparison semantics and unmatched-member behavior must be verified in the consuming platform. Independent role tables may increase import storage.
 
-SUM and COUNT Base Metrics are supported on qualified fields. Unsupported expressions, aggregation overrides, units and presentation formats are rejected rather than silently omitted. Integer, decimal and percentage display formats are supported.
+### 🧩 Metrics and evaluation contexts
+
+All six Base Aggregations are supported on qualified fields. SUM, AVERAGE, MIN and MAX preserve missing values; COUNT and COUNT DISTINCT exclude blank values and return zero in an evaluated empty context.
+
+Derived Metrics support references to other Metrics, numeric literals within the exact native numeric range, and arithmetic on numeric results. Each operand is evaluated independently in its effective context. Arithmetic propagates BLANK and division by zero returns BLANK. Numeric operations use native Tabular arithmetic and its result types, not arbitrary-precision decimal arithmetic.
+
+Division explicitly converts the numerator to a double-precision floating-point value before native safe division. This avoids premature four-place rounding of a fixed-decimal numerator divided by an integer. The result is approximate, particularly for large values; subsequent calculations are subject to native numeric precision and range. Imported fixed-decimal fields and Base Aggregations retain their existing type mappings.
+
+Current preserves the incoming context. Remove clears analytical filters on the selected Relationship Role table while retaining other roles. The exporter does not define or deploy security policies; enforce access restrictions in the consuming environment.
+
+Roll Up lifts filters from finer levels of the selected hierarchy and preserves its resolved ancestor path. A context at the target level or a coarser level is retained rather than drilled down. The native grouped level takes precedence; for explicit filter-only contexts, the finest directly filtered level defines the incoming level.
+
+Roll Up requires an explicit context on the selected single-key hierarchy. A lift must identify one nonblank ancestor at each retained level. Filters on other columns of the same Role, missing hierarchy contexts and ambiguous ancestor selections produce an evaluation error. Other Relationship Roles remain unchanged. For reports using Roll Up, provide an appropriate hierarchy context for totals or omit totals without one.
+
+Units and unsupported presentation formats are rejected rather than silently omitted. Integer, decimal and percentage display formats are supported.
+
+### 🧩 Native aggregation overrides
+
+The exporter supports one Aggregation Override per Base Metric. First Available and Last Available require a typed Calendar with a daily DATE key. The Base Aggregation is evaluated separately for each date in the effective context. The earliest or latest nonblank result is selected in chronological order, retaining the filters on all other roles.
+
+Totals are evaluated independently at their own context. For example, Last Available on inventory is not the sum of each product's independently selected last observation. No missing value is replaced, and no earlier observation is carried forward to the selected date.
+
+Average evaluates the Base Aggregation for each member identified by the selected Dimension's declared single key. It returns an unweighted mean of the nonblank member results, not an average of Fact rows or displayed hierarchy subtotals. Numeric results are converted to double precision for the mean. As with other native floating-point operations, the result is approximate.
+
+An evaluated zero is eligible. COUNT and COUNT DISTINCT return zero in an evaluated empty member context, so those results also participate in the override. If no eligible nonblank result exists, the override returns BLANK. An unmatched or blank member in the effective axis produces an evaluation error instead of being assigned an arbitrary value or position.
+
+Multiple overrides on one Metric and First/Last Available on Calendar Code keys are rejected at export. The consumer does not infer a different member grain or a precedence between overrides. Verify physical key integrity, hierarchy dependencies and results in the consuming platform.
 
 ### 🧩 Custom hierarchies
 
@@ -122,13 +181,27 @@ The generated Calendar supplies year-qualified, zero-padded month and week keys 
 
 Order Date and Shipment Date can reference the same Serving Calendar independently. Each role receives its own table, hierarchy paths and active relationship. Calendar coverage, daily key uniqueness and matched Fact dates require physical verification.
 
-This export provides hierarchy navigation, not native date-table certification or time-context evaluation. Metrics with Time Contexts remain unsupported.
+The export provides hierarchy navigation without relying on native date-table certification or automatically generated date hierarchies.
+
+### 🧩 Time Contexts
+
+Time Contexts are evaluated against the selected Role's daily DATE key. Current Period preserves the selected dates. Gregorian and Fiscal hierarchies support Year to Date, Quarter to Date and Month to Date. Rolling supports typed Calendar levels, including ISO weeks and ISO week years.
+
+The effective date selection must be explicit, nonempty and contiguous. Its latest date is the anchor for cumulative ranges. An unfiltered Calendar, a selection with gaps or an unmatched blank member does not establish a valid anchor. The generated measure reports an evaluation error rather than inferring a date or substituting a zero.
+
+Previous Period requires exactly one complete period in the selected typed hierarchy, including a single date. Previous Year uses the corresponding complete Gregorian or Fiscal period in the preceding year. A single leap day without a counterpart is rejected. Shifts are resolved before cumulative or rolling ranges; arbitrary partial-period shifts and ISO Week Previous Year are not supported.
+
+Rolling includes the ending period and enough preceding complete periods to reach the declared count. Its shifted anchor must fall on the last day of the ending period. The supported count is 1 through 100000, subject to the native date domain and physical Calendar coverage.
+
+A required range must contain every daily date. The measure checks coverage before evaluating the referenced Metric and reports an error for an incomplete range. Only the selected Calendar Role is replaced; other Role filters remain effective unless explicitly changed by a separate Evaluation Context. A Remove or Roll Up combined with a Time Context on the same Metric Reference and Role is rejected at export.
+
+Calendar Code keys are supported for relationships and hierarchy navigation but not for Time Context evaluation. Date coverage and native evaluation must be verified with the actual imported Calendar. For reports using Time Contexts, provide explicit date filters for totals or omit totals without a meaningful temporal anchor.
 
 ### 🧩 Datatypes and precision
 
-Integer, string, Boolean, date and bounded fixed-point decimal fields are supported for import. SUM is restricted to numeric fields and COUNT excludes string fields.
+Integer, string, Boolean, date and bounded fixed-point decimal fields are supported for import. SUM and AVERAGE require numeric fields. MIN and MAX accept numeric and date fields. COUNT and COUNT DISTINCT accept numeric, date and Boolean fields. String aggregations are rejected because native text comparison and blank handling may differ from the source.
 
-Decimal fields require scale at most four and at most fifteen integer digits. Fields with fifteen integer digits have a declared range exceeding the native fixed-decimal range (-922337203685477.5808 to 922337203685477.5807); the command reports this limitation. Actual values must fit that range.
+Decimal fields require scale at most four and at most fifteen integer digits. Fields with fifteen integer digits have a declared range exceeding the native fixed-decimal range (-922337203685477.5808 to 922337203685477.5807); the export reports this limitation. Actual values must fit that range.
 
 The exporter requests native fixed-decimal conversion without a floating-point fallback or explicit rounding policy. Physical import precision, overflow behavior and aggregate range safety are not established by metadata compatibility and must be verified in the consuming platform.
 
@@ -138,7 +211,7 @@ In Microsoft Power BI Desktop, disable Auto date/time for the current file befor
 
 The export is not a synchronization mechanism for existing reports. Use only a database identity authorized for the exported fields; the export does not implement row-level security or propagate source security into the imported copy.
 
-Run the command while metadata is not being edited. Verify data refresh and actual analytical results in the consuming platform. Model validity does not establish physical data readiness or numerical range safety.
+Run either export while metadata is not being edited. Verify data refresh and actual analytical results in the consuming platform. Model validity does not establish physical data readiness or numerical range safety.
 
 ## 🔧 9. Related documents
 

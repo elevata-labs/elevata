@@ -157,6 +157,12 @@ class FabricWarehouseDialect(SqlDialect):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "fabric_warehouse"
+
+  @classmethod
+  def tmdl_binding(cls):
+    from metadata.services.semantic_tmdl_binding import FabricWarehouseTMDLBinding
+    return FabricWarehouseTMDLBinding()
+
   RESERVED_KEYWORDS = FABRIC_RESERVED_KEYWORDS
 
   FUNCTION_NAME_OVERRIDES = {

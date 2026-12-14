@@ -26,10 +26,14 @@ from uuid import UUID
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 
-from metadata.models import SemanticModel
+from metadata.models import SemanticModel, System
 from metadata.services.semantic_consumer_contract import build_semantic_consumer_contract
 from metadata.services.semantic_tmdl import (
   TMDLCompatibilityError, render_semantic_tmdl, semantic_tmdl_type_limitations,
+)
+
+from metadata.services.semantic_tmdl_binding import (
+  target_tmdl_binding, target_binding_defaults, merge_binding_values,
 )
 
 
@@ -38,19 +42,35 @@ class Command(BaseCommand):
 
   def add_arguments(self, parser):
     parser.add_argument("--model-key", required=True, type=UUID)
-    parser.add_argument("--server", required=True)
-    parser.add_argument("--database", required=True)
+    parser.add_argument("--target-system", help="Active modeled target; resolves binding from the active profile.")
+    parser.add_argument("--server")
+    parser.add_argument("--database")
+    parser.add_argument("--catalog")
+    parser.add_argument("--http-path")
     parser.add_argument("--output", required=True, type=Path)
 
   def handle(self, *args, **options):
     try:
       model = SemanticModel.objects.get(logical_key=options["model_key"])
       contract = build_semantic_consumer_contract(model)
-      script = render_semantic_tmdl(contract, server=options["server"], database=options["database"])
+      if options["target_system"]:
+        system = System.objects.get(short_name=options["target_system"], active=True, is_target=True)
+        binding = target_tmdl_binding(system)
+        overrides = {key: options[key] for key in ("server", "database", "catalog", "http_path") if options[key] is not None}
+        if set(overrides) - {field.name for field in binding.fields}:
+          raise TMDLCompatibilityError("Connection override is not supported by the selected target platform.")
+        values = merge_binding_values(binding, target_binding_defaults(system, binding), overrides)
+        script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
+        if binding.preview:
+          self.stderr.write(self.style.WARNING("Fabric Warehouse binding: Preview; native import and refresh not verified."))
+      else:
+        if not options["server"] or not options["database"] or options["catalog"] or options["http_path"]:
+          raise TMDLCompatibilityError("Specify --target-system or explicit SQL Server --server and --database.")
+        script = render_semantic_tmdl(contract, server=options["server"], database=options["database"])
       for limitation in semantic_tmdl_type_limitations(contract):
         self.stderr.write(self.style.WARNING(limitation))
       with options["output"].open("x", encoding="utf-8", newline="\n") as stream:
         stream.write(script)
-    except (SemanticModel.DoesNotExist, ValidationError, TMDLCompatibilityError, OSError) as exc:
+    except (SemanticModel.DoesNotExist, System.DoesNotExist, ValidationError, TMDLCompatibilityError, OSError) as exc:
       raise CommandError(str(exc)) from exc
     self.stdout.write(self.style.SUCCESS(f"Exported {options['output']}"))

@@ -198,6 +198,7 @@ urlpatterns += [
   path("semantic-catalog/models/<int:pk>/edit/", views_semantic.semantic_model_editor, name="semantic_model_edit"),
   path("semantic-catalog/models/<int:pk>/delete/", views_semantic.semantic_model_delete, name="semantic_model_delete"),
   path("semantic-catalog/models/<int:pk>/", views_semantic.semantic_model_detail, name="semantic_model_detail"),
+  path("semantic-catalog/models/<int:pk>/export-tmdl/", views_semantic.semantic_model_export_tmdl, name="semantic_model_export_tmdl"),
   path("semantic-catalog/models/<int:model_pk>/relationships/new/", views_semantic.semantic_relationship_editor, name="semantic_relationship_create"),
   path("semantic-catalog/models/<int:model_pk>/relationships/<int:pk>/", views_semantic.semantic_relationship_detail, name="semantic_relationship_detail"),
   path("semantic-catalog/models/<int:model_pk>/relationships/<int:pk>/edit/", views_semantic.semantic_relationship_editor, name="semantic_relationship_edit"),

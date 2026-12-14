@@ -1,0 +1,88 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+{% extends "base.html" %}
+{% block title %}TMDL Export · {{ semantic_model.name }} · elevata{% endblock %}
+{% block content %}
+<div class="mb-3">
+  <a class="small" href="{% url 'semantic_model_detail' semantic_model.pk %}">Back to Semantic Model</a>
+  <h1 class="h4 mt-2">Export TMDL · {{ semantic_model.name }}</h1>
+  <p class="text-muted small">Generate a native Import model for a new Power BI Desktop report. No database connection, data load or metadata change is performed by this export.</p>
+</div>
+<div class="card mb-3"><div class="card-body">
+  <form method="get" class="mb-3">
+    <label class="form-label" for="target_system">Target System</label>
+    <div class="d-flex align-items-center gap-2">
+      <select class="form-select w-auto" id="target_system" name="target_system" required>
+        <option value=""{% if not target %} selected{% endif %}>— Select a target —</option>
+        {% for item in targets %}
+          <option value="{{ item.short_name }}"{% if item.pk == target.pk %} selected{% endif %}>{{ item.short_name }} · {{ item.get_type_display }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-outline-primary" type="submit">Select target</button>
+    </div>
+    <div class="form-text">The export does not change the active runtime target.</div>
+  </form>
+  {% if binding_error %}<div class="alert alert-warning">{{ binding_error }}</div>{% endif %}
+  {% if form %}
+  <div class="small mb-3">Selected target: <strong>{{ target.short_name }}</strong> · Runtime profile: <strong>{{ profile_name }}</strong> · Platform: <strong>{{ target.get_type_display }}</strong> · Storage mode: <strong>Import</strong></div>
+  {% if preview %}<div class="alert alert-warning small"><strong>Preview.</strong> The Fabric Warehouse binding is covered by automated tests; native Power BI import and refresh have not been verified.</div>{% endif %}
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="target_system" value="{{ target.short_name }}">
+    {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+    <details class="mb-3"{% if show_overrides %} open{% endif %}>
+      <summary>Connection details and optional overrides</summary>
+      <p class="small text-muted mt-2">Connection details are resolved from the selected target and active profile. Enter only endpoint names if Power BI needs a different address. Credentials remain in Power BI.</p>
+      {% for field in form %}
+        <div class="mb-3">
+          <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+          {{ field }}
+          <div class="form-text">{{ field.help_text }}</div>
+          {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+        </div>
+      {% endfor %}
+    </details>
+    <p class="small text-muted">All active Serving fields are imported. Use an authorized database identity and verify that the intended audience may access the imported data. Credentials and refresh remain in Power BI. Avoid concurrent metadata editing during export.</p>
+    {% if review_fingerprint %}
+      <div class="border rounded p-3 mb-3">
+        <h2 class="h6 text-success">TMDL compatible with the supported adapter capabilities</h2>
+        {% if review_changed %}<p class="text-warning small">The export or its binding changed. Review the current result before downloading.</p>{% endif %}
+        <dl class="small mb-2">{% for label, value in reviewed_connection %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+        {% if limitations %}
+          <h3 class="h6 text-warning">Declared datatype range limitations</h3>
+          <ul class="small">{% for limitation in limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>
+        {% endif %}
+        <p class="small mb-0">Physical data readiness, key uniqueness and numeric range safety have not been verified. In a new empty Power BI report, disable Auto date/time, apply the script in TMDL view, configure credentials and refresh.</p>
+      </div>
+      <input type="hidden" name="review_fingerprint" value="{{ review_fingerprint }}">
+      <button class="btn btn-primary" type="submit" name="action" value="download">Download TMDL</button>
+      <button class="btn btn-outline-primary" type="submit" name="action" value="review">Review export</button>
+    {% else %}
+      <button class="btn btn-primary" type="submit" name="action" value="review">Review export</button>
+    {% endif %}
+    <a class="btn btn-outline-secondary" href="{% url 'semantic_model_detail' semantic_model.pk %}">Back</a>
+  </form>
+  {% else %}
+    <a class="btn btn-outline-secondary" href="{% url 'semantic_model_detail' semantic_model.pk %}">Back</a>
+  {% endif %}
+</div></div>
+{% endblock %}

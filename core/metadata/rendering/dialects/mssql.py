@@ -165,6 +165,12 @@ class MssqlDialect(SqlDialect):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "mssql"
+
+  @classmethod
+  def tmdl_binding(cls):
+    from metadata.services.semantic_tmdl_binding import SqlServerTMDLBinding
+    return SqlServerTMDLBinding()
+
   RESERVED_KEYWORDS = MSSQL_RESERVED_KEYWORDS
 
   FUNCTION_NAME_OVERRIDES = {
