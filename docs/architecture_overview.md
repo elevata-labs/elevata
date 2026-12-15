@@ -1,9 +1,8 @@
 # ⚙️ elevata Architecture Overview
 
-> A high-level view of how elevata transforms metadata into executable SQL - from ingestion to lineage,
-> from logical plans to dialect-aware rendering.
+> A high-level view of metadata-defined data architecture, from source integration and controlled warehouse execution to analytical contracts and native consumption.
 
-This overview connects the core concepts behind **Generation Logic**, **Incremental Load**, **Load SQL Architecture**, **Lineage & Logical Plan**, and the **Dialect System** into one visual narrative.
+This overview connects generation, lineage, dialect-owned SQL, architecture control and the Semantic Layer into one architectural narrative.
 
 ---
 
@@ -32,18 +31,32 @@ SQL Renderer (Deterministic SQL Formatting)
   ↓
 get_active_dialect() (Dialect Adapter)
   ↓
-Load SQL (Full · Merge · Delete Detection)
+Architecture Review + MigrationPlan + Execution Decisions
   ↓
-Target Warehouse (Raw · Stage · Rawcore)
+Controlled Materialization and Load SQL (Full · Merge · Delete Detection)
   ↓
-Schema Evolution (MigrationPlan)
-  ↓
-DDL Applier (safe DDL only)
+Target Warehouse (Raw · Stage · Rawcore · Bizcore · Serving)
 ```
 
 This flow represents the central principle of elevata:
 
 > **Source Metadata → Controlled Target Metadata → Logical Plan → Dialect-aware SQL → Warehouse**
+
+Analytical authoring is a separate logical path over the published Serving metadata. It does not insert an additional warehouse layer or require a data load to export a model:
+
+```text
+Serving Metadata + Confirmed Grain + Key Contracts
+  ↓
+Semantic Catalog (Models · Dimensions · Relationships · Metrics)
+  ↓
+Canonical Consumer Contract
+  ↓
+Consumer API / Qualified Native Model Export
+  ↓
+Consumer-owned data access and analytical evaluation
+```
+
+The consumer accesses the physical Serving datasets using its own connection and execution capabilities. Metadata validity, export compatibility, physical data readiness and actual analytical results are separate guarantees.
 
 Environment Promotion adds a separate cross-environment control boundary around the metadata model:
 
@@ -183,11 +196,12 @@ Incremental scoping and ingestion behavior are derived from SourceDataset metada
 
 ### 🧩 2.6 Dialect Adapter Layer
 - Implements quoting, merge syntax, hashing, concatenation  
-- Ensures SQL runs identically across platforms (BigQuery, Databricks, DuckDB, Fabric Warehouse, MSSQL, Postgres, Snowflake)
+- Renders supported operations for each platform (BigQuery, Databricks, DuckDB, Fabric Warehouse, MSSQL, Postgres, Snowflake); native capabilities and execution guarantees remain dialect-specific
 
 ### 🧩 2.7 Load SQL Layer
 - Full load: INSERT INTO ... SELECT  
-- Incremental merge: upsert logic based on natural key lineage  
+- Rawcore incremental merge: upsert based on natural key lineage  
+- Bizcore full-source merge: upsert based on a qualified Surrogate Key or declared Business Key  
 - Delete detection: anti-join removal of missing rows  
 - Controlled reference members for explicitly enabled rawcore references  
 - Reference-parent readiness dependencies for controlled reference completion
@@ -374,11 +388,11 @@ Architecture Execution Records capture the audit context of controlled execution
 
 ## 🔧 3. Bizcore - Business Semantics as Metadata
 
-elevata introduces a dedicated **Bizcore layer** for modeling business meaning, rules, and calculations as **first-class metadata**.
+elevata provides a dedicated **Bizcore layer** for modeling business meaning, rules, and calculations as **first-class metadata**.
 
 Bizcore sits explicitly between **Core** and **Serving**:
 
-**RAW → STAGE → CORE → BIZCORE → SERVING**
+**RAW → STAGE → RAWCORE → BIZCORE → SERVING**
 
 ### 🧩 What Bizcore is
 - A **business semantics layer**, not a technical projection  
@@ -408,7 +422,7 @@ Serving is the **presentation-facing** layer. Serving datasets typically expose 
 
 The Semantic Catalog adds a logical analytical model over Serving datasets, not an additional physical materialization layer. A Model binds one Fact Dataset with confirmed Grain to reusable Dimensions through explicitly named Relationship Roles. Hierarchies, Metrics and evaluation contexts define analytical intent. Generated Calendars establish a verified date contract through ordinary lineage.
 
-See [Semantic Layer & Catalog](semantic_layer.md) and [Grain and Identity Contracts](grain_and_identity.md).
+The versioned read-only Consumer API exposes canonical metadata; the TMDL exporter translates qualified models into a native consumer representation for supported target bindings. Neither is a data query engine. See [Semantic Layer & Catalog](semantic_layer.md) and [Grain and Identity Contracts](grain_and_identity.md).
 
 ### 🧩 Custom Query Logic (Query Tree)
 
@@ -436,24 +450,18 @@ This enables advanced shaping without moving architecture into vendor-specific S
 
 ---
 
-## 🔧 4. Incremental Processing Path
+## 🔧 4. Load strategies and identity
 
-```text
-Stage Dataset
-  ↓  (Lineage Mapping)
-Merge SQL
-  ↓
-Delete Detection
-  ↓
-Rawcore Dataset
-```
+Rawcore and eligible user-modeled Bizcore tables support full refresh and merge. The contracts differ:
 
-**Supported strategies:**
+| | Rawcore merge | Bizcore merge |
+|---|---|---|
+| Source | Stage inputs, with source-window scoping where configured | Complete canonical logical projection |
+| Match identity | Natural key lineage | Qualified Surrogate Key or declared Business Key |
+| Delete detection | Optional, based on the Rawcore source contract | Optional, subject to a separate authoritative-projection contract |
+| Automatic history | Rawcore historization when configured | No automatic history companion |
 
-- `full`  
-- `merge`  
-
-Both operate exclusively between **Stage → Rawcore**.
+A full refresh and a merge are different execution strategies; an authorized architecture rebuild is a separate decision. Calendar-owned tables use the dedicated Calendar runtime. For details and safety prerequisites, see [Incremental Load Architecture](incremental_load.md) and [Load SQL Architecture](load_sql_architecture.md).
 
 ---
 
@@ -490,9 +498,10 @@ Metadata Model
 - **Determinism** via SQL rendering rules  
 - **Traceability** via lineage-driven logic  
 - **Extensibility** (new dialects, strategies, materializations)  
-- **Incremental ready** with merge + delete detection  
+- **Identity-aware loading** with Rawcore incremental merge and qualified Bizcore full-source merge  
 - **Safe for CI/CD** - predictable SQL for diffing and testing  
-- **Execution & Logging** are part of the system
+- **Execution & Logging** are part of the system  
+- **Native consumption** through explicit analytical contracts and supported consumer bindings
 
 ---
 
@@ -507,7 +516,9 @@ Metadata Model
 - [Incremental Load Architecture](incremental_load.md)  
 - [Load SQL Architecture](load_sql_architecture.md)  
 - [Lineage Model & Logical Plan](logical_plan.md)  
-- [Dialect System](dialect_system.md)
+- [Dialect System](dialect_system.md)  
+- [Semantic Layer & Catalog](semantic_layer.md)  
+- [Semantic Evaluation Contract](semantic_evaluation_contract.md)
 
 ---
 

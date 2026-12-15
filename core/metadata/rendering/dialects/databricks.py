@@ -468,7 +468,8 @@ class DatabricksDialect(SqlDialect):
   _UC_NAME_ALLOWED_RE = re.compile(r"[^a-z0-9_]+")
   _UC_MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
-  def _normalize_uc_object_name(self, name: str) -> str:
+  @classmethod
+  def _normalize_uc_object_name(cls, name: str) -> str:
     """
     Unity Catalog object names must contain only alphanumeric characters and underscores.
     Spaces and most special characters are invalid even when quoted.
@@ -505,8 +506,8 @@ class DatabricksDialect(SqlDialect):
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
 
     s = s.lower()
-    s = self._UC_NAME_ALLOWED_RE.sub("_", s)
-    s = self._UC_MULTI_UNDERSCORE_RE.sub("_", s)
+    s = cls._UC_NAME_ALLOWED_RE.sub("_", s)
+    s = cls._UC_MULTI_UNDERSCORE_RE.sub("_", s)
     s = s.strip("_")
     return s
 

@@ -101,7 +101,7 @@ This allows:
 
 - explicit dialect selection by name  
 - defaulting from environment or profile  
-- future dynamic extension without touching core code
+- a central registration point for dialect implementations
 
 ---
 
@@ -437,7 +437,7 @@ This command:
     - (optionally) `render_delete_detection_statement(...)`  
 - reports each check as:  
     - OK → check succeeded  
-    - N/I → NotImplementedError (feature not implemented yet)  
+    - N/I → NotImplementedError (unsupported operation)  
     - FAIL → any other exception
 
 This is intentionally non-invasive: it only renders SQL; it does not execute it against a live database. The command is meant as a quick guardrail during development and CI to detect regressions in dialect implementations early.
@@ -500,7 +500,7 @@ Every dialect **must implement** the core SQL rendering primitives so that SQL p
 - `render_select(select: LogicalSelect | LogicalUnion | ...) -> str`  
 - `cast_expression(expr: Expr, target_type: str) -> str`
 
-**Required parity guarantees (v0.6.x):**
+**Required parity guarantees:**
 
 - Deterministic `HASH256` rendering (hex‑encoded, 64 characters)  
 - Consistent `CONCAT` / `CONCAT_WS` semantics  

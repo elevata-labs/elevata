@@ -572,7 +572,7 @@ def render_semantic_tmdl(contract, *, server=None, database=None, binding=None, 
   else:
     if server is not None or database is not None:
       raise TMDLCompatibilityError("Use either explicit SQL Server or target binding parameters.")
-    values = binding_values or {}
+    values = binding.normalize_values(binding_values or {})
     binding.validate(values)
   if contract.get("contract_version") != "1":
     raise TMDLCompatibilityError("Unsupported semantic contract version.")

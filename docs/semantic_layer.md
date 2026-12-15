@@ -60,7 +60,7 @@ For example, Customer Sales Share references Sales Amount twice. The numerator r
 
 ### 🧩 Time Context
 
-A Time Context selects a Calendar Relationship Role, a typed hierarchy, a range and a shift. The editor narrows the available hierarchies and period choices to the selected Role. Rolling ranges additionally require a positive count and a level of the selected hierarchy. Cumulative ranges require the corresponding Gregorian or Fiscal period; ISO Week hierarchies currently support Current Period and Rolling ranges.
+A Time Context selects a Calendar Relationship Role, a typed hierarchy, a range and a shift. The editor narrows the available hierarchies and period choices to the selected Role. Rolling ranges additionally require a positive count and a level of the selected hierarchy. Cumulative ranges require the corresponding Gregorian or Fiscal period; ISO Week hierarchies support Current Period and Rolling ranges.
 
 Range choices are Current Period, Year to Date, Quarter to Date, Month to Date and Rolling, subject to the selected hierarchy. Shift choices are No Shift, Previous Period and Previous Year. A single reference can express a cumulative range and a shift together, without duplicating the underlying Metric. Time intent is declarative; the contract does not implicitly select today's date.
 
@@ -86,7 +86,29 @@ The authoring contract defines references, aggregation choices, analytical axes,
 
 The internal consumer contract service builds a versioned, JSON-compatible representation of a Semantic Model after canonical publication validation. It includes Serving bindings, Grain, Dimensions, Relationships, hierarchies, Calendar definitions, Metrics, expression nodes, evaluation and time contexts, aggregation overrides and effective presentation. Expression operands retain their declared positions; numeric literals are represented as decimal strings to preserve precision.
 
-Semantic entities use their Logical Keys. Serving dataset and field references use the existing Promotion identity resolver, including its name-based fallbacks. Physical schema and dataset names are separate from logical identity. The contract does not contain connection credentials or execute queries. It is an internal service, not an authenticated public endpoint, a consistent-read snapshot guarantee or a consumer capability certification.
+Semantic entities use their Logical Keys. Serving dataset and field references use the existing Promotion identity resolver, including its name-based fallbacks. Physical schema and dataset names are separate from logical identity. The contract does not contain connection credentials or execute queries. It is not a consistent-read snapshot guarantee or a consumer capability certification.
+
+### 🧩 Read-only Consumer API
+
+Consumers can retrieve the same canonical contract used by the TMDL adapter through versioned JSON endpoints in the authoring runtime. Model URLs use the portable Semantic Model Logical Key (UUID), not the local database ID.
+
+| Method | Endpoint | Result |
+| --- | --- | --- |
+| GET | `/metadata/api/semantic/v1/models/` | Active models with Logical Key, name and description. |
+| GET | `/metadata/api/semantic/v1/models/<logical_key>/` | Complete validated consumer contract, without an additional response envelope. |
+| GET | `/metadata/api/semantic/v1/models/<logical_key>/validation/` | Canonical validation result with `valid` and `issues`. |
+
+The API uses the existing Django login session and the same complete set of read permissions as the TMDL export, including Systems. Sign in to elevata and open the model list URL in the same browser to discover model keys. Authenticated clients can use an established Django session; no separate token authentication is provided by this API.
+
+Use HTTPS for remote access and protect session credentials. Anonymous requests follow the existing login redirect. Authenticated users without the required permissions receive HTTP 403. Responses from the API are not cacheable; the promotion-target runtime does not expose these endpoints.
+
+An active model in the list is not necessarily valid for publication. The detail endpoint returns HTTP 409 with validation messages instead of a contract when publication validation fails, including for retired models. The validation endpoint returns HTTP 200 with `valid: false` and diagnostic issues in such cases.
+
+Issue object IDs are local diagnostic references, not portable identities. Unknown model keys return HTTP 404. HEAD is also supported; mutation methods are not accepted.
+
+The API returns declared semantic metadata, not approved deployment evidence, warehouse data, connection bindings or credentials. A valid contract does not establish consumer compatibility, physical data readiness or access rights to warehouse data.
+
+Avoid concurrent metadata editing while retrieving a contract; separate requests do not share a snapshot. Consumers remain responsible for platform-specific binding, authorization and native execution.
 
 ## 🔧 8. TMDL model export
 
@@ -111,11 +133,17 @@ The common TMDL adapter renders the semantic model independently of the platform
 | Target platform | Power BI Import binding | Validation |
 | --- | --- | --- |
 | SQL Server | SQL Server connector | Native import and refresh verified |
-| Databricks SQL | Databricks connector | Automated rendering tests; verify native import and refresh |
+| Databricks SQL | Databricks connector | Native import and refresh verified |
 | Fabric Warehouse | SQL endpoint (Preview) | Automated rendering tests; native import and refresh not verified |
-| Other target platforms | Not currently supported | — |
+| Other target platforms | Not supported | — |
 
-Databricks requires a server hostname, HTTP path and explicit catalog. The binding navigates the catalog, Serving schema and view. Fabric Warehouse requires its SQL endpoint and warehouse name. DirectQuery and Direct Lake are outside the Import adapter capabilities.
+Databricks requires a server hostname, HTTP path and explicit catalog. The HTTP path may be specified with or without a leading slash; the export uses the canonical slash-prefixed form.
+
+The binding navigates the catalog, Serving schema and view using the dialect's physical schema and view names. Semantic table names and published column names remain unchanged.
+
+Fabric Warehouse requires its SQL endpoint and warehouse name. Its binding is Preview: native import and refresh have not been verified. DirectQuery and Direct Lake are outside the Import adapter capabilities.
+
+Native import, refresh and representative analytical results have been verified on SQL Server and Databricks SQL using the same semantic model definition. This is not a guarantee of identical source data, universal analytical coverage or numerical equality across platforms. Validate the actual data and model in your own environment.
 
 ### 🧩 Command-line export
 

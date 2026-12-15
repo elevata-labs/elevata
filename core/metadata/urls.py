@@ -30,6 +30,7 @@ from generic import GenericCRUDView
 from . import views
 from . import views_catalog
 from . import views_semantic
+from . import views_semantic_consumer_api
 from . import views_grain
 from . import views_surrogate_keys
 from . import views_key_adoption
@@ -170,6 +171,9 @@ urlpatterns += [
   path("source-type-hint/", views.source_type_hint, name="source_type_hint"),
   path("generate-targets/", views.generate_targets, name="generate_targets"),
   path("api/targetcolumns/upstream-meta/", views.targetcolumn_upstream_meta, name="targetcolumn_upstream_meta"),
+  path("api/semantic/v1/models/", views_semantic_consumer_api.semantic_consumer_models, name="semantic_consumer_models"),
+  path("api/semantic/v1/models/<uuid:logical_key>/", views_semantic_consumer_api.semantic_consumer_contract, name="semantic_consumer_contract"),
+  path("api/semantic/v1/models/<uuid:logical_key>/validation/", views_semantic_consumer_api.semantic_consumer_validation, name="semantic_consumer_validation"),
   path("semantic-catalog/", views_semantic.semantic_catalog, name="semantic_catalog"),
   path("target-datasets/<int:pk>/grain/", views_grain.dataset_grain_editor, name="dataset_grain_editor"),
   path("target-datasets/<int:pk>/adopt-keys/", views_key_adoption.dataset_key_adoption, name="dataset_key_adoption"),

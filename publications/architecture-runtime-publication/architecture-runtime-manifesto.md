@@ -1,9 +1,9 @@
 # Architecture Runtime Manifesto
 
 > **First published:** 2026-06-05  
+> **Revised edition:** 2026-12-15
 > **Author:** Ilona Tag  
 > **Reference implementation:** elevata  
-> **Status:** First public version
 
 <p align="center">
   <img src="assets/architecture-runtime-manifesto-cover.png" alt="Architecture Runtime Manifesto" width="900"/>
@@ -351,7 +351,11 @@ It can still be consumed by BI tools.
 It can still be exposed through serving layers.  
 It can still support semantic layers and applications.
 
-But the meaning itself should be modeled, reviewed, executed, and governed as part of the architecture.
+But the meaning itself should be modeled, reviewed, and governed as part of the architecture.
+
+Executable business rules and analytical semantics are distinct responsibilities. The former shape trusted data; the latter define how observations, dimensions, relationships, metrics and evaluation contexts are interpreted. A canonical analytical contract can be translated into qualified native consumer artifacts without making a particular BI engine the owner of the business definition.
+
+This preserves the role of native execution. A portable contract does not certify every consumer capability, physical data property, numerical result or security policy.
 
 ---
 
@@ -369,7 +373,7 @@ AI can be useful in many places.
 
 It can explain, summarize, assist, suggest, and accelerate.
 
-But architecture needs to be explicit, reproducible, and guaranteed.
+But architecture needs to be explicit, reproducible, and governed by verifiable contracts.
 
 AI is based on probability, not certainty.
 
@@ -498,7 +502,9 @@ Architecture Control makes change intent reviewable, approval state verifiable, 
 
 Architecture Catalog makes metadata-defined architecture discoverable without turning discovery into execution.
 
-Bizcore makes business meaning explicit and executable without moving semantics into a BI-only abstraction.
+Bizcore makes business meaning explicit and executable without moving business rules into a BI-only abstraction. The Semantic Catalog defines analytical meaning over published data, and a canonical consumer contract and qualified native model exports make that meaning available to external analytical environments.
+
+Functional portability, native execution and maximum achievable safety are complementary principles. Portability is bounded by verified platform capabilities; native execution is not a universal equivalence guarantee; safety depends on explicit contracts and evidence.
 
 Together, these capabilities express one core principle:
 
@@ -506,6 +512,8 @@ Together, these capabilities express one core principle:
 Metadata defines architecture.
 Architecture Control governs execution.
 Execution Records preserve evidence.
+Semantic contracts define analytical meaning.
+Consumers execute qualified native artifacts.
 SQL remains an artifact.
 ```
 

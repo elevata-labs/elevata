@@ -62,7 +62,12 @@ class DatabricksBindingTests(unittest.TestCase):
       {"hostname": expected["server"], "database": "analytics", "extra": json.dumps({"http_path": expected["http_path"]}), "token": "TOP-SECRET"},
     ]:
       self.assertEqual(binding.defaults(json.dumps(payload)), expected)
+      slashless = json.dumps(payload).replace(expected["http_path"], expected["http_path"][1:])
+      self.assertEqual(binding.defaults(slashless), expected)
     self.assertEqual(binding.defaults("not-json"), {})
+    for invalid in ("sql/x?token=secret", "//sql/1.0/warehouses/abc", "sql/" + "x" * 508):
+      with self.subTest(invalid=invalid):
+        self.assertEqual(binding.defaults(json.dumps({"http_path": invalid})), {})
     self.assertEqual(binding.defaults(json.dumps({"host": "https://user:secret@host", "http_path": "/sql/x?token=secret", "catalog": "x;token=secret"})), {})
 
   def test_missing_and_invalid_parameters_fail(self):
@@ -70,7 +75,11 @@ class DatabricksBindingTests(unittest.TestCase):
     binding = DatabricksTMDLBinding()
     defaults = {"server": "workspace.cloud.databricks.com", "http_path": "/sql/1.0/warehouses/abc", "catalog": "analytics"}
     self.assertEqual(merge_binding_values(binding, defaults, {"catalog": "other"})["catalog"], "other")
-    for key, value in [("server", "https://user:pass@host"), ("http_path", "/sql/x?token=secret"), ("catalog", "x;password=secret")]:
+    self.assertEqual(merge_binding_values(binding, defaults, {"http_path": "sql/1.0/warehouses/abc"}), defaults)
+    for key, value in [("server", "https://user:pass@host"), ("http_path", "/sql/x?token=secret"),
+                       ("http_path", "sql/x?token=secret"), ("http_path", "//sql/1.0/warehouses/abc"),
+                       ("http_path", "https://host/sql/x"), ("http_path", "sql/" + "x" * 508),
+                       ("catalog", "x;password=secret")]:
       with self.subTest(key=key), self.assertRaises(TMDLCompatibilityError):
         merge_binding_values(binding, defaults, {key: value})
     with self.assertRaises(TMDLCompatibilityError):

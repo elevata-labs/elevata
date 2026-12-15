@@ -289,9 +289,39 @@ class SemanticTMDLTests(TestCase):
     self.assertIn('Databricks.Catalogs("workspace.cloud.databricks.com", "/sql/1.0/warehouses/abc"', script)
     self.assertIn('Source{[Name="analytics", Kind="Database"]}[Data]', script)
     self.assertIn('Catalog{[Name="serving", Kind="Schema"]}[Data]', script)
-    self.assertIn('Schema{[Name="Sales", Kind="View"]}[Data]', script)
+    self.assertIn('Schema{[Name="sales", Kind="View"]}[Data]', script)
     self.assertIn("SUM('Sales'[Quantity]), BLANK()", script)
     self.assertNotIn("Sql.Database", script)
+
+  def test_databricks_binding_preserves_semantics_and_uses_physical_names(self):
+    from metadata.rendering.dialects.databricks import DatabricksDialect
+    dialect = DatabricksDialect()
+    self.add_calendar()
+    fact, calendar = self.contract["datasets"]
+    fact.update(schema="Serving Area", name="Sales Facts")
+    calendar.update(schema="Serving Area", name="Fiscal Calendar")
+    fact["fields"][0]["name"] = "Sales Quantity"
+    values = {"server": "workspace.cloud.databricks.com", "http_path": "sql/1.0/warehouses/abc", "catalog": "analytics"}
+    script = render_semantic_tmdl(self.contract, binding=dialect.tmdl_binding(), binding_values=values)
+    self.assertIn('Databricks.Catalogs("workspace.cloud.databricks.com", "/sql/1.0/warehouses/abc"', script)
+    for dataset in (fact, calendar):
+      schema, name = dialect.render_table_identifier(dataset["schema"], dataset["name"]).split(".")
+      self.assertIn(f'Catalog{{[Name="{schema}", Kind="Schema"]}}[Data]', script)
+      self.assertIn(f'Schema{{[Name="{name}", Kind="View"]}}[Data]', script)
+    self.assertIn("table 'Sales Facts'", script)
+    self.assertIn("table 'Order Date'", script)
+    self.assertIn("SUM('Sales Facts'[Sales Quantity])", script)
+    self.assertIn("sourceColumn: Sales Quantity", script)
+    self.assertIn('Table.SelectColumns(Fact, {"Sales Quantity",', script)
+    self.assertIn("column: 'Year Month'", script)
+    self.assertIn("toColumn: 'Order Date'.'Date'", script)
+    self.assertEqual(values["http_path"], "sql/1.0/warehouses/abc")
+    self.assertEqual(script, render_semantic_tmdl(self.contract, binding=dialect.tmdl_binding(),
+      binding_values={**values, "http_path": "/" + values["http_path"]}))
+    # Only the native partition navigation may vary by target platform.
+    def without_source_navigation(text):
+      return [line for line in text.splitlines() if not line.lstrip().startswith(("Source =", "Catalog =", "Schema =", "Fact ="))]
+    self.assertEqual(without_source_navigation(script), without_source_navigation(self.render()))
 
   def test_all_numeric_base_aggregations(self):
     for aggregation in ("sum", "average", "min", "max", "count", "count_distinct"):

@@ -60,9 +60,6 @@ These require:
 - a correctly qualified table identifier  
 - matching dataset location
 
-⚠️ Note:
-Previously, unqualified table identifiers could lead to sporadic `NotFound` errors during streaming inserts. This has been addressed by enforcing deterministic project qualification at execution time.
-
 ---
 
 ## 🔧 Databricks
@@ -249,7 +246,7 @@ pip install -r requirements/fabric_warehouse.txt
 
 ### 🧩 Notes
 - `uniqueidentifier` has limitations across endpoints (see Microsoft documentation).  
-- Microsoft Fabric Warehouse follows SQL Server semantics but currently has limitations regarding certain `ALTER TABLE` operations (for example datatype changes after column creation). elevata therefore recommends treating datatype changes as forward schema evolution where possible.
+- Microsoft Fabric Warehouse follows SQL Server semantics but has limitations regarding certain `ALTER TABLE` operations (for example datatype changes after column creation). elevata therefore recommends treating datatype changes as forward schema evolution where possible.
 
 ---
 

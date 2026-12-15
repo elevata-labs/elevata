@@ -1,215 +1,101 @@
-# ⚙️ elevata Platform Strategy  
-## From SQL-Centric Pipelines to Architecture Runtime and Business Semantics
+# ⚙️ elevata Platform Strategy
+## From Source to Insight — Metadata as the Operational Architecture
 
-> **Document type:** Strategy  
-> **Last updated:** 2026-08  
-> **Applies since:** elevata ≥ 2.0  
+> **Document type:** Strategy
+
+**Functional Portability. Native Execution. Maximum Achievable Safety.**
 
 ---
 
 ## 🔧 1. Motivation
 
-Modern data platforms increasingly rely on SQL-based transformation tools to express not only technical data processing, but also business logic, execution semantics, and governance intent.
+Modern data platforms can execute workloads efficiently while their architectural intent remains distributed across SQL, orchestration, catalogs, documentation and analytical models. This makes changes difficult to assess, business definitions difficult to reuse and platform decisions unnecessarily restrictive.
 
-This tight coupling leads to:
+elevata treats metadata as the primary control plane for data architecture. Structure, lineage, identity, transformation, business meaning, analytical semantics, execution contracts and evidence become explicit parts of one architecture system.
 
-- implicit execution behavior  
-- limited explainability  
-- fragmented governance  
-- strong dependency on external orchestration and semantic layers
-
-elevata addresses these limitations by treating **metadata - not SQL - as the primary control plane** for data platforms.
-
-This control plane covers source-to-target metadata generation, cross-environment metadata promotion, structure, lineage, execution semantics, review decisions, controlled execution, and audit evidence.
-
----
+The goal is not to replace every specialized tool. It is to give the architecture an authoritative, operational definition independent of its implementation artifacts.
 
 ## 🔧 2. Architecture Runtime
 
-An **Architecture Runtime** executes architecture declaratively.
+An Architecture Runtime turns declared architecture into deterministic plans, reviewable decisions, controlled execution and auditable outcomes. SQL remains an inspectable artifact, owned by the active dialect rather than authored as the architectural source of truth.
 
-Instead of describing architecture only in documents, an Architecture Runtime renders, validates, and enforces it through executable metadata.
+Architecture Catalog makes the declared architecture, readiness, dependencies, quality and evidence discoverable. Architecture Control governs the transition from declared to applied architecture; discovery and control remain separate responsibilities.
 
-In traditional data platforms, architecture is often expressed implicitly through SQL pipelines, orchestration configuration, and BI models.
+The three approval boundaries protect distinct operations:
 
-elevata makes architecture explicit.
+- Generation Approval authorizes reviewed source-to-target metadata mutation.  
+- Environment Promotion Approval authorizes an exact portable metadata deployment across environments.  
+- Architecture Approval authorizes reviewed physical architecture change in a runtime scope.
 
-Datasets, dependencies, execution semantics, and business intent are defined as structured metadata and compiled into deterministic execution plans.
+Immutable plans, runtime-bound applied states and structured execution evidence connect intent to outcome. A successful metadata deployment is not proof of physical deployment or data correctness.
 
-In this sense, elevata acts as an **Architecture Runtime for modern data platforms**.
-
-Architecture is not only modeled. It is reviewed, approved, executed, and recorded through deterministic runtime artifacts.
-
----
-
-## 🔧 3. elevata as Architecture Runtime
-
-elevata is not a SQL generator with metadata around it.
-
-It is an **Architecture Runtime** that turns metadata-defined architecture into deterministic plans, controlled execution, and auditable runtime records.
-
-Key characteristics:
-
-- deterministic Target Generation Plans and Source-to-Target Reviews  
-- separate Generation, Environment Promotion and Architecture Approval boundaries  
-- deterministic execution planning  
-- explicit dependency graphs  
-- structured failure semantics (blocked vs aborted)  
-- batch-level execution identity (`batch_run_id`)  
-- execution snapshots and run-level observability  
-- deterministic Architecture State  
-- Architecture Change Reports  
-- Architecture Approval Artifacts  
-- Architecture Catalog  
-- immutable Architecture Releases and Environment Promotion  
-- authenticated Promotion Target Runners and target-authoritative promotion evidence  
-- scope-aware Architecture Control  
-- Architecture Execution Records
-
-Execution is:
-
-- planned explicitly  
-- executed deterministically  
-- explainable independently of SQL rendering  
-- reviewable before execution  
-- auditable after controlled execution
-
-SQL is an output artifact - not the orchestration mechanism.
-
-Architecture Control closes the loop between architecture intent and runtime execution inside one environment. Environment Promotion extends the same explicit-control principle between metadata environments:
-
-```text
-Source Metadata
-  ↓
-Target Generation Plan + Review
-  ↓
-Generation Approval Artifact, when required
-  ↓
-Guarded Target Metadata Apply
-  ↓
-Architecture Release
-  ↓
-Environment Promotion Plan + Approval
-  ↓
-Deployment Package + Guarded Target Apply
-  ↓
-Target Architecture State
-  ↓
-Architecture Change Report
-  ↓
-Architecture Approval Artifact
-  ↓
-Controlled / Scheduler Execution
-  ↓
-Architecture Execution Record
-```
-
-This makes architecture a governed runtime contract rather than a convention hidden inside transformation scripts.
-
-Architecture Catalog provides the read-only discovery layer for this contract: it shows what exists, how it is connected, how it is controlled, and where execution evidence is available.
-
----
-
-## 🔧 4. Decoupling Business Logic from SQL
-
-Traditional SQL-centric pipelines embed business meaning directly into SQL:
-
-- calculations are implicit  
-- intent is inferred  
-- governance happens after execution
-
-elevata separates concerns by making **business intent explicit and declarative**, while keeping execution deterministic and warehouse-native.
-
-Business rules, dataset dependencies, schema evolution intent, and execution control are expressed through metadata and runtime artifacts rather than inferred from SQL text.
-
----
-
-## 🔧 5. Bizcore: Business Semantics without a Semantic Layer
-
-Bizcore introduces a dedicated layer for **business meaning**.
-
-It allows teams to define:
-
-- business datasets  
-- business rules and classifications  
-- business calculations and KPIs expressed as dataset fields
-
-These definitions are:
-
-- metadata-driven  
-- deterministic  
-- compiled into execution plans  
-- independent of SQL dialects and BI tools
-
-Bizcore is **not**:
-
-- a BI semantic layer  
-- a metric store  
-- a query-time metrics engine  
-- a templating or macro system
-
-Bizcore defines *what data means* - not *how queries should behave*.
-
-Bizcore execution remains part of the same Architecture Runtime:
-
-- lineage determines execution order  
-- metadata determines generated SQL  
-- Architecture Control determines review and execution readiness  
-- Execution Records capture controlled runtime outcomes
-
----
-
-## 🔧 6. Separation of Responsibilities
+## 🔧 3. Separation of architectural responsibilities
 
 | Layer | Responsibility |
-|------|----------------|
-| RAW / STAGE / CORE | Technical correctness, historization, lineage |
-| BIZCORE | Business meaning, rules, calculations |
-| SERVING (optional) | Consumption- or tool-specific shaping |
+| --- | --- |
+| RAW | Source-aligned landing and integration contracts |
+| STAGE | Technical alignment and preparation |
+| RAWCORE | Integrated technical identity, references and historization |
+| BIZCORE | Executable business rules, classifications, calculations and curated identity |
+| SERVING | Published, consumption-oriented data contracts |
+| Semantic Catalog | Logical analytical meaning over Serving datasets, not an additional physical data layer |
 
-This separation ensures:
+Grain defines the observation level; Business Keys and Surrogate Keys define identity. These contracts reinforce one another but are not interchangeable. The runtime can provide evidence for suggestions, while confirmation of business meaning remains an explicit human decision.
 
-- centralized business logic  
-- deterministic execution  
-- tool independence  
-- governance based on intent, not inference
+Bizcore expresses business meaning as executable, reusable data structures. The Semantic Catalog adds the distinct analytical contract: Facts, Dimensions, Relationship Roles, hierarchies, Metrics, evaluation contexts and time intelligence. A metric is not merely a calculated dataset field; its meaning includes how it is evaluated in a context.
 
----
+## 🔧 4. Functional portability
 
-## 🔧 7. Strategic Outcome
+**Define once. Deploy across platforms. Consume natively.**
 
-By combining:
+Portability means preserving the declared functional contract across supported implementations. It does not mean identical SQL, identical physical layouts, identical data or unlimited capability parity. Dialects own SQL rendering and backend-specific execution capabilities. Deployment, security, physical data, numerical behavior and operational requirements remain subject to target-specific verification.
 
-- metadata-native execution  
-- explicit business semantics  
-- controlled target metadata generation  
-- separate generation, environment-promotion and physical-execution approval boundaries  
-- architecture review and approval  
-- controlled execution  
-- auditable execution records  
-- warehouse-native processing
+The same principle applies to analytical consumption. A canonical Semantic Model describes meaning without embedding a particular BI language or connector. Qualified consumer adapters translate that contract into native model artifacts; unsupported semantics must remain visible rather than being silently approximated or omitted.
 
-elevata becomes a **platform backbone**, not a transformation tool.
+## 🔧 5. Native execution and consumption
 
-External tools (orchestrators, BI platforms) integrate with elevata, but do not define execution, semantics, or governance.
+Physical transformations execute in the configured warehouse or lakehouse. The runtime does not introduce a separate data-processing engine to achieve portability.
 
-They consume or trigger architecture that is defined, controlled, and recorded inside elevata.
+Analytical execution likewise belongs to the consuming platform. The Semantic Catalog validates the declared model; a read-only, session-authenticated API exposes its canonical metadata, and qualified TMDL export translates supported models into native artifacts. The API does not expose warehouse data or execute analytical queries.
 
----
+Power BI Import is the first reference consumer, not an architectural boundary. SQL Server and Databricks SQL native import and refresh have been verified; Fabric Warehouse is Preview, with automated binding tests but without native import and refresh verification. Further bindings are strategic opportunities, not implied current capabilities. See [Semantic Layer & Catalog](../semantic_layer.md) for precise support and validation limits.
 
-## 🔧 8. Strategic Direction
+Canonical validation, consumer compatibility, physical data readiness and actual analytical results are separate guarantees to establish. Native security, data access, numerical constraints and consumer operation are not automatically certified by model export.
 
-elevata is a **metadata-native data platform engine**: a system where structure, execution, governance, and business intent are derived from explicit definitions rather than implicit SQL behavior.
+## 🔧 6. Maximum achievable safety
 
-The goal is not to replace orchestration frameworks or BI tools, but to provide a reliable, transparent core that makes data platforms predictable, governable, and evolvable over time.
+Architecture evolution is a normal operating condition, not an exceptional failure. A safe runtime must distinguish a compatible change from a change that invalidates a contract, and recorded evidence from assumptions about physical state.
 
-Architecture Runtime is the central category:
+Safety is therefore explicit and scope-aware: guard downstream contracts and identities, separate approval boundaries, verify physical prerequisites, preserve unrelated applied contracts, commit successful outcomes atomically where supported, and fail closed when required evidence is missing.
+
+Reconciliation is an administrative attestation of established contracts, not an alternative to deployment or an authorization to discard data. Physical catalog evidence alone cannot establish historical identities, data correctness or full transformation meaning.
+
+Maximum achievable safety is an architectural commitment, not an unconditional guarantee. Native platform capabilities, external operations, operator evidence and verified backups determine the protection that can actually be established.
+
+## 🔧 7. A coherent architecture from source to insight
 
 ```text
-Metadata defines architecture.
-Environment Promotion moves immutable metadata across controlled environments.
-Architecture Control governs generation and physical execution inside each environment.
-Generation, Environment Promotion and Architecture Approvals protect separate control boundaries.
-Promotion and Execution Records preserve audit evidence.
-SQL remains an artifact.
+Declared source and target metadata
+  ↓
+Controlled generation and portable environment promotion
+  ↓
+Dialect-owned plans and controlled native execution
+  ↓
+Published Serving contracts
+  ↓
+Canonical analytical semantics
+  ↓
+Consumer metadata contract / qualified native model artifacts
+  ↓
+Native analytical consumption
 ```
+
+Control, discovery and evidence span this architecture rather than forming additional data-processing layers. External orchestrators can trigger controlled execution; consumers can use governed data and semantic contracts. Neither needs to become the authoritative location of the architecture itself.
+
+## 🔧 8. Strategic direction
+
+The strategic focus is to deepen this coherent architecture without introducing unnecessary control layers or replacing native platform capabilities. Priorities include wider verified consumer coverage, stable consumer-oriented key mappings that preserve canonical identity, stronger reference and identity management, and continuous improvement of physical execution safety and operational evidence.
+
+These are directions for evolution, not promises of particular versions or release dates. The [product documentation](../index.md) describes available capabilities and their boundaries.
+
+**From Source to Insight. Driven by Metadata.**

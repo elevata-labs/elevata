@@ -88,7 +88,7 @@ elevata supports file-based sources for native RAW ingestion. The file type is d
 | `csv` | CSV with header row | Header row is used as column names |
 | `json` | JSON array of objects (`[{...}, {...}]`) | Each element must be an object |
 | `jsonl` | Newline-delimited JSON (`{"a":1} {"a":2}`) | One object per line |
-| `parquet` | Parquet | Currently: **local path** or `file://` |
+| `parquet` | Parquet | **local path** or `file://` |
 | `excel` | Excel (`.xlsx`, `.xlsm`) | Sheet and header configurable |
 
 > RAW landing is **always Full Replace**: Drop/Create/Truncate/Insert.
@@ -113,7 +113,7 @@ RAW tables are system-managed landing zones and always include technical columns
   Path or URI to the file. Supported:  
     - `file:///...` (recommended)  
     - local paths (e.g. `/data/orders.csv`, `C:/data/orders.xlsx`)  
-    - `http(s)://...` for CSV/JSON/JSONL/Excel (Parquet currently not supported over HTTP)
+    - `http(s)://...` for CSV/JSON/JSONL/Excel (Parquet not supported over HTTP)
 
 > **Local paths vs. file URIs**
 >
@@ -231,7 +231,7 @@ If not specified, elevata assumes UTF-8 encoding and standard CSV quoting.
 ### 🧩 Parquet-specific notes (`System.type = "parquet"`)
 
 - Parquet ingestion is **chunked** for memory safety.  
-- Currently supported locations: local path or `file://` URI.
+- Supported locations: local path or `file://` URI.
 
 ### 🧩 Excel-specific Options (`System.type = "excel"`)
 

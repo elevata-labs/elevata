@@ -85,7 +85,7 @@ The internal ExecutionPlan answers how datasets are ordered. The Execution Run P
 
 ### 🧩 2.5 Planned Architecture State and Finalization
 
-Every newly created Run Plan is stored together with a matching **Planned Architecture State** snapshot and binds the recorded baseline, planned semantic fingerprint and any approved metadata-only retirement selection.
+Every Run Plan created by the planner is stored together with a matching **Planned Architecture State** snapshot and binds the recorded baseline, planned semantic fingerprint and any approved metadata-only retirement selection.
 
 Before a scheduler step executes, elevata validates:
 
@@ -98,11 +98,11 @@ Each step writes one structured outcome artifact. Finalization requires one sema
 
 Independent structural scopes can be merged without losing unrelated changes. Unverified new or changed external RAW contracts cannot be adopted.
 
-Metadata changes made after Run Plan creation are reported as post-plan drift. They do not redefine the active run and do not block successful finalization of the older architecture that was actually applied. The changed metadata belongs to a new Run Plan and a new scheduler run.
+Metadata changes made after Run Plan creation are reported as post-plan drift. They do not redefine the active run and do not block successful finalization of the architecture that was actually applied. The changed metadata belongs to a new Run Plan and a new scheduler run.
 
 When no recorded state exists, a first scoped state requires physical discovery of an empty managed target before execution; full-scope reconciliation requires complete applied dataset coverage.
 
-Legacy interrupted initial deployments without a Planned Architecture State snapshot can be recovered only through an explicit, strictly validated recovery path.
+Interrupted full-scope initial deployments without a Planned Architecture State snapshot can be recovered only through an explicit, strictly validated recovery path.
 
 ### 🧩 2.6 Controlled Target Generation Boundary
 
@@ -242,7 +242,7 @@ From this graph, elevata derives a **deterministic execution order**:
 - The `_hist` companion and ordinary downstream datasets may run in parallel once their shared base dependency has completed  
 - The same metadata state always yields the same order
 
-Mandatory execution-contract violations fail closed. Other legacy graph-resolution failures retain their existing best-effort handling where applicable.
+Mandatory execution-contract violations fail closed. Other graph-resolution failures are handled on a best-effort basis where applicable.
 
 ### 🧩 4.1 Named Partial Load Scopes
 

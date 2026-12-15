@@ -8,15 +8,9 @@ It enables teams to define business logic *inside the data platform* - without d
 
 ## 🔧 Why Bizcore exists
 
-Most data platforms blur responsibilities:
+Technical integration, executable business rules and analytical evaluation have different responsibilities. Keeping these responsibilities explicit makes business logic traceable independently of the consuming tool.
 
-- dbt mixes technical transformations and business logic  
-- semantic layers resolve meaning at query time  
-- metric stores decouple KPIs from execution logic  
-
-Bizcore takes a different approach.
-
-`RAW / STAGE / CORE` → technical truth  
+`RAW / STAGE / RAWCORE` → technical integration  
 `BIZCORE` → business meaning & rules  
 `SERVING` (optional) → consumer-specific shaping
 

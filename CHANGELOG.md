@@ -12,6 +12,82 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Keep a C
 
 ---
 
+## [4.0.0] - 2026-12-15
+
+**From Source to Insight. Driven by Metadata.**
+
+This major release extends metadata-defined data architecture through explicit Grain and Identity Contracts, a governed Semantic Catalog, portable analytical metadata and native consumer integration. It also strengthens controlled architecture evolution, physical execution safety and applied-state recovery.
+
+### ✨ Added
+
+#### Business semantics, grain and identity
+
+- Structured Dataset Grain with explicit components, status and provenance; read-only Grain Analyzer with evidence-based suggestions and ambiguity diagnostics.  
+- Declared Business Key and Surrogate Key roles in curated datasets, guarded upstream key adoption and deterministic generated Bizcore Surrogate Keys.  
+- Explicit JOIN relationship cardinality, guided JOIN authoring, compatible JOIN extension, modification and removal, and compatible output-column evolution with downstream contract protection.  
+- Bizcore full-source merge with qualified identity, uniqueness and null-key checks, guarded optional delete detection and reference-member protection. Atomic execution where supported, with explicit execution timings and backend-specific safety boundaries.
+
+#### Semantic Layer and Catalog
+
+- Semantic Domains, Models bound to confirmed Fact Grain, reusable Dimensions with declared keys and attributes, and explicit Relationship Roles and components.  
+- Managed Calendar Definitions generating Bizcore Calendar datasets and Serving views; Gregorian, ISO Week and optional Fiscal hierarchies, plus custom business hierarchies.  
+- Base and Derived Metrics, structured arithmetic expressions, presentation inheritance and overrides, evaluation contexts (Current, Remove, Roll Up), typed Time Contexts and semi-additive Aggregation Overrides.  
+- Canonical validation, lifecycle and reference protection for shared semantic objects; semantic architecture fingerprints, portable release definitions and promotion validation.  
+- Canonical versioned consumer metadata contract with portable Logical Keys; read-only model discovery, detail and validation API using Django sessions and read permissions. No data-query API or separate token service.
+
+#### Native analytical consumption
+
+- TMDL model export through Semantic Catalog review/download and `elevata_export_tmdl` CLI, with deterministic review fingerprints and dialect-owned target bindings.  
+- Native Power BI Import bindings for SQL Server and Databricks SQL, verified through native import and refresh and representative analytical result comparisons against the respective targets.  
+- Fabric Warehouse binding in **Preview**: automated rendering and binding tests; native import and refresh not verified. Other target platforms do not currently provide TMDL bindings.  
+- Qualified relationships, role-playing Calendar tables, hierarchies, native measure expressions, time intelligence and aggregation overrides; explicit rejection of unsupported contracts and native precision/range limitations. Consumer compatibility does not certify physical data readiness. DirectQuery, Direct Lake and report synchronization are outside this scope.
+
+#### Architecture safety and execution
+
+- Generation review and approval for identity-affecting changes; protected propagation of Business Key roles and generated keys.  
+- Extended column contracts covering type dimensions and stored surrogate expressions; absent evidence is distinct from an explicit unset value.  
+- Scoped administrative reconciliation with read-only review, explicit operator attestation, physical catalog checks, fingerprints and audit records. No direct baseline write bypass.  
+- Atomic applied-state persistence scoped to runtime profile and target, with conflict detection and outcome-based commits that preserve unrelated contracts. Scheduler dataset tasks record outcomes; finalization commits the successful planned scope, with recovery and idempotence safeguards.  
+- External RAW landing contract verification, guarded initial provisioning and supported non-destructive in-place schema evolution. External population is not certified by physical structure checks.  
+- Physical view availability checks, generated Calendar execution and improved execution impact and review presentation.
+
+### 🔄 Changed
+
+- Query and JOIN mutations validate effective input and output contracts, identity, Grain and downstream lineage while allowing compatible changes.  
+- Bizcore delete controls follow qualified full-source merge semantics; automatic system-managed historization remains Rawcore-only.  
+- SQL rendering and native execution use dialect-specific merge and schema evolution capabilities; unsupported operations fail closed instead of silently substituting unsafe behavior.  
+- Metadata authoring and preview validation use mutation-scoped checks and reduced repeated work; review presentation and execution diagnostics are more focused.  
+- Architecture state, scheduler snapshots and environment promotion include semantic and identity evidence where applicable. Portable release validation checks semantic references and hierarchy reordering preserves unique positions within the promotion transaction.  
+- Dry runs no longer offer an option to advance the applied baseline (`ELEVATA_PERSIST_ARCH_STATE_ON_DRY_RUN` removed).
+
+### 🐛 Fixed
+
+- Corrected single-value CONCAT_WS rendering for SQL Server and Fabric Warehouse.  
+- Corrected generated key-role propagation and removal, output-contract synchronization, compatible JOIN removal/modification, and window-column/input validation.  
+- Corrected Databricks TMDL binding normalization for HTTP paths and physical object names while retaining declared semantic names.  
+- Preserved explicit native nullability during supported external RAW widening and protected state advancement when execution or physical evidence is incomplete.
+
+### 🧪 Validation
+
+- Full regression suite passed after migration consolidation.  
+- Fresh SQLite metadata migration and Django system check succeeded. An authentic historical 3.3.1-schema SQLite metadata database was migrated and compared: all 50 pre-existing tables and retained values, 53 Target Datasets, 545 Target Columns and three Grain Notes were preserved as verified by the comparison. Six historical Architecture States were read successfully; all 2,465 historical columns retained unknown-contract evidence.  
+- Native SQL Server and Databricks Power BI Import and refresh verified; Fabric Warehouse remains Preview. Reconciliation, identity protection, external RAW safety and scoped scheduler state commits were separately live-tested in the development environments. A complete physical upgrade against an unchanged historical warehouse was not repeated; the metadata upgrade and historical state-readability checks are distinct from that evidence.
+
+### ⬆️ Upgrade from 3.3.1
+
+1. Finish active loads and scheduler finalizations; pause metadata editing. Back up the metadata database, runtime configuration, applied Architecture States and relevant warehouse data and definitions.  
+2. Install 4.0.0 and its documented dependencies. From the repository root run `python core/manage.py migrate` against the intended metadata environment. The single new migration is `0018_business_semantics`. Existing descriptive Grain Notes are copied without inferring Grain components, confirmed Grain or JOIN cardinality. Run `python core/manage.py check` and `python core/manage.py migrate --plan` to verify the result.  
+3. Review each existing runtime profile and target separately. Historical column contracts may contain unknown properties. Do not delete the baseline, globally attest pending changes or rebuild data solely because of the version change.  
+4. For already established contracts, review the reconciliation scope using `python core/manage.py elevata_state --target-system <target> --reconcile-dataset <schema.dataset>` (repeat the dataset option as needed). For a verified recorded scope use `--reconcile-all-recorded` instead. Use the intended active profile. Review the printed contracts and independently verify applied definitions, data, identities, history and dependencies; catalog structure alone is insufficient.  
+5. Only when the reviewed contracts are established, repeat the same review command with `--confirm-reconciliation <fingerprint> --reason "<verified evidence>"`. Reconciliation updates only attested applied dataset contracts; it does not deploy pending metadata, change warehouse data or approve semantic changes. Resolve discrepancies through normal controlled workflows.  
+6. Review Architecture Control and resume controlled operation when the relevant scope is ready. Create fresh reviews and scheduler plans as needed; do not assume artifacts from a prior version remain applicable. See [Architecture Control Plane](docs/architecture_control_plane.md) for the ongoing reconciliation and recovery procedure.
+
+Remove the obsolete `ELEVATA_PERSIST_ARCH_STATE_ON_DRY_RUN` setting from local configuration if present. Existing deployment packages and scheduler plans should be reviewed and regenerated with the intended runtime version before use.
+
+No new warehouse, target system or full reload is inherently required by this release. Targets at different deployment stages must be assessed individually. Keep backups until the upgrade and required verification are complete.
+
+---
+
 ## [3.3.1] - 2026-11-01
 
 This maintenance release aligns layer-scoped dataset controls with the implemented runtime contract. Rawcore remains the only layer with automatic system-managed `_hist` companions and merge-incremental delete handling; Bizcore and Serving no longer expose controls for capabilities that are not implemented in those layers.

@@ -158,7 +158,7 @@ python manage.py migrate
 python manage.py createsuperuser
 ```
 
-This will create a local file `db.sqlite3` in your project root. Perfect for demos, prototyping, or CI pipelines.
+By default, this creates the SQLite metadata database at core/db.sqlite3. Perfect for demos, prototyping, or CI pipelines. Its location can be configured through DB_NAME.
 
 ### 🧩 Option PostgreSQL (for shared or production environments)
 

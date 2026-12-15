@@ -19,7 +19,7 @@ Architecture Control makes this intent reviewable, approvable, executable throug
 ## 🔧 Core Principles
 
 - **Metadata is the single source of truth**  
-  Physical schemas always converge towards metadata definitions.
+  Metadata defines the desired physical schema. Convergence requires supported operations and successful control and execution checks.
 
 - **No implicit inference**  
   elevata never infers schema changes from SQL output or source structures.
@@ -275,7 +275,7 @@ Examples:
 - VARCHAR(100) → VARCHAR(200)  
 - DECIMAL(10,2) → DECIMAL(18,4)
 
-Safe widening changes are automatically remediated.
+Safe widening may be applied through the supported, policy-authorized evolution path. External RAW landing tables follow the stricter in-place contract below.
 
 #### 🔎 Narrowing / Incompatible (Unsafe)
 The new type may truncate or invalidate existing data.
@@ -304,7 +304,7 @@ DROP TABLE <original>
 RENAME <tmp> → <original>
 ```
 
-The rebuild strategy guarantees identical results across dialects.
+A rebuild is subject to the applicable architecture policy and dialect capabilities. It is not a fallback for external RAW landing tables.
 
 ### 🧩 Deterministic Blocking
 
@@ -318,11 +318,23 @@ Blocking occurs during preflight, before any SQL execution.
 
 ---
 
+## 🔧 External RAW landing schema evolution
+
+External ingestion delegates data population, not modeled landing schema ownership. For an existing recorded landing contract, controlled execution and bound scheduler runs can apply planned nullable column additions and lossless string or decimal widening, provided automatic target table provisioning is enabled and the dialect supports the required in-place DDL.
+
+The complete declared landing is checked before any DDL. Each active declared column must match its expected physical shape, or the reviewed prior shape for an eligible pending change. Widening preserves nullability; decimal widening must preserve both fractional and integer capacity. The desired shape is verified again before the contract is recorded. Extra physical columns may remain.
+
+Pause external writers and concurrent schema changes. The path does not replace or truncate a table, perform destructive DDL or repair unplanned drift. Unsupported changes require externally coordinated evolution and subsequent verification. Direct loads without a bound execution plan do not automatically evolve an existing external landing table.
+
+Landing verification establishes structural evidence, not data population, freshness or semantic integrity. See [Architecture Control Plane](architecture_control_plane.md) for the contract and reconciliation boundaries.
+
+---
+
 ## 🔧 Incremental Pipelines & Schema Evolution
 
 Schema evolution is fully compatible with incremental execution:
 
-- Missing tables are auto-provisioned before MERGE  
+- Missing tables are provisioned before MERGE when automatic provisioning is enabled  
 - The runtime distinguishes schema creation from table provisioning  
 - Incremental MERGE never runs against a non-existent table
 
@@ -346,7 +358,6 @@ These require:
 
 - Explicit policies  
 - Clear user intent  
-- Future controlled rollout
 - Controlled runtime execution
 
 Unsafe type drift can be explicitly allowed via `ELEVATA_ALLOW_TYPE_ALTER=true` (or `--allow-type-alter`) and is then executed via dialect-supported ALTER or deterministic rebuild.

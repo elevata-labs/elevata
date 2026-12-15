@@ -34,7 +34,7 @@ product_model_id  used 1 time
 
 If the recommendation is clear, the modeler can apply it directly from the inline editor.
 
-The existing TargetColumn rename flow remains authoritative. Applying a recommendation still uses the standard rename validation, collision checks, audit handling and former-name tracking.
+Applying a recommendation uses the standard TargetColumn rename flow, including rename validation, collision checks, audit handling and former-name tracking.
 
 ---
 

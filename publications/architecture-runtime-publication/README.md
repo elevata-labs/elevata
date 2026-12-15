@@ -22,7 +22,9 @@ The publications in this folder describe the Architecture Runtime concept behind
 - SQL, Python, notebooks, and pipelines as implementation artifacts  
 - metadata as the operational definition of architecture  
 - Architecture Control as the review, approval, execution, and evidence layer  
-- Architecture Catalog as the discovery layer for metadata-defined executable architecture
+- Architecture Catalog as the discovery layer for metadata-defined executable architecture  
+- explicit analytical meaning, canonical consumer contracts and qualified native consumption  
+- functional portability and evidence-based safety within platform capability boundaries
 
 ## Rights
 

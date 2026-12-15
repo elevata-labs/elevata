@@ -6,8 +6,8 @@ The goal is to keep the test environment pragmatic yet powerful:
 
 - **Realistic database tests** verify dataset and lineage creation using Django’s ORM.  
 - **Pure logic tests** ensure correctness of naming, hashing, and SQL generation - without any database dependency.  
-- **Template tests** define the expected behavior of the upcoming SQL Preview pipeline.  
-- **SQL preview tests** also validate error surfacing and policy violations
+- **SQL preview tests** verify rendering, presentation formatting, contract guards and error surfacing.  
+- **Architecture and semantic tests** verify controlled changes, reconciliation, consumer contracts and model behavior.
 
 Together, these tests form the foundation for confident releases and safe refactoring across the platform.
 
@@ -19,8 +19,9 @@ This project uses **pytest** with **pytest-django** for both database-integrated
 |--------|--------|---------------|
 | **Database / Metadata** | Validates `TargetDataset`, `TargetDatasetInput`, and lineage integrity. | `test_target_lineage.py` |
 | **Generation (Logic)** | Tests for hashing, naming, and validators. | `test_generation_hashing_and_naming.py`, `test_generation_validators.py` |
-| **SQL Preview (Templates)** | These template tests show expected behavior for preview rendering. | `test_sql_preview_*.py` |
-| **Smoke & Import Tests** | Sanity check for Django setup and module imports. | `test_smoke.py` |
+| **SQL Preview** | Validates SQL rendering, formatting, contract failures and UI error handling. | `test_sql_preview.py`, `test_sql_preview_error_handling.py` |
+| **Architecture & Semantics** | Validates reconciliation and semantic consumer contracts. | `test_architecture_reconciliation.py`, `test_semantic_consumer_contract.py` |
+| **Dialect Smoke Tests** | Exercises registered dialects. | `test_dialect_matrix_smoke.py` |
 
 ---
 
@@ -34,7 +35,7 @@ python runtests.py
 ```
 ## 🔧 3. Database Tests
 
-Tests that use Django models automatically create a **temporary test database** (e.g. `test_elevata`) and destroy it afterward. Your production data is never touched.
+The test runner requires pytest-django and defaults to `elevata_site.settings_test`. SQLite uses an in-memory test database; PostgreSQL uses a separate Django test database. Use the test settings and isolated test connections, not a production database or production target.
 
 Fixtures that use the database are defined in `core/tests/conftest.py`:
 
@@ -61,20 +62,14 @@ Examples:
 
 ---
 
-## 🔧 5. Skipped SQL Preview Tests
+## 🔧 5. SQL Preview Tests
 
-Files under `test_sql_preview_*` are **template tests** for the future SQL Preview pipeline. They describe expected output patterns.
+`test_sql_preview.py` covers the preview renderer, history-dataset guard, RAW filters, technical placeholders, invalid query contracts and presentation-only formatting. `test_sql_preview_error_handling.py` verifies that rendering failures appear as actionable UI messages.
 
-To activate them later:
-
-1. Implement your SQL preview renderer (e.g. `build_preview_sql()` in `preview.py`).  
-2. Update the import paths in the test files.  
-3. Remove the `@pytest.mark.skip` decorators.
-
-Example command once wired:
+Run the SQL Preview tests by keyword:
 
 ```bash
-python runtests.py
+python runtests.py -k "sql_preview or beautify_sql"
 ```
 ## 🔧 6. Local and CI Execution
 
@@ -85,9 +80,9 @@ Run all tests using:
 ```bash
 python runtests.py
 ```
-Run a specific file (verbose mode):
+Run tests selected by keyword (verbose mode):
 ```bash
-python runtests.py core/tests/test_generation_validators.py -v
+python runtests.py -k "validator" -v
 ```
 Run only tests matching a keyword:
 ```bash
@@ -101,7 +96,7 @@ If you use GitHub Actions or GitLab CI, your step can simply call the same comma
 ```yaml
 - name: Run tests
   run: |
-    pip install -r requirements-dev.txt
+    pip install -r requirements/base.txt
     python runtests.py --maxfail=1
 ```
 Optional flags:
@@ -123,16 +118,14 @@ Optional flags:
 
 ---
 
-## 🔧 9. Recommended Next Steps
+## 🔧 9. Optional Coverage Reporting
 
-- Add `pytest-cov` for coverage tracking:
-  ```bash
-  pip install pytest-cov
-  python runtests.py --cov=metadata
-  ```  
+Install `pytest-cov` to measure coverage:
 
-- Integrate pre-commit hooks to ensure consistent formatting.  
-- Gradually unskip SQL preview tests as the rendering pipeline evolves.
+```bash
+pip install pytest-cov
+python runtests.py --cov=metadata
+```
 
 ---
 

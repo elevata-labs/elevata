@@ -69,7 +69,7 @@ This is important because an unchanged result confirms that the source was check
 
 ### 🧩 3.4 Removed
 
-`Removed` means an existing SourceColumn no longer appears in the imported source shape and was removed by the existing import cleanup behavior.
+`Removed` means an existing SourceColumn no longer appears in the imported source shape and was removed by the import cleanup.
 
 ---
 
@@ -79,7 +79,7 @@ This is important because an unchanged result confirms that the source was check
 
 If primary key columns are detected, the review shows them explicitly.
 
-When auto-integrate PK is enabled, detected primary key columns are marked for integration by the existing import behavior. A physical source primary key is not a prerequisite for metadata generation; the modeler can declare natural/business key components in Source Columns. Generated identity requirements still apply before execution. See [Controlled Target Generation](controlled_target_generation.md).
+When auto-integrate PK is enabled, detected primary key columns are marked for integration. A physical source primary key is not a prerequisite for metadata generation; the modeler can declare natural/business key components in Source Columns. Generated identity requirements still apply before execution. See [Controlled Target Generation](controlled_target_generation.md).
 
 ### 🧩 4.2 Needs Review
 
@@ -96,21 +96,9 @@ Examples include:
 
 ## 🔧 5. Design Boundaries
 
-Source Metadata Import Review is intentionally small and deterministic.
+Source Metadata Import Review is a deterministic report of the import outcome. The SQLAlchemy, file and REST import paths own SourceColumn mutations.
 
-It does not:
-
-- introduce AI-based inference  
-- create a new import wizard  
-- persist import history  
-- add database models or migrations  
-- generate target architecture  
-- execute loads  
-- change existing import semantics
-
-The existing SQLAlchemy, file and REST import paths remain authoritative for actual SourceColumn mutations.
-
-The review report only makes the import outcome transparent.
+The report does not infer metadata using AI, persist import history, generate target architecture or execute loads.
 
 ---
 

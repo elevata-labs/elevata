@@ -279,7 +279,7 @@ For loaded TargetDatasets, the Catalog detail view can run a read-only Architect
 
 The review derives deterministic checks from existing metadata and evaluates the currently loaded target data through dialect-rendered SQL.
 
-The first review scope includes:
+The review checks:
 
 - NOT NULL violations for non-nullable TargetColumns  
 - duplicate key examples for surrogate-key columns  
@@ -290,8 +290,6 @@ The first review scope includes:
 The review output is bounded and diagnostic. Passed checks can be expanded into a compact grouped detail view. Findings show limited examples so users can understand the issue without turning Catalog Detail into a data browser.
 
 Architecture Quality Review does not edit metadata, execute loads, create approvals, persist review history, repair data, insert default members, insert inferred members, apply Default Member Fallback, or act as an execution gate.
-
-Future Architecture Control gates may use selected quality signals explicitly, but the Catalog review remains read-only.
 
 ---
 

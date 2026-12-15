@@ -93,7 +93,7 @@ This index gives you an overview of all major topics and how they fit together.
 ### 💡 Concepts
 
 - [Architecture Overview](architecture_overview.md)  
-  High-level view of elevata’s architecture: metadata, lineage, Logical Plan, rendering and execution.
+  High-level view of elevata’s architecture: source integration, metadata, lineage, controlled native execution and analytical consumption.
 
 - [Query Builder & Query Tree](query_builder_and_query_tree.md)  
   Reference for visual Query Structure authoring, position-aware graph mutations, FILTER, AGGREGATE, UNION reconciliation, WINDOW, query contracts, join-aware inputs, and the boundary between relational query shape and Expressions.
@@ -117,7 +117,7 @@ This index gives you an overview of all major topics and how they fit together.
   Bizcore implements business rules and calculations as executable dataset metadata.
 
 - [Semantic Layer & Catalog](semantic_layer.md)  
-  Analytical Models, Dimensions, Relationships, Calendars, Metrics and evaluation contexts over Serving.
+  Analytical Models, Dimensions, Relationships, Calendars, Metrics and evaluation contexts over Serving, including the canonical Consumer Contract, read-only API and qualified TMDL export.
 
 - [Semantic Evaluation Contract](semantic_evaluation_contract.md)  
   Required consumer interpretation of Metrics, contexts, missing values and supported aggregation combinations.

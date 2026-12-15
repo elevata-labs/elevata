@@ -363,9 +363,9 @@ Historization never relies on ORM runtime behavior.
 
 ---
 
-## 🔧 15. Optional Extensions (Out of Scope)
+## 🔧 15. Scope Boundaries
 
-Optional extensions that can be built later:
+The historization engine does not provide dedicated mechanisms for:
 
 - effective dating vs. load dating  
 - metadata-driven state labels  

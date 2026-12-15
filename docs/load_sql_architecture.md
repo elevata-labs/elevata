@@ -22,7 +22,7 @@ The system is designed so that:
 - execution engines are decoupled from SQL generation
 
 > **Note**  
-> This document focuses exclusively on SQL generation and rendering.  
+> This document focuses on load SQL generation, rendering and materialization contracts.  
 > Execution order, orchestration semantics, retries, failure handling, and execution observability are described separately in [Load Execution & Orchestration Architecture](load_execution_architecture.md).
 
 ---
@@ -123,7 +123,7 @@ The decision whether a RAW landing exists is driven by `landing_required(SourceD
 | false           | external       | ✅ Valid (ignored). No RAW landing, so ingestion is skipped. |
 | false           | native         | ✅ Valid (ignored). No RAW landing, so ingestion is skipped. |
 | true            | native         | ✅ Valid. elevata performs native ingestion (extract + load into RAW). |
-| true            | external       | ✅ Valid. RAW is expected to be populated by an external tool; elevata validates RAW existence and continues with downstream steps (drift/quality/etc.). |
+| true            | external       | ✅ Valid. RAW is populated by an external tool; elevata ensures or checks the landing and skips ingestion. Controlled execution verifies new or changed declared landing contracts before recording them. |
 | true            | none           | ❌ Invalid. Configuration inconsistency: RAW landing is required but no ingestion mode is enabled. Must fail fast. |
 
 Notes:
@@ -289,18 +289,18 @@ Controlled reference completion also contributes runtime execution dependencies.
 
 `elevata_load --execute` is intentionally **layer-aware**:
 
-- For `raw` targets, `--execute` does not produce SQL but triggers **ingestion** logic instead. The same execution command therefore has different semantics depending on the target layer.
-- For downstream layers (`stage`, `rawcore`, `*_hist`), `--execute` renders and executes **warehouse-native SQL** as usual.
+- For `raw` targets, `--execute` dispatches the configured ingestion mode. Native ingestion populates RAW; external ingestion skips population and may perform non-destructive landing provisioning or controlled contract verification.  
+- For downstream layers (`stage`, `rawcore`, `*_hist`, `bizcore`, `serving`), execution applies the applicable table or view materialization contract through warehouse-native SQL. Calendar-owned tables use the dedicated Calendar runtime.
 
 Why this matters:
 
 - elevata treats **ingestion as a first-class citizen** of the pipeline.  
 - The same lineage metadata that drives target generation also drives ingestion planning.  
-- This closes an important gap in dbt-style stacks: dbt excels at transformations but does not provide ingestion as part of its core execution model.
+- Ingestion and downstream transformations share the modeled architecture and execution scope without transferring ownership of external data population.
 
 Practical rule:
 
-- If you can `--execute` a RAW table, elevata will bring the data in (native/external mode).  
+- For native RAW ingestion, elevata brings the data in. For external ingestion, the operator or external tool supplies the data; landing verification does not verify its population.  
 - If you `--execute` a Stage model, elevata assumes that its upstream exists inside the target execution context  
   (RAW landing or federated/external availability), and will fail fast otherwise.
 
@@ -311,12 +311,7 @@ For RAW ingestion, source connection details and behavior are defined via `Sourc
 - For relational sources, scoping is controlled through `portable_static_filter` and `portable_increment_filter`.  
 - For non-relational sources (Files / REST), `ingestion_config` contains connector-specific parameters (e.g. `uri` or `url`).
 
-Regardless of source type, RAW ingestion is always executed as **Full Replace**:
-
-- Drop (if supported)  
-- Create  
-- Truncate  
-- Insert
+Native RAW ingestion uses full replacement of the extracted landing contents. External RAW ingestion does not replace or truncate landing data. The separate [external landing schema evolution contract](schema_evolution.md) limits any controlled changes to supported non-destructive operations.
 
 ### 🧩 11.3 Auto‑Provisioning
 

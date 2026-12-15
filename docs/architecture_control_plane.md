@@ -175,7 +175,7 @@ The load runner builds the current Architecture State during execution planning 
 
 The current state represents the active metadata contract; inactive TargetDatasets are excluded from executable state.
 
-### Applied baseline and initial deployment
+### 🧩 Applied baseline and initial deployment
 
 The persisted runtime baseline represents the architecture that was successfully applied to one profile and target system.
 
@@ -187,13 +187,13 @@ A first scoped deployment requires its usual approval and a fresh managed target
 
 Existing managed targets without a recorded state require recovery of the original baseline or full-scope reconciliation. Full-scope initial deployment retains its existing verified-empty-target approval exemption. Physical discovery requires sufficient target catalog visibility.
 
-A guarded recovery path exists for legacy interrupted scheduler deployments that completed before Planned Architecture State snapshots were introduced.
+An interrupted full-scope initial scheduler deployment without a Planned Architecture State snapshot can establish a missing baseline only through the explicit guarded recovery workflow.
 
 A successful local or scheduler-managed scoped load advances the recorded Architecture State only for datasets covered by successful execution outcomes. Other datasets retain their previous baseline entries, so unapplied additions, modifications and retirements remain visible.
 
 A Calendar runtime contract is advanced only when its owning dataset is covered. Scoped semantic evidence does not establish a model or dimension contract against datasets that have not yet been applied.
 
-### Atomic state persistence
+### 🧩 Atomic state persistence
 
 Local and scheduler applied-state persistence uses a short, context-local filesystem writer lock around the read, conflict check, merge and atomic replacement. Independent structural scope changes can be merged against the reviewed baseline without losing previously recorded contracts.
 
@@ -203,7 +203,7 @@ This lock does not serialize physical dataset execution or replace coordination 
 
 If persistence fails after physical operations, inspect the execution evidence and reconcile the target before retrying; a failed state commit does not roll back physical operations.
 
-### Metadata-only retirements
+### 🧩 Metadata-only retirements
 
 In a successful controlled execution (local or scheduler-managed), metadata-only retirements are applied separately from dataset execution outcomes. The retirement selection is bound to the approved Architecture Change Report and its previous and current architecture snapshots. Only the approved removed dataset contracts and their removed semantic contracts are reconciled.
 
@@ -213,7 +213,7 @@ No physical DROP is generated. A direct load without a controlled retirement sel
 
 Dry runs never advance the applied baseline. A successful scoped load can establish a partial recorded baseline, but discovery alone never establishes an applied contract. A failed load, or a load with no applied dataset outcomes and no approved retirements, does not create an initial state.
 
-### External RAW landing contracts
+### 🧩 External RAW landing contracts
 
 Externally ingested RAW datasets that are skipped by the runner are not counted as applied outcomes merely because ingestion was skipped. A new or changed external RAW contract requires a positive read-only catalog verification after the existing non-destructive landing provisioning path, if provisioning is enabled.
 
@@ -233,7 +233,7 @@ Pause external writers and concurrent schema changes during this operation. No t
 
 Unsupported changes require externally coordinated schema evolution and subsequent contract verification; the regular architecture review remains mandatory for controlled execution. Direct loads without a bound execution plan do not automatically evolve an existing external landing table.
 
-### Administrative reconciliation
+### 🧩 Administrative reconciliation
 
 If a physical change has already completed but its applied-state commit did not, or a separately managed migration has established the declared dataset contracts, an administrator can reconcile the recorded state without re-running data loads. This is a recovery operation, not a bypass for executing a pending migration.
 
@@ -271,17 +271,21 @@ Confirmation is bound to the reviewed runtime, baseline, declared state and sele
 
 A recorded transition is preceded by a JSON operator-attestation record under the runtime state's `reconciliations/` directory. The record authorizes the transition and is not by itself evidence that the subsequent write completed.
 
-Identical state is not rewritten. The old unverified `elevata_state --store` option is rejected; use `--output` for exports and the explicit reconciliation workflow for applied-state recovery.
+Identical state is not rewritten. Use `elevata_state --output` to export the declared state. Exports do not establish an applied baseline. Direct baseline writes are not supported; use the explicit reconciliation workflow for applied-state recovery.
 
-### Column contract completeness and upgrades
+### 🧩 Column contract completeness
 
-The recorded Column State includes `max_length`, `decimal_precision`, `decimal_scale` and `surrogate_expression`. These properties participate in architecture fingerprints, change reports and immutable scheduler snapshots.
+A complete Column State describes the column name, logical datatype and its length or precision and scale, nullability, activation, system roles, stored surrogate expression and name history. These contract properties participate in architecture fingerprints, change reports and immutable scheduler snapshots. The technical lineage key supports matching and rename detection but does not itself change the architecture fingerprint.
 
-A present JSON `null` is an explicit unset value. An absent property is unknown historical evidence, not an unset value.
+In the JSON contract, `max_length`, `decimal_precision`, `decimal_scale` and `surrogate_expression` represent type dimensions and the stored surrogate expression.
 
-Older snapshots remain readable and retain their original fingerprints; the state format supports mixed legacy and complete dataset contracts without silently enriching unselected datasets.
+For type dimensions and the stored surrogate expression, a present JSON `null` is an explicit unset value. An absent property represents unknown evidence, not an unset value.
 
-An existing dataset with unknown column-contract properties must be reconciled before the affected execution scope advances. No data rebuild or global state rewrite is required solely by the upgrade.
+Snapshots with incomplete column contracts remain readable and retain their recorded contract fingerprints. The state format supports mixed incomplete and complete dataset contracts without silently enriching unselected datasets.
+
+An existing dataset with unknown column-contract properties must be reconciled before the affected execution scope advances. Missing contract evidence does not by itself require a data rebuild or global state rewrite.
+
+Metadata database migration and reconciliation of applied dataset contracts are separate operations. Neither deploys pending physical architecture changes. Each runtime profile and target system has its own recorded Architecture State, so targets sharing the same metadata database may be at different deployment stages. Review and reconcile only contracts that can be verified as already established on the respective target.
 
 Pause loads, retain a verified backup and compare current metadata against the actually applied definitions. Use the administrative review and confirmation described above; for verified unchanged recorded datasets, `--reconcile-all-recorded` is a convenient batched option.
 
@@ -291,9 +295,9 @@ If a recorded relation is missing, investigate the missing data and restore or d
 
 Catalog discovery alone cannot establish historical logical type dimensions or stored expressions; a missing baseline on a populated target likewise requires verified reconciliation. Newly deployed datasets have no historical contract to reconcile.
 
-Complete scheduler runs before upgrading; an unfinalized older plan cannot advance a legacy snapshot under the extended contract. If a legacy interrupted deployment cannot establish its historical contract, use the administrative reconciliation workflow after verifying its outcomes and data.
+A Run Plan whose Planned Architecture State contains unknown column-contract properties cannot advance the applied baseline through normal finalization. If an interrupted deployment cannot establish its applied contract, use the administrative reconciliation workflow after verifying its outcomes and data.
 
-### Identity changes and execution safety
+### 🧩 Identity changes and execution safety
 
 A changed stored expression on an existing dataset, or an identity role change on an existing RAWCORE or higher-layer dataset, is a `RECONCILE_COLUMN` policy block rather than an automatic physical ALTER or rebuild. This also applies to identity column additions, removals and activation changes on existing datasets.
 
@@ -301,13 +305,13 @@ A RAW or STAGE role-only update does not itself require an ALTER COLUMN. Known p
 
 Reconciliation is not approval for an unperformed migration: restore the applied definition or independently migrate and verify the data, history and every affected dependency before attesting the new contract.
 
-The new contract gate is evaluated for direct loads as well as controlled and scheduler runs when the architecture comparison is available.
+The identity and stored-expression contract gate is evaluated for direct loads as well as controlled and scheduler runs when the architecture comparison is available.
 
 Unguarded direct loads without a recorded baseline retain their existing best-effort architecture diagnostics when state construction fails. Use controlled execution for an authoritative safety review.
 
 Neither this guard nor reconciliation automatically rewrites history or guarantees detection of arbitrary transformation or runtime configuration changes.
 
-### View reuse and physical availability
+### 🧩 View reuse and physical availability
 
 A prospective view `REUSE` decision requires current target-catalog evidence. A missing view with an otherwise unchanged architecture contract is scheduled for `FULL_REBUILD` using its normal view creation path (`PHYSICAL_STATE_DRIFT`). Unknown availability or a conflicting relation kind blocks reuse (`PHYSICAL_STATE_UNAVAILABLE`).
 
@@ -569,7 +573,7 @@ The Run Plan binds the scope identity, explicit root dataset keys, exact resolve
 
 For a Partial Load, changing the explicit root definition changes the immutable Run Plan contract even when the resolved dataset set would remain unchanged.
 
-It is stored together with a matching Planned Architecture State snapshot. New Run Plans (artifact version 2) also bind the recorded baseline snapshot, planned semantic fingerprint, initial-deployment evidence and approved metadata-only retirements, if any.
+The Run Plan (artifact version 2) is stored together with a matching Planned Architecture State snapshot and binds the recorded baseline snapshot, planned semantic fingerprint, initial-deployment evidence and approved metadata-only retirements, if any.
 
 Each scheduler step validates its dataset metadata against that snapshot and the relevant recorded baseline before execution and writes one structured outcome artifact. Finalization requires one semantically valid outcome for every planned dataset:
 
@@ -586,11 +590,9 @@ Repeating finalization with existing finalization evidence does not restore an o
 
 Metadata changes detected after Run Plan creation are reported as post-plan drift and belong to a new run. They do not invalidate a successfully completed older plan and do not redefine it silently.
 
-Before upgrading, drain active scheduler runs and finalize them in their original runtime; update scheduler integrations that validate Run Plan artifact versions.
+Scheduler integrations must honor the Run Plan artifact contract. Version 1 artifacts are readable, but execution of further steps and normal finalization without existing finalization evidence require the version 2 baseline binding. Do not retry physical steps of a partially completed run without verifying its execution evidence.
 
-Legacy version 1 Run Plans remain readable, but new steps and normal finalization without existing finalization evidence require the version 2 baseline binding. Do not retry physical steps of a partially completed legacy run blindly.
-
-For a legacy interrupted initial deployment without a Planned Architecture State snapshot, recovery is available only through the explicit `--recover-interrupted-initial-deployment` option. Recovery validates complete outcomes, absence of another recorded state, current metadata scope, and the physical target architecture before writing state and recovery evidence.
+For an interrupted full-scope initial deployment without a Planned Architecture State snapshot, recovery is available only through the explicit `--recover-interrupted-initial-deployment` option. The Run Plan must cover all datasets with dependencies, represent initial deployment and contain no REUSE decisions. Recovery validates complete outcomes, absence of another recorded state, current metadata scope and the physical target architecture before writing state and recovery evidence.
 
 The Architecture Control UI first provides controlled actions for target metadata generation:
 

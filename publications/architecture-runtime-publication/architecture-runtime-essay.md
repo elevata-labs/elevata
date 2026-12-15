@@ -2,10 +2,10 @@
 ## From implicit pipelines to metadata-defined, executable architecture
 
 > **First published:** 2026-06-06  
+> **Revised edition:** 2026-12-15  
 > **Author:** Ilona Tag  
 > **Publication series:** Architecture Runtime  
 > **Reference implementation:** elevata  
-> **Status:** First public version
 
 <p align="center">
   <img src="assets/architecture-runtime-essay-runtime-layer.png" alt="Layered architecture runtime emerging from a central metadata core" width="900"/>
@@ -290,7 +290,7 @@ Operational metadata makes the truth executable.
 
 ### Determinism comes before intelligence
 
-Architecture must be explicit, reproducible, and guaranteed.
+Architecture must be explicit, reproducible, and governed by verifiable contracts.
 
 AI can be useful for explanation, assistance, summarization, exploration, and developer productivity.
 
@@ -422,9 +422,9 @@ The SQL dialect may change.
 The execution backend may change.  
 The architecture remains defined above those choices.
 
-When the architectural model is metadata-defined and dialect rendering is owned by the runtime, the same solution can target different supported platforms without changing the solution itself.
+When the architectural model is metadata-defined and dialect rendering is owned by the runtime, supported functional contracts can be carried across platforms without rewriting the architectural definition for each dialect.
 
-It can run on Databricks today, Fabric tomorrow, Snowflake after that, or any other supported execution backend - as long as the runtime owns the architecture and the platform only executes the rendered artifacts.
+Portability is not automatic equivalence. Physical deployment, backend capabilities, data, security and numerical behavior must be assessed for each target. The runtime should expose unsupported contracts rather than conceal those differences.
 
 This does not mean that infrastructure, security, deployment, and operational setup disappear.
 
@@ -433,6 +433,14 @@ But those are platform operations.
 They are not the architectural model.
 
 Teams gain freedom of choice because the architecture no longer lives inside one specific tool.
+
+### Analytical meaning becomes portable
+
+Architecture does not stop at the published table or view. Executable business rules define the data that is available; analytical contracts define the observation level, dimensions, relationships, metrics and evaluation contexts through which that data is interpreted.
+
+Keeping this meaning in explicit metadata allows qualified adapters to generate native model artifacts. A consuming engine can remain responsible for analytical execution without becoming the authoritative definition of the architecture.
+
+A canonical contract, a compatible native model and a verified analytical result are different things. Data readiness, access controls and numerical behavior must be established in the consuming environment. Functional portability is valuable precisely because these boundaries are explicit, not because they disappear.
 
 ### Best practices stop being reinvented in every project
 
@@ -481,6 +489,8 @@ It is implementable.
 It works.
 
 In elevata, architecture can be modeled through metadata, maintained through an intuitive, easy-to-use user interface, transformed into deterministic logical plans, rendered into dialect-aware SQL, executed warehouse-native, reviewed through Architecture Control, discovered through Architecture Catalog, and preserved through execution evidence.
+
+The Semantic Catalog extends this approach to analytical meaning over Serving datasets; canonical consumer metadata and qualified native model exports connect governed definitions with external analytical engines.
 
 The point is not that every Architecture Runtime must look exactly like elevata.
 

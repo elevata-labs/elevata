@@ -99,6 +99,10 @@ class SqlServerTMDLBinding:
   def defaults(connection_string):
     return sql_server_binding_defaults(connection_string)
 
+  @staticmethod
+  def normalize_values(values):
+    return dict(values)
+
   def validate(self, values):
     for field in self.fields:
       value = values.get(field.name)
@@ -143,9 +147,18 @@ class DatabricksTMDLBinding:
         "catalog": payload.get("catalog") or payload.get("database"),
       }
       # Only endpoint-shaped, non-credential fields leave the secret resolver.
+      candidates = DatabricksTMDLBinding.normalize_values(candidates)
       return {k: v for k, v in candidates.items() if DatabricksTMDLBinding.valid_field(k, v)}
     except (TypeError, ValueError):
       return {}
+
+  @staticmethod
+  def normalize_values(values):
+    result = dict(values)
+    path = result.get("http_path")
+    if isinstance(path, str) and path.startswith("sql/"):
+      result["http_path"] = "/" + path
+    return result
 
   @staticmethod
   def valid_field(name, value):
@@ -160,11 +173,14 @@ class DatabricksTMDLBinding:
         raise TMDLCompatibilityError(f"Specify a valid Databricks {field.label} (without credentials).")
 
   def source_steps(self, dataset, values):
+    from metadata.rendering.dialects.databricks import DatabricksDialect
+    schema = DatabricksDialect._normalize_uc_object_name(dataset["schema"])
+    name = DatabricksDialect._normalize_uc_object_name(dataset["name"])
     return [f"Source = Databricks.Catalogs({m_string(values['server'])}, {m_string(values['http_path'])}, "
             "[Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null]),",
             f"Catalog = Source{{[Name={m_string(values['catalog'])}, Kind=\"Database\"]}}[Data],",
-            f"Schema = Catalog{{[Name={m_string(dataset['schema'])}, Kind=\"Schema\"]}}[Data],",
-            f"Fact = Schema{{[Name={m_string(dataset['name'])}, Kind=\"View\"]}}[Data],"]
+            f"Schema = Catalog{{[Name={m_string(schema)}, Kind=\"Schema\"]}}[Data],",
+            f"Fact = Schema{{[Name={m_string(name)}, Kind=\"View\"]}}[Data],"]
 
 
 def target_tmdl_binding(system):
@@ -195,5 +211,6 @@ def target_binding_defaults(system, binding):
 def merge_binding_values(binding, defaults, overrides):
   values = {field.name: overrides.get(field.name) or defaults.get(field.name)
             for field in binding.fields}
+  values = binding.normalize_values(values)
   binding.validate(values)
   return values

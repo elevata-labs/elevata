@@ -475,7 +475,7 @@ The same metadata definition may produce different physical Architecture Change 
 
 ### 🧩 Architecture Promotion Report is not Environment Promotion
 
-The legacy command `elevata_promote` produces an **Architecture Promotion Report**, which compares two Architecture State artifacts.
+The command `elevata_promote` produces an **Architecture Promotion Report**, which compares two Architecture State artifacts.
 
 It is a read-only **Architecture State Comparison**. It does not deploy metadata between environments.
 

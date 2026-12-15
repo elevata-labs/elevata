@@ -50,7 +50,9 @@ From metadata, the runtime can derive architectural structures, logical plans, d
 The platform executes workloads.  
 The runtime defines the architectural system.
 
-This makes architecture reproducible, reviewable, executable, and auditable. It also makes supported execution platforms interchangeable at the architectural level: the same solution can target different platforms without changing the solution itself, while platform-specific infrastructure and operations remain outside the architectural model.
+This makes architecture reproducible, reviewable, executable, and auditable. Supported functional contracts can be carried across platforms while native execution, physical deployment and platform-specific operational requirements remain distinct.
+
+The same architectural principle applies to analytical meaning: canonical semantic definitions can be translated into qualified native consumer artifacts. Consumer compatibility, physical data readiness and actual results remain separate verification concerns.
 
 elevata is an open-source reference implementation of this idea. It demonstrates that Architecture Runtime is not only a conceptual category, but an implementable approach for modern data platforms.
 
@@ -100,6 +102,8 @@ Readers or attendees should understand:
 - why determinism is a trust requirement for platform architecture  
 - why discovery is not the same as control  
 - how Architecture Runtime makes architecture executable and auditable  
+- why executable business rules and analytical semantics have distinct responsibilities  
+- how canonical consumer contracts support native analytical consumption without implying universal capability parity  
 - how elevata demonstrates the concept as an open-source reference implementation  
 
 ## Suggested article angles

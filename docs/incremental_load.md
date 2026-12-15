@@ -1,13 +1,13 @@
 # ⚙️ Incremental Load Architecture
 
-> How elevata performs metadata-driven incremental processing - merge-based upserts, delete detection,
-> and lineage-driven keys across the Stage → Rawcore pipeline.
+> How elevata uses metadata-defined identities for Rawcore incremental processing and Bizcore full-source merge.
 
 ---
 
 ## 🔧 1. Overview
-The incremental loading framework in elevata provides a **metadata-driven, deterministic** way to keep Rawcore
-datasets up to date. It relies entirely on the metadata model - especially lineage - rather than hardcoded mapping rules.
+The incremental loading framework in elevata provides a **metadata-driven, deterministic** way to keep Rawcore datasets up to date. It relies entirely on the metadata model - especially lineage - rather than hardcoded mapping rules.
+
+Sections 2–7 describe the source-window incremental Rawcore workflow. User-modeled Bizcore merge tables use a separate full-source merge contract, described in section 8 below.
 
 Incremental logic is configured per `TargetDataset` using:
 
@@ -23,7 +23,7 @@ Supported strategies:
 
 ## 🔧 2. Source-side incremental scoping (Ingestion)
 
-While incremental strategies operate between Stage → Rawcore, elevata also supports **incremental scoping during source ingestion**.
+Rawcore incremental processing can be paired with **incremental scoping during source ingestion**.
 
 This is controlled at the SourceDataset level via:
 
@@ -34,8 +34,7 @@ Key rules:
 
 - `portable_static_filter` is applied only during ingestion (RAW or stage-direct-source)  
 - `portable_increment_filter` is applied during ingestion and delete detection  
-- Incremental scoping during ingestion does **not** imply incremental RAW storage;  
-  RAW tables are always rebuilt (TRUNCATE + INSERT)
+- Incremental scoping during native ingestion does **not** imply incremental RAW storage; the native ingestion path replaces the landing contents. External ingestion owns data population and is not executed by elevata.
 
 This ensures consistency between:
 
@@ -75,7 +74,7 @@ This eliminates the need for a separate incremental field map.
 
 ### 🧩 Stable surrogate keys
 Rawcore surrogate keys are deterministic hash keys derived from the natural key and the environment-local runtime pepper. Portable metadata stores `{runtime:pepper}`; the concrete secret is resolved when parsed for runtime SQL rendering.  
-They are **never** used for merging.
+They are not the match key for Rawcore merge. Qualified Surrogate Keys can be used by Bizcore full-source merge.
 
 ---
 
@@ -98,7 +97,7 @@ A merge load performs:
 
 Natural key lineage defines the merge join condition.
 
-Merge is only valid when the effective materialization of Rawcore is a **table**. The Metadata Health Check prevents invalid configurations.
+Rawcore merge requires effective materialization as a **table**. The Metadata Health Check prevents invalid configurations.
 
 ---
 
@@ -128,7 +127,7 @@ Key characteristics:
 Lineage determines all mappings:
 
 - natural key → merge condition  
-- business keys → stable grain  
+- business keys → declared identity (analytical Grain is a separate contract)  
 - additional attributes → column-level lineage expressions  
 
 This ensures:
@@ -158,6 +157,16 @@ The dialect determines:
 - delete detection patterns  
 
 DuckDB is the default fallback dialect to ensure consistent behavior when no active profile is set.
+
+---
+
+## 🔧 8. Bizcore full-source merge
+
+Bizcore supports merge for eligible user-modeled tables. Unlike Rawcore incremental merge, the upsert source is the complete canonical logical projection; the load does not use a source incremental window. A qualified Surrogate Key takes precedence over a declared Business Key. Composite Business Keys are supported.
+
+Optional delete detection requires an eligible authoritative projection and a valid identity contract. Arbitrary filters, joins, aggregates and unions cannot establish the completeness required for safe delete detection. Empty snapshots are rejected, as are snapshots proven to contain only default members when the source marker can be traced. These checks do not prove upstream data completeness or enforce dependent-key referential integrity.
+
+Bizcore does not create automatic Rawcore-style history companions. A full-source merge does not imply a full refresh: matching rows are updated and new rows inserted, with deletion only under the applicable policy and contract. See [Bizcore - Business Semantics by Design](bizcore.md) and [Load SQL Architecture](load_sql_architecture.md#86-bizcore-full-source-merge) for the detailed contract, execution behavior and safeguards.
 
 ---
 
