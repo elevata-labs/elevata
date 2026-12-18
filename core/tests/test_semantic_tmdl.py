@@ -53,6 +53,55 @@ class SemanticTMDLTests(TestCase):
     self.assertIn("summarizeBy: none", script)
     self.assertEqual(script, self.render())
 
+  def test_native_presentation_changes_only_format_string(self):
+    metric = self.contract["metrics"][0]
+    metric["presentation"] = {"format": {"value": ""}, "unit": {"value": ""}}
+    original = self.render()
+    for fmt, unit, expected in [
+      ("", "", None), ("integer", "", "0"), ("decimal", "", "0.00"),
+      ("percentage", "", "0.00%"), ("currency", "", "#,##0.00"),
+      ("currency", "EUR", '"#,##0.00"" EUR"""'),
+      ("currency", "CHF", '"#,##0.00"" CHF"""'),
+      ("integer", "pcs", '"0"" pcs"""'),
+      ("decimal", "kg", '"0.00"" kg"""'),
+      ("decimal", "m²", '"0.00"" m²"""'),
+      ("percentage", "p.a.", '"0.00%"" p.a."""'),
+      ("", "kg", '"#,##0.###############"" kg"""'),
+      ("decimal", "kWh/100 km", '"0.00"" kWh/100 km"""'),
+      ("decimal", "#0%;[Red]", '"0.00"" #0%;[Red]"""'),
+    ]:
+      with self.subTest(format=fmt, unit=unit):
+        metric["presentation"] = {"format": {"value": fmt}, "unit": {"value": unit}}
+        script = self.render()
+        if expected is not None:
+          line = f"\t\t\tformatString: {expected}\n"
+          self.assertIn(line, script)
+          script = script.replace(line, "", 1)
+        self.assertEqual(script, original)
+
+  def test_invalid_native_presentation_fails_closed(self):
+    for fmt, unit in [("custom", ""), ("decimal", 'kg"'), ("decimal", "kg\\"),
+                      ("decimal", "kg\nformatString: 0"), ("decimal", "kg\t"),
+                      ("decimal", " kg"), ("decimal", "kg "),
+                      ("decimal", "kg\u2028x"), ("decimal", None)]:
+      with self.subTest(format=fmt, unit=unit), self.assertRaisesRegex(
+          TMDLCompatibilityError, "unsupported presentation"):
+        self.contract["metrics"][0]["presentation"] = {
+          "format": {"value": fmt}, "unit": {"value": unit},
+        }
+        self.render()
+
+  def test_derived_metric_uses_effective_presentation(self):
+    self.add_derived([self.node("root", "metric_reference", metric="quantity_metric")])
+    self.contract["metrics"][-1]["presentation"] = {
+      "format": {"value": "currency", "origin": "inherited"},
+      "unit": {"value": "EUR", "origin": "inherited"},
+    }
+    script = self.render()
+    lines = script.splitlines()
+    index = next(i for i, line in enumerate(lines) if "measure 'Derived Quantity' =" in line)
+    self.assertEqual(lines[index + 1].strip(), 'formatString: "#,##0.00"" EUR"""')
+
   def test_count_explicit_empty_context(self):
     self.contract["metrics"][0]["base_aggregation"] = "count"
     self.assertIn("COALESCE(COUNTROWS(FILTER('Sales', NOT ISBLANK('Sales'[Quantity]))), 0)", self.render())

@@ -52,6 +52,10 @@ Additivity is derived, not independently authored: valid SUM with no override is
 
 Format and Unit are optional presentation metadata, independent of calculation. A single Metric Reference inherits both properties dynamically; addition and subtraction inherit matching values independently. Multiplication and division do not infer presentation. Explicit values override inheritance without changing the calculation or converting units. The effective properties are resolved from the expression, not copied into the derived Metric.
 
+Currency expresses a monetary display preference; an optional Unit such as EUR or CHF identifies the declared currency for presentation. ISO currency codes are recommended, not required. Units may also describe non-monetary quantities.
+
+Presentation does not establish dimensional compatibility, perform conversion, or verify that an aggregated result represents a single currency. For mixed currencies, model the intended conversion or qualified aggregation explicitly before assigning a static currency unit. Dynamic context-dependent currency display is not part of this contract.
+
 ### 🧩 Evaluation Context
 
 The Metric Expression displays operations and their ordered operands, including numerator and denominator for division. Each reference can retain the current evaluation context, remove grouping and filters for one Relationship Role, or roll up to a level of a hierarchy on that Role's Dimension. Other Roles remain unchanged. The editor offers hierarchy and level selections only for Roll Up. Selecting Current removes an existing override for that Role.
@@ -179,7 +183,15 @@ Roll Up lifts filters from finer levels of the selected hierarchy and preserves 
 
 Roll Up requires an explicit context on the selected single-key hierarchy. A lift must identify one nonblank ancestor at each retained level. Filters on other columns of the same Role, missing hierarchy contexts and ambiguous ancestor selections produce an evaluation error. Other Relationship Roles remain unchanged. For reports using Roll Up, provide an appropriate hierarchy context for totals or omit totals without one.
 
-Units and unsupported presentation formats are rejected rather than silently omitted. Integer, decimal and percentage display formats are supported.
+### 🧩 Native metric presentation
+
+Integer, Decimal, Currency and Percentage are supported as native numeric display formats. Currency uses grouping and two decimal places without inferring a currency symbol or code.
+
+Unit is optional literal suffix text, for example EUR, kg or kWh/100 km. A Unit without a Format uses a grouped numeric display with up to 15 optional decimal places; without either property the native default applies. Existing integer, decimal and percentage formats use their declared display precision. Percentage already supplies a percent sign; leave Unit empty unless an additional suffix is intended.
+
+The exporter applies these settings to the native measure format string, not to its expression or datatype. Numeric values remain numeric; the display may be rounded or overridden by report visuals. Number separators depend on consumer locale.
+
+Unsupported formats and units with non-printable characters, outer whitespace, double quotes or backslashes are rejected rather than silently altered. The exporter neither validates ISO currency codes nor derives a currency from row values or filter context.
 
 ### 🧩 Native aggregation overrides
 

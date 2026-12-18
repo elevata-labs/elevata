@@ -12,6 +12,30 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Keep a C
 
 ---
 
+## [4.0.1] - 2026-12-18
+
+**Native Metric Presentation.**
+
+This maintenance release extends the native TMDL representation of existing Metric presentation metadata. Currency and Units can be consumed in Power BI without changing the numeric calculation or the canonical consumer contract.
+
+### ✨ Added
+
+- Native Currency display with digit grouping and two decimal places. An optional Unit such as EUR or CHF identifies the declared currency; no currency is inferred.  
+- Literal Unit suffixes for supported numeric formats, including Integer, Decimal and Percentage. A Unit without an explicit Format uses grouped numeric display with up to 15 optional decimal places.  
+- Translation of effective inherited and explicitly overridden presentation metadata into native measure format strings. Unsupported formats and Unit text that cannot be safely represented are rejected with explicit compatibility diagnostics.
+
+### 🧪 Validation
+
+- Full regression suite passed after implementation of Native Metric Presentation.  
+- Native TMDL import and Power BI presentation verified on SQL Server for Currency with and without a Unit, numeric formats, literal suffixes including format-control characters, inherited presentation and explicit overrides, negative values, zero and BLANK. Representative derived calculations retained their numeric behavior.  
+- Target bindings remain unchanged; Fabric Warehouse remains Preview.
+
+### ⬆️ Upgrade from 4.0.0
+
+No metadata migration, new dependency or warehouse rebuild is required by this release. Existing Metric definitions and the canonical consumer contract remain unchanged. Export the Semantic Model again and apply the updated TMDL in the consuming model to use the native presentation settings. Review existing consumer-side customizations before applying the export; reports are not automatically synchronized. Currency and Unit metadata do not perform conversion or establish dimensional compatibility.
+
+---
+
 ## [4.0.0] - 2026-12-15
 
 **From Source to Insight. Driven by Metadata.**

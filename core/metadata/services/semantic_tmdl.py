@@ -502,6 +502,31 @@ def _derived_measure(metric, render_reference, roles, role_contracts, var_prefix
   return expression
 
 
+def _metric_format_string(presentation, name):
+  """Translate effective presentation without changing the numeric expression."""
+  formats = {"": None, "integer": "0", "decimal": "0.00",
+             "currency": "#,##0.00", "percentage": "0.00%"}
+  fmt = presentation["format"]["value"]
+  unit = presentation["unit"]["value"]
+  if not isinstance(fmt, str) or fmt not in formats:
+    raise TMDLCompatibilityError(f"Metric {name!r}: unsupported presentation format.")
+  if not isinstance(unit, str):
+    raise TMDLCompatibilityError(f"Metric {name!r}: unsupported presentation unit.")
+  if not unit:
+    return formats[fmt]
+  # A unit is literal text, never an executable format fragment. Reject text
+  # whose native literal representation is not supported by this exporter.
+  if not unit.isprintable() or unit != unit.strip() or '"' in unit or "\\" in unit:
+    raise TMDLCompatibilityError(
+      f"Metric {name!r}: unsupported presentation unit; use printable text without "
+      "outer whitespace, double quotes or backslashes."
+    )
+  number_format = formats[fmt] or "#,##0.###############"
+  native_format = f'{number_format}" {unit}"'
+  # TMDL text property quoting is separate from native format-string quoting.
+  return '"' + native_format.replace('"', '""') + '"'
+
+
 def _render_measures(metrics, fields, table, names, role_names, roles, role_contracts):
   by_key, expressions, visiting = {}, {}, set()
   # DAX variable names must not conflict with existing table names.
@@ -548,18 +573,13 @@ def _render_measures(metrics, fields, table, names, role_names, roles, role_cont
     return f"[{metric['name']}]", numeric
 
   measures = []
-  formats = {"": None, "integer": "0", "decimal": "0.00", "percentage": "0.00%"}
   for metric in metrics:
     name = metric["name"]
     expression, _ = compile_metric(metric)
-    presentation = metric["presentation"]
-    fmt = presentation["format"]["value"]
-    unit = presentation["unit"]["value"]
-    if fmt not in formats or unit:
-      raise TMDLCompatibilityError(f"Metric {name!r}: unsupported presentation format or unit.")
+    format_string = _metric_format_string(metric["presentation"], name)
     measures.append(f"\t\tmeasure {_name(name)} = {expression}")
-    if formats[fmt]:
-      measures.append(f"\t\t\tformatString: {formats[fmt]}")
+    if format_string:
+      measures.append(f"\t\t\tformatString: {format_string}")
     measures.append("")
   return measures
 

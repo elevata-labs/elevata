@@ -191,11 +191,31 @@ class SemanticTMDLExportUITests(TestCase):
     self.assertContains(response, "Review the current result")
     self.assertFalse(response.has_header("Content-Disposition"))
 
-  def test_incompatible_metric_cannot_be_downloaded(self):
+  def test_metric_with_currency_and_unit_can_be_downloaded(self):
+    self.metric.format = "currency"
+    self.metric.unit = "EUR"
+    self.metric.save(update_fields=["format", "unit"])
+    review = self.review()
+    self.assertContains(review, "Download TMDL")
+    response = self.client.post(self.url, {**self.binding, "action": "download",
+      "review_fingerprint": review.context["review_fingerprint"]})
+    self.assertIn('formatString: "#,##0.00"" EUR"""', response.content.decode("utf-8"))
+    self.assertTrue(response.has_header("Content-Disposition"))
+
+  def test_unit_drift_requires_new_review(self):
+    review = self.review()
     self.metric.unit = "kg"
     self.metric.save(update_fields=["unit"])
+    response = self.client.post(self.url, {**self.binding, "action": "download",
+      "review_fingerprint": review.context["review_fingerprint"]})
+    self.assertContains(response, "Review the current result")
+    self.assertFalse(response.has_header("Content-Disposition"))
+
+  def test_incompatible_metric_cannot_be_downloaded(self):
+    self.metric.unit = 'kg"'
+    self.metric.save(update_fields=["unit"])
     response = self.review()
-    self.assertContains(response, "unsupported presentation format or unit")
+    self.assertContains(response, "unsupported presentation unit")
     self.assertNotContains(response, "Download TMDL")
 
   def test_invalid_model_cannot_be_downloaded(self):
