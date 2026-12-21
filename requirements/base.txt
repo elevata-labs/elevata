@@ -18,6 +18,7 @@ sqlalchemy
 pyYAML
 pyodbc
 pyarrow
+openpyxl>=3.1,<4
 # Azure Key Vault support
 azure-identity
 azure-keyvault-secrets

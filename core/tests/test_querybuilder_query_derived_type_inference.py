@@ -21,6 +21,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 """
 
 import pytest
+from types import SimpleNamespace
 
 
 from metadata.services.query_contract_column_sync import QueryContractColumnSyncService
@@ -37,9 +38,11 @@ class _QS:
 
 
 class _WinCol:
-  def __init__(self, output_name, function):
+  def __init__(self, output_name, function, args=(), active=True):
     self.output_name = output_name
     self.function = function
+    self.args = _QS(args)
+    self.active = active
     self.ordinal_position = 1
     self.id = 1
 
@@ -61,10 +64,11 @@ class _AggGroupKey:
     self.id = 1
 
 
-def _make_td_with_window(cols):
+def _make_td_with_window(cols, input_node=None):
   class _Window:
     def __init__(self, cols):
       self.columns = _QS(cols)
+      self.input_node = input_node
 
   class _Head:
     node_type = "window"
@@ -611,3 +615,120 @@ def test_group_key_type_flows_through_filter_from_right_join_input():
 
   assert inferred["person_type_code"]["datatype"] == "STRING"
   assert inferred["person_type_code"]["max_length"] == 2
+
+def _value_arg(name):
+  return SimpleNamespace(arg_type="column", column_name=name)
+
+
+def _select_node_with_columns(**descriptors):
+  cols = [
+    SimpleNamespace(target_column_name=name, **descriptor)
+    for name, descriptor in descriptors.items()
+  ]
+  return SimpleNamespace(
+    node_type="select",
+    target_dataset=SimpleNamespace(target_columns=cols),
+  )
+
+
+@pytest.mark.parametrize("function,descriptor", [
+  ("LAG", {"datatype": "INTEGER"}),
+  ("LEAD", {"datatype": "DECIMAL", "decimal_precision": 15, "decimal_scale": 4}),
+  ("FIRST_VALUE", {"datatype": "DATE"}),
+  ("LAST_VALUE", {"datatype": "STRING", "max_length": 27}),
+  ("MIN", {"datatype": "TIMESTAMP"}),
+  ("MAX", {"datatype": "DECIMAL", "decimal_precision": 22, "decimal_scale": 7}),
+])
+def test_window_value_function_preserves_input_descriptor(function, descriptor):
+  svc = QueryContractColumnSyncService()
+  node = _select_node_with_columns(value_col=descriptor)
+  td = _make_td_with_window([_WinCol("result", function, [_value_arg("VALUE_COL")])], node)
+
+  inferred = svc._infer_query_output_types(td)
+  assert inferred["result"] == {
+    "datatype": descriptor["datatype"],
+    "max_length": descriptor.get("max_length"),
+    "decimal_precision": descriptor.get("decimal_precision"),
+    "decimal_scale": descriptor.get("decimal_scale"),
+  }
+
+
+@pytest.mark.parametrize("function", ["ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "COUNT"])
+def test_window_integer_functions_are_numeric(function):
+  svc = QueryContractColumnSyncService()
+  args = [SimpleNamespace(arg_type="int", int_value=4)] if function == "NTILE" else []
+  td = _make_td_with_window([_WinCol("result", function, args)])
+  assert svc._infer_query_output_types(td)["result"]["datatype"] == "INTEGER"
+
+
+def test_window_numeric_aggregates_match_grouped_rules():
+  svc = QueryContractColumnSyncService()
+  node = _select_node_with_columns(
+    units={"datatype": "INTEGER"},
+    amount={"datatype": "DECIMAL", "decimal_precision": 12, "decimal_scale": 2},
+  )
+  td = _make_td_with_window([
+    _WinCol("running_units", "SUM", [_value_arg("units")]),
+    _WinCol("running_amount", "SUM", [_value_arg("amount")]),
+    _WinCol("average_units", "AVG", [_value_arg("units")]),
+    _WinCol("average_amount", "AVG", [_value_arg("amount")]),
+  ], node)
+  types = svc._infer_query_output_types(td)
+
+  assert types["running_units"]["datatype"] == "BIGINT"
+  assert types["running_amount"]["datatype"] == "DECIMAL"
+  assert types["running_amount"]["decimal_precision"] == 22
+  assert types["running_amount"]["decimal_scale"] == 2
+  for name in ("average_units", "average_amount"):
+    assert types[name]["datatype"] == "DECIMAL"
+    assert types[name]["decimal_precision"] == 38
+    assert types[name]["decimal_scale"] == 10
+
+
+def test_window_type_inference_uses_first_argument_and_flows_through_filter():
+  svc = QueryContractColumnSyncService()
+  node = _select_node_with_columns(product_id={"datatype": "INTEGER"})
+  first = _make_td_with_window([
+    _WinCol("prior_product_id", "LAG", [
+      _value_arg("product_id"),
+      SimpleNamespace(arg_type="int", int_value=1),
+      SimpleNamespace(arg_type="int", int_value=0),
+    ]),
+    _WinCol("ignored", "COUNT", active=False),
+  ], node)
+  flt = SimpleNamespace(
+    node_type="filter",
+    filter=SimpleNamespace(input_node=first.query_head),
+  )
+  second = _make_td_with_window([
+    _WinCol("next_prior_id", "LEAD", [_value_arg("prior_product_id")]),
+  ], flt)
+  types = svc._infer_query_output_types(second)
+  assert types["prior_product_id"]["datatype"] == "INTEGER"
+  assert types["next_prior_id"]["datatype"] == "INTEGER"
+  assert "ignored" not in types
+
+
+def test_persisted_window_scan_uses_same_inference_as_recursive_path(monkeypatch):
+  from metadata.models import QueryNode
+
+  svc = QueryContractColumnSyncService()
+  node = _select_node_with_columns(product_id={"datatype": "INTEGER"})
+  td = _make_td_with_window([
+    _WinCol("prior_product_id", "LAG", [_value_arg("product_id")]),
+    _WinCol("rows_in_model", "COUNT"),
+    _WinCol("running_total_product_id", "SUM", [_value_arg("product_id")]),
+  ], node)
+  recursive = svc._infer_query_output_types(td)
+  td.pk = 11
+  monkeypatch.setattr(
+    QueryNode, "objects",
+    SimpleNamespace(filter=lambda **kwargs: SimpleNamespace(only=lambda *fields: [td.query_head])),
+  )
+
+  scanned = svc._infer_query_output_types(td)
+  assert set(scanned) == {"prior_product_id", "rows_in_model", "running_total_product_id"}
+  assert scanned == {name: recursive[name] for name in scanned}
+  assert scanned["prior_product_id"]["datatype"] == "INTEGER"
+  assert scanned["rows_in_model"]["datatype"] == "INTEGER"
+  assert scanned["running_total_product_id"]["datatype"] == "BIGINT"

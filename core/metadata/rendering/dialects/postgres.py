@@ -23,13 +23,18 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
+import io
+import logging
+import math
 
 try:
-  import  psycopg2
-except ModuleNotFoundError as e:
-   psycopg2 = None
+  import psycopg2
+  from psycopg2 import sql as pg_sql
+except ModuleNotFoundError:
+  psycopg2 = None
+  pg_sql = None
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Dict, Sequence
 
@@ -39,6 +44,84 @@ from metadata.ingestion.types_map import (
 )
 from metadata.materialization.logging import LOAD_RUN_LOG_REGISTRY
 from metadata.rendering.dialects.keywords.postgres import RESERVED_KEYWORDS as POSTGRES_RESERVED_KEYWORDS
+
+
+_logger = logging.getLogger(__name__)
+_COPY_NULL = r"\N"
+_COPY_TYPES = frozenset((STRING, INTEGER, BIGINT, DECIMAL, FLOAT, BOOLEAN,
+                         DATE, TIME, TIMESTAMP, BINARY, UUID, JSON))
+
+
+def _copy_csv_field(canonical, value):
+  """Return a quoted COPY CSV field, or None for an unqualified representation.
+
+  SQL NULL is the unquoted marker. Every non-NULL value is quoted, including
+  empty strings and literal marker values. PostgreSQL owns destination casts.
+  """
+  if value is None:
+    return _COPY_NULL
+  kind = type(value)
+  if canonical in (STRING, JSON, UUID) and kind is str:
+    text = value
+  elif canonical in (INTEGER, BIGINT) and kind is int:
+    text = str(value)
+  elif canonical == DECIMAL and kind is Decimal and value.is_finite():
+    text = str(value)
+  elif canonical == FLOAT and kind is float:
+    if math.isnan(value):
+      text = "NaN"
+    elif math.isinf(value):
+      text = "Infinity" if value > 0 else "-Infinity"
+    else:
+      text = repr(value)
+  elif canonical == BOOLEAN and kind is bool:
+    text = "true" if value else "false"
+  elif canonical == DATE and kind is date:
+    text = value.isoformat()
+  elif canonical == TIME and kind is time and value.tzinfo is None:
+    text = value.isoformat()
+  elif canonical == TIMESTAMP and kind is datetime:
+    # Keep session interpretation for naive values and explicit offsets for
+    # aware values, just as the native parameter binder does.
+    if value.tzinfo is not None and value.utcoffset() is None:
+      return None
+    text = value.isoformat(sep=" ")
+  elif canonical == BINARY and kind in (bytes, bytearray, memoryview):
+    if kind is memoryview and not value.c_contiguous:
+      return None
+    text = "\\x" + bytes(value).hex()
+  else:
+    # Do not bypass driver adaptation for UUID objects, JSON wrappers, custom
+    # objects or implicit casts between different Python/target types.
+    return None
+  if "\x00" in text:
+    return None
+  return '"' + text.replace('"', '""') + '"'
+
+
+def _copy_csv_buffer(batch, rows):
+  """Serialize one bounded batch before any target write; None selects fallback."""
+  if any(len(row) != len(batch.column_names) for row in rows):
+    raise ValueError("Row width does not match native batch column contract.")
+  types = tuple((kind or "").upper() for kind in batch.column_types)
+  if any(kind not in _COPY_TYPES for kind in types):
+    return None
+  buffer = io.StringIO(newline="")
+  try:
+    for row in rows:
+      fields = []
+      for canonical, value in zip(types, row, strict=True):
+        field = _copy_csv_field(canonical, value)
+        if field is None:
+          buffer.close()
+          return None
+        fields.append(field)
+      buffer.write(",".join(fields) + "\n")
+    buffer.seek(0)
+    return buffer
+  except BaseException:
+    buffer.close()
+    raise
 
 
 class PostgresExecutionEngine(BaseExecutionEngine):
@@ -96,6 +179,62 @@ class PostgresExecutionEngine(BaseExecutionEngine):
           return cur.rowcount
         except Exception:
           return None
+
+  def insert_batch(self, batch, rows) -> int | None:
+    """Stream a qualified RAW batch with native COPY FROM STDIN.
+
+    Keep the existing connection/transaction boundary per chunk. Fallback is
+    selected only before DML; COPY and commit failures are never retried.
+    This is batch atomicity, not atomic replacement of an entire RAW dataset.
+    """
+    if not rows:
+      return 0
+    buffer = _copy_csv_buffer(batch, rows)
+    if buffer is None:
+      _logger.debug("Postgres parameter batch: %s.%s", batch.schema_name, batch.table_name)
+      return self.execute_many(batch.parameterized_sql, rows)
+
+    with buffer:
+      dialect = PostgresDialect()
+      # Match the existing INSERT/DDL identifier semantics, including the
+      # server's case folding for unquoted identifiers. Escape quoted names
+      # with psycopg2 rather than interpolating them into the COPY command.
+      def identifier(name):
+        return pg_sql.Identifier(name) if dialect.should_quote(name) else pg_sql.SQL(name)
+
+      target = pg_sql.SQL(".").join(identifier(name) for name in (batch.schema_name, batch.table_name) if name)
+      columns = pg_sql.SQL(", ").join(map(identifier, batch.column_names))
+      statement = pg_sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT CSV, NULL {})").format(
+        target, columns, pg_sql.Literal(_COPY_NULL))
+      conn = psycopg2.connect(self.conn_str)
+      try:
+        with conn.cursor() as cur:
+          # COPY is qualified for ordinary managed RAW tables. Rewrite rules,
+          # RLS and per-statement triggers can make COPY differ from INSERT.
+          # Retain parameter semantics for such targets before starting DML.
+          cur.execute("""
+            SELECT relkind = 'r' AND NOT relispartition
+                   AND NOT relhasrules AND NOT relhastriggers AND NOT relrowsecurity
+            FROM pg_catalog.pg_class
+            WHERE oid = pg_catalog.to_regclass(%s)
+          """, (target.as_string(cur),))
+          qualified = cur.fetchone()
+          if qualified and qualified[0]:
+            _logger.debug("Postgres COPY batch: %s.%s", batch.schema_name, batch.table_name)
+            cur.copy_expert(statement.as_string(cur), buffer, size=65536)
+          else:
+            _logger.debug("Postgres parameter batch (target): %s.%s", batch.schema_name, batch.table_name)
+            cur.executemany(batch.parameterized_sql, rows)
+          count = cur.rowcount
+        conn.commit()
+      except BaseException:
+        with suppress(Exception):
+          conn.rollback()
+        raise
+      finally:
+        with suppress(Exception):
+          conn.close()
+    return count if count >= 0 else None
 
   def execute_scalar(self, sql: str):
     """

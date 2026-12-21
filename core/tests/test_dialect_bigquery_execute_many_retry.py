@@ -133,3 +133,32 @@ def test_execute_many_retries_on_generic_not_found_message(bq_engine):
   assert n == 1
   assert len(client.insert_calls) == 2
   assert len(sleep_calls) >= 1
+
+
+
+def test_execute_many_encodes_binary_as_base64(bq_engine):
+  import base64
+  import json
+
+  BigQueryExecutionEngine, sleep_calls = bq_engine
+  client = DummyBigQueryClient(project="test-project")
+  engine = BigQueryExecutionEngine(client)
+
+  values = [b"", None, b"\x00\xff\x80", bytearray(range(256)), memoryview(b"a\x00b")]
+  n = engine.execute_many(
+    "INSERT INTO raw.raw_binary (id, value) VALUES (?, ?);",
+    [(i, value) for i, value in enumerate(values)],
+  )
+  assert n == len(values)
+  assert len(client.insert_calls) == 1
+  table_id, rows = client.insert_calls[0]
+  assert table_id == "test-project.raw.raw_binary"
+  assert json.loads(json.dumps(rows)) == rows
+  assert [row["id"] for row in rows] == list(range(len(values)))
+  for row, value in zip(rows, values, strict=True):
+    if value is None:
+      assert row["value"] is None
+    else:
+      assert isinstance(row["value"], str)
+      assert base64.b64decode(row["value"], validate=True) == bytes(value)
+  assert sleep_calls == []

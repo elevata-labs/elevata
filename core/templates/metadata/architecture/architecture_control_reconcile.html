@@ -1,0 +1,85 @@
+<!--
+elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+-->
+
+{% extends "base.html" %}
+{% block title %}Reconcile migrated datasets · elevata{% endblock %}
+{% block content %}
+<div class="d-flex align-items-start justify-content-between gap-3 mb-3">
+  <div>
+    <h1 class="h4 mb-1">Reconcile migrated datasets</h1>
+    {% if scope %}<div class="small text-muted">{{ scope.label }} · Profile: <code>{{ runtime_context.profile_name }}</code> · Target: <code>{{ runtime_context.target_system_short }}</code></div>{% endif %}
+  </div>
+  <a class="btn btn-sm btn-outline-secondary" href="{% url 'architecture_control' %}{% if scope_querystring %}?{{ scope_querystring }}{% endif %}"><i class="bi bi-arrow-left"></i> Architecture Control</a>
+</div>
+<div class="alert alert-danger">
+  <div class="fw-semibold">Only after a completed external migration</div>
+  Reconciliation does not rebuild or modify target data. Before confirming, pause loads and metadata changes, verify backups, and independently migrate and verify all affected data, identity values, history, view definitions and downstream dependencies. The catalog check alone cannot establish their correctness.
+</div>
+{% if error_message %}<div class="alert alert-warning">{{ error_message }}</div>{% endif %}
+{% if review and not error_message %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <div class="fw-semibold text-success mb-2">Visible relation structure verified</div>
+      <p class="small">Only these selected recorded dataset contracts will be advanced. Semantic contracts, unselected datasets and target data are not changed.</p>
+      <ul class="small">{% for key in selected_keys %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+      <details class="small mb-3">
+        <summary>Review complete before/after dataset contracts</summary>
+        <pre class="border rounded p-2 mt-2" style="max-height:28rem;overflow:auto;">{{ contract_json }}</pre>
+      </details>
+      <form method="post" action="{% url 'architecture_control_reconcile' %}">
+        {% csrf_token %}
+        {% include "metadata/partials/_initial_load_scope_fields.html" %}
+        <input type="hidden" name="reconciliation_phase" value="confirm">
+        <input type="hidden" name="reconciliation_fingerprint" value="{{ review.reconciliation_fingerprint }}">
+        {% for key in selected_keys %}<input type="hidden" name="reconcile_dataset" value="{{ key }}">{% endfor %}
+        <label for="reconciliation-reason" class="form-label fw-semibold small">Operator reason / migration evidence</label>
+        <textarea id="reconciliation-reason" name="reconciliation_reason" class="form-control mb-3" rows="3" required></textarea>
+        <div class="form-check mb-3">
+          <input type="checkbox" class="form-check-input" id="reconciliation-attested" name="reconciliation_attested" value="1" required>
+          <label for="reconciliation-attested" class="form-check-label">I confirm that physical data, identities, history, views and all affected dependencies already conform to the declared contracts and that loads and metadata changes are paused.</label>
+        </div>
+        <button type="submit" class="btn btn-sm btn-danger">Confirm scoped reconciliation</button>
+        <a class="btn btn-sm btn-outline-secondary ms-1" href="{% url 'architecture_control_reconcile' %}?{{ scope_querystring }}">Change selection</a>
+      </form>
+    </div>
+  </div>
+{% elif candidate_keys %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h6">Select externally migrated datasets</h2>
+      <form method="post" action="{% url 'architecture_control_reconcile' %}">
+        {% csrf_token %}
+        {% include "metadata/partials/_initial_load_scope_fields.html" %}
+        <input type="hidden" name="reconciliation_phase" value="review">
+        {% for key in candidate_keys %}
+          <div class="form-check">
+            <input id="reconcile-dataset-{{ forloop.counter }}" class="form-check-input" type="checkbox" name="reconcile_dataset" value="{{ key }}">
+            <label class="form-check-label" for="reconcile-dataset-{{ forloop.counter }}"><code>{{ key }}</code></label>
+          </div>
+        {% endfor %}
+        <button type="submit" class="btn btn-sm btn-primary mt-3">Verify structure and review</button>
+        <a class="btn btn-sm btn-outline-secondary mt-3 ms-1" href="{% url 'architecture_control_identity_review' %}?{{ scope_querystring }}">Review identity impact</a>
+      </form>
+    </div>
+  </div>
+{% endif %}
+{% endblock %}

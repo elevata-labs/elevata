@@ -24,6 +24,12 @@ from __future__ import annotations
 
 import json
 
+from metadata.architecture.paths import (
+  ArchitectureArtifactContext,
+  resolve_architecture_approval_dir,
+  resolve_architecture_execution_dir,
+  resolve_architecture_run_plan_dir,
+)
 from metadata.architecture.state import ArchitectureState, ColumnState, DatasetState
 from metadata.architecture.store import ArchitectureStateStore
 
@@ -162,6 +168,54 @@ def test_architecture_state_store_load_file_returns_none_for_missing_file(tmp_pa
   )
 
   assert loaded is None
+
+
+def test_architecture_state_store_read_does_not_create_directory(tmp_path):
+  base_path = tmp_path / "missing" / "state"
+  store = ArchitectureStateStore(base_path)
+
+  assert store.state_file_path() == base_path / "architecture_state.json"
+  assert store.load() is None
+  assert not base_path.parent.exists()
+
+
+def test_architecture_state_store_save_creates_directory_and_lock(tmp_path):
+  base_path = tmp_path / "missing" / "state"
+  store = ArchitectureStateStore(base_path)
+  state = _state(_dataset("customer", columns=(_column("customer_id"),)))
+
+  store.save(state)
+
+  assert store.load() == state
+  assert (base_path / "architecture_state.json.lock").is_file()
+
+
+def test_architecture_state_store_update_creates_directory_and_lock(tmp_path):
+  base_path = tmp_path / "missing" / "state"
+  store = ArchitectureStateStore(base_path)
+  state = _state(_dataset("customer", columns=(_column("customer_id"),)))
+
+  def create_state(previous):
+    assert previous is None
+    return state
+
+  assert store.update(create_state) == (None, state)
+  assert store.load() == state
+  assert (base_path / "architecture_state.json.lock").is_file()
+
+
+def test_default_architecture_artifacts_are_isolated_and_scoped(isolated_architecture_artifacts):
+  root = isolated_architecture_artifacts
+  context = ArchitectureArtifactContext(profile_name="test_profile", target_system_short="test_target")
+  scope = "test_profile/test_target"
+  store = ArchitectureStateStore(context=context)
+
+  assert store.base_path == root / "state" / scope
+  assert resolve_architecture_approval_dir(context=context) == root / "approvals" / scope
+  assert resolve_architecture_execution_dir(context=context) == root / "executions" / scope
+  assert resolve_architecture_run_plan_dir(context=context) == root / "executions" / scope / "run_plans"
+  assert store.load() is None
+  assert not store.base_path.exists()
 
 
 def test_architecture_state_store_load_file_returns_none_for_invalid_json(tmp_path):

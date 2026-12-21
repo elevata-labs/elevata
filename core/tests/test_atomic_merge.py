@@ -372,13 +372,22 @@ def test_bigquery_script_snapshot_and_validation_order():
   assert plan.snapshot_sql in populate and plan.snapshot_sql in plan.merge_sql
   script = build_atomic_merge_script(dialect=dialect, plan=plan)
   assert script.startswith("BEGIN TRANSACTION;")
-  assert script.endswith("COMMIT TRANSACTION;")
+  assert script.endswith("END;")
   assert script.count("rawcore.source_data") == 1
   assert script.count("ASSERT (") == 6
   assert script.index(lock) < script.index(create) < script.index(populate)
   assert script.index(populate) < script.index("ASSERT (")
   assert script.rindex("ASSERT (") < script.index(plan.merge_sql)
-  assert script.index(plan.merge_sql) < script.index(plan.cleanup_sql)
+  assert plan.cleanup_sql == f"DROP TABLE IF EXISTS {plan.snapshot_sql}"
+  assert script.index(plan.merge_sql) < script.index("COMMIT TRANSACTION;")
+  assert script.index("COMMIT TRANSACTION;") < script.index(plan.cleanup_sql)
+  assert script.count("COMMIT TRANSACTION;") == 1
+  assert script.count(plan.cleanup_sql) == 1
+  assert script.endswith(
+    f"BEGIN\n  {plan.cleanup_sql};\n"
+    "EXCEPTION WHEN ERROR THEN\n"
+    "  SELECT @@error.message AS elevata_merge_cleanup_warning;\nEND;"
+  )
   assert "Merge source contains NULL or duplicate keys" in script
 
 
@@ -397,6 +406,36 @@ def test_bigquery_executes_one_script_and_propagates_job_failure(failure):
     assert execute_atomic_merge(dialect=dialect, engine=engine, plan=plan) is None
   client.query.assert_called_once_with(build_atomic_merge_script(dialect=dialect, plan=plan), location="EU")
   job.result.assert_called_once()
+
+
+def test_bigquery_merge_cleanup_warning_does_not_fail_committed_merge(caplog):
+  dialect = bigquery.BigQueryDialect()
+  client = Mock(project="test-project")
+  engine = dialect._bind_execution_engine(bigquery.BigQueryExecutionEngine(client))
+  plan = make_plan(dialect)
+
+  class WarningResult:
+    schema = [SimpleNamespace(name="elevata_merge_cleanup_warning")]
+    total_rows = 1
+
+    def __iter__(self):
+      return iter([("snapshot cleanup failed",)])
+
+  client.query.return_value.result.return_value = WarningResult()
+  assert execute_atomic_merge(dialect=dialect, engine=engine, plan=plan) is None
+  assert "BigQuery merge committed, but snapshot cleanup failed: snapshot cleanup failed" in caplog.text
+  client.query.assert_called_once_with(build_atomic_merge_script(dialect=dialect, plan=plan), location="EU")
+
+
+def test_bigquery_merge_delete_validation_stays_inside_transaction():
+  dialect = bigquery.BigQueryDialect()
+  plan = make_plan(dialect, delete_missing=True, source_complete=True, protected_flags=())
+  script = build_atomic_merge_script(dialect=dialect, plan=plan)
+  assert "Delete detection refused an empty source snapshot" in script
+  assert script.rindex("ASSERT (") < script.index(plan.merge_sql)
+  assert script.index(plan.merge_sql) < script.index("COMMIT TRANSACTION;")
+  assert script.index("COMMIT TRANSACTION;") < script.index("EXCEPTION WHEN ERROR THEN")
+
 
 
 def test_bigquery_script_rejects_mismatched_dialect():

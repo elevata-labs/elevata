@@ -28,7 +28,9 @@ import pyodbc
 
 import re
 import datetime
-from decimal import Decimal
+import logging
+import math
+from decimal import Decimal, localcontext
 from typing import Sequence, Dict, Any, Optional
 
 from .base import BaseExecutionEngine, SqlDialect
@@ -37,6 +39,110 @@ from metadata.ingestion.types_map import (
 )
 from metadata.materialization.logging import LOAD_RUN_LOG_REGISTRY
 from metadata.rendering.dialects.keywords.mssql import RESERVED_KEYWORDS as MSSQL_RESERVED_KEYWORDS
+
+
+_logger = logging.getLogger(__name__)
+_FAST_DECIMAL_TEXT_SIZE = 128
+_FAST_DECIMAL_PRECISION = 50
+_FAST_TYPES = frozenset((STRING, INTEGER, BIGINT, DECIMAL, FLOAT, BOOLEAN,
+                         DATE, TIME, TIMESTAMP, BINARY, UUID, JSON))
+_FAST_INT_MIN = -(2 ** 63)
+_FAST_INT_MAX = 2 ** 63 - 1
+
+
+def _supports_fast_batch(conn) -> bool:
+  """Only use ODBC parameter arrays with supported Microsoft drivers."""
+  try:
+    driver = conn.getinfo(pyodbc.SQL_DRIVER_NAME)
+  except pyodbc.Error:
+    return False
+  if not isinstance(driver, str):
+    return False
+  # The driver reports a DLL/shared-library name, not the DSN display name.
+  name = driver.replace("\\", "/").rsplit("/", 1)[-1].lower()
+  return re.match(r"^(?:lib)?msodbcsql[.-]?(?:17|18)(?:[.-]|$)", name) is not None
+
+
+def _fast_decimal_text(value: Decimal) -> str | None:
+  """Lossless bounded fixed-point text; never round or expand huge exponents."""
+  if not value.is_finite():
+    return None
+  sign, digits, exponent = value.as_tuple()
+  if exponent >= 0:
+    length = sign + len(digits) + exponent
+  else:
+    length = sign + max(len(digits) + 1, 2 - exponent)
+  if length > _FAST_DECIMAL_TEXT_SIZE:
+    return None
+  return format(value, "f")
+
+
+def _prepare_fast_batch(batch, rows):
+  """Qualify canonical inputs and prepare DECIMAL parameters before any DML.
+
+  SQL Server owns numeric conversion, rounding and overflow. Bind Decimal
+  values as fixed-point Unicode text to avoid driver numeric normalization
+  and target-scale limitations of the fast array binder. Other implicit
+  conversions remain with the established parameter path.
+  """
+  if any(len(row) != len(batch.column_names) for row in rows):
+    raise ValueError("Row width does not match native batch column contract.")
+  types = tuple((kind or "").upper() for kind in batch.column_types)
+  if any(kind not in _FAST_TYPES for kind in types):
+    return None
+
+  decimal_columns = tuple(i for i, kind in enumerate(types) if kind == DECIMAL)
+  prepared = []
+  for row in rows:
+    values = list(row) if decimal_columns else None
+    for i, (canonical, value) in enumerate(zip(types, row, strict=True)):
+      if value is None:
+        continue
+      kind = type(value)
+      if canonical == DECIMAL:
+        if kind is Decimal:
+          text = _fast_decimal_text(value)
+          if text is None:
+            return None
+          values[i] = text
+        elif kind is str:
+          # Preserve the source's text and avoid truncation of the bound
+          # Unicode parameter, whose capacity is measured in UTF-16 units.
+          if len(value) > _FAST_DECIMAL_TEXT_SIZE or "\x00" in value:
+            return None
+          try:
+            if len(value.encode("utf-16-le")) > 2 * _FAST_DECIMAL_TEXT_SIZE:
+              return None
+          except UnicodeError:
+            return None
+        elif kind is int and _FAST_INT_MIN <= value <= _FAST_INT_MAX:
+          values[i] = str(value)
+        else:
+          # In particular, arbitrary float-to-DECIMAL conversions must not
+          # acquire an intermediate string representation in the driver.
+          return None
+      elif canonical in (STRING, JSON, UUID) and kind is str:
+        pass
+      elif canonical in (INTEGER, BIGINT) and kind is int and _FAST_INT_MIN <= value <= _FAST_INT_MAX:
+        pass
+      elif canonical == FLOAT and kind is float and math.isfinite(value):
+        pass
+      elif canonical == BOOLEAN and kind is bool:
+        pass
+      elif canonical == DATE and kind is datetime.date:
+        pass
+      elif canonical == TIME and kind is datetime.time and value.tzinfo is None:
+        pass
+      elif canonical == TIMESTAMP and kind is datetime.datetime:
+        pass
+      elif canonical == BINARY and kind is bytes:
+        pass
+      else:
+        return None
+    if decimal_columns:
+      prepared.append(tuple(values))
+
+  return (prepared if decimal_columns else rows), decimal_columns
 
 
 class MssqlExecutionEngine(BaseExecutionEngine):
@@ -112,6 +218,57 @@ class MssqlExecutionEngine(BaseExecutionEngine):
     finally:
       conn.close()
 
+
+  def insert_batch(self, batch, rows) -> int | None:
+    """Insert a qualified RAW batch with native ODBC parameter arrays.
+
+    One connection and transaction per batch, as in the parameter writer.
+    Fallback is selected before DML; an execution or commit failure is never
+    retried through another writer.
+    """
+    if not rows:
+      return 0
+    qualified = _prepare_fast_batch(batch, rows)
+    if qualified is None:
+      _logger.debug("MSSQL parameter batch (input): %s.%s", batch.schema_name, batch.table_name)
+      return self.execute_many(batch.parameterized_sql, rows)
+
+    prepared, decimal_columns = qualified
+    conn = pyodbc.connect(self.conn_str, autocommit=False)
+    cursor = None
+    try:
+      cursor = conn.cursor()
+      if _supports_fast_batch(conn):
+        _logger.debug("MSSQL fast parameter batch: %s.%s", batch.schema_name, batch.table_name)
+        cursor.fast_executemany = True
+        if decimal_columns:
+          cursor.setinputsizes([
+            (pyodbc.SQL_WVARCHAR, _FAST_DECIMAL_TEXT_SIZE, 0) if i in decimal_columns else None
+            for i in range(len(batch.column_names))
+          ])
+        with localcontext() as ctx:
+          ctx.prec = max(ctx.prec, _FAST_DECIMAL_PRECISION)
+          cursor.executemany(batch.parameterized_sql, prepared)
+      else:
+        _logger.debug("MSSQL parameter batch (driver): %s.%s", batch.schema_name, batch.table_name)
+        cursor.executemany(batch.parameterized_sql, rows)
+      conn.commit()
+      try:
+        count = cursor.rowcount
+      except Exception:
+        return None
+      return count if isinstance(count, int) and count >= 0 else None
+    except BaseException:
+      with suppress(Exception):
+        conn.rollback()
+      raise
+    finally:
+      if cursor is not None:
+        with suppress(Exception):
+          cursor.close()
+      with suppress(Exception):
+        conn.close()
+
   def execute_scalar(self, sql: str):
     """
     Execute a SELECT returning a single value (first column of first row).
@@ -165,6 +322,7 @@ class MssqlDialect(SqlDialect):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "mssql"
+  RAW_COVERAGE_COUNT_FUNCTION = "COUNT_BIG"
 
   @classmethod
   def tmdl_binding(cls):

@@ -23,6 +23,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from threading import Lock
 from datetime import date, datetime
 from decimal import Decimal
@@ -144,6 +146,7 @@ class DatabricksExecutionEngine(BaseExecutionEngine):
     self._connection = None
     self._cursor = None
     self._catalog_applied = False
+    self._staging_dir = None
      
      
   supports_native_merge = True
@@ -175,19 +178,31 @@ class DatabricksExecutionEngine(BaseExecutionEngine):
   def _ensure_cursor(self):
     if self._connection is None or self._cursor is None:
       dbsql = self._load_connector()
-      self._connection = dbsql.connect(
-        server_hostname=self.server_hostname,
-        http_path=self.http_path,
-        access_token=self.access_token,
-      )
-      self._cursor = self._connection.cursor()
-      self._catalog_applied = False
+      # Only this private directory may be accessed by connector PUT/GET.
+      self._staging_dir = TemporaryDirectory(prefix="elevata-db-raw-")
+      try:
+        self._connection = dbsql.connect(
+          server_hostname=self.server_hostname,
+          http_path=self.http_path,
+          access_token=self.access_token,
+          use_inline_params=False,
+          staging_allowed_local_path=str(Path(self._staging_dir.name).resolve()),
+        )
+        self._cursor = self._connection.cursor()
+        self._catalog_applied = False
+      except BaseException:
+        self.close()
+        raise
 
-    # Unity Catalog: ensure correct catalog context once per connection.
-    # Do NOT set schema here; elevata switches schemas constantly.
+    # Unity Catalog context is explicit and quoted; never change the schema.
     if self.catalog and not self._catalog_applied:
-      self._cursor.execute(f"USE CATALOG {self.catalog}")
-      self._catalog_applied = True
+      try:
+        catalog = DatabricksDialect().quote_ident(self.catalog)
+        self._cursor.execute(f"USE CATALOG {catalog}")
+        self._catalog_applied = True
+      except BaseException:
+        self.close()
+        raise
 
     return self._cursor
 
@@ -214,6 +229,14 @@ class DatabricksExecutionEngine(BaseExecutionEngine):
     if connection is not None:
       try:
         connection.close()
+      except Exception:
+        pass
+
+    staging = self._staging_dir
+    self._staging_dir = None
+    if staging is not None:
+      try:
+        staging.cleanup()
       except Exception:
         pass
 
@@ -351,62 +374,47 @@ class DatabricksExecutionEngine(BaseExecutionEngine):
 
 
   def execute_many(self, sql: str, params_seq) -> int | None:
-    # ------------------------------------------------------------------
-    # Databricks optimization:
-    # The SQL connector's executemany() often results in one INSERT per row.
-    # Rewrite INSERT ... VALUES (<row>) into INSERT ... VALUES (<row>),(<row>)...
-    # ------------------------------------------------------------------
-    params_seq = list(params_seq or [])
-    if params_seq:
-      try:
-        lower_sql = sql.lower()
-        if lower_sql.lstrip().startswith("insert") and " values " in lower_sql:
-          values_idx = lower_sql.index(" values ")
-          prefix = sql[: values_idx + len(" values ")]
+    """Native DB-API binding for non-optimized callers; never inline values.
 
-          # Everything after VALUES should be a single row template, usually "(?, ?, ...);"
-          template = sql[values_idx + len(" values "):].strip()
-
-          # If the template already contains multiple rows, skip rewrite.
-          # (e.g. "VALUES (...), (...)" or similar)
-          if "),(" in template.replace(" ", "") or "),(" in template:
-            raise RuntimeError("Skip multi-row rewrite: already multi-row VALUES.")
-
-          had_semicolon = template.endswith(";")
-          template = template.rstrip().rstrip(";").rstrip()
-
-          # Expect "(...)" after stripping.
-          if not (template.startswith("(") and template.endswith(")")):
-            raise RuntimeError("Skip multi-row rewrite: VALUES template not a single tuple.")
-
-          multi_values = ", ".join([template] * len(params_seq))
-          sql = f"{prefix}{multi_values}"
-          if had_semicolon:
-            sql = sql + ";"
-
-          # Flatten params: [(1,2),(3,4)] -> [1,2,3,4]
-          flat_params = []
-          for row in params_seq:
-            flat_params.extend(list(row))
-          params_seq = [flat_params]
-      except Exception:
-        # Fallback to default behavior if rewrite fails for any reason.
-        pass
-
-    cur = self._ensure_cursor()
+    Only the structured RAW contract is eligible for the bulk transport.
+    Generic parameterized statements are executed individually to avoid
+    exceeding native marker/request limits or rewriting arbitrary SQL.
+    """
+    rows = iter(params_seq if params_seq is not None else ())
+    total = 0
+    known_count = True
     sql = self._sanitize_sql(sql)
     try:
-      if len(params_seq) == 1:
-        cur.execute(sql, params_seq[0])
-      else:
-        cur.executemany(sql, params_seq)
-      try:
-        return cur.rowcount
-      except Exception:
-        return None
+      for row in rows:
+        cur = self._ensure_cursor()
+        cur.execute(sql, list(row))
+        count = getattr(cur, "rowcount", None)
+        if isinstance(count, int) and count >= 0:
+          total += count
+        else:
+          known_count = False
+      return total if known_count else None
     except Exception:
       self.close()
       raise
+
+  def execute_bound(self, sql: str, params):
+    """Single natively bound statement without a retry or literal fallback."""
+    try:
+      self._ensure_cursor().execute(sql, list(params))
+    except BaseException:
+      self.close()
+      raise
+
+  def insert_batch(self, batch, rows):
+    if not rows:
+      return 0
+    from .databricks_raw import insert_raw_batches
+    return sum(insert_raw_batches(self, batch, [rows], allow_parquet=False))
+
+  def insert_batches(self, batch, chunks):
+    from .databricks_raw import insert_raw_batches
+    yield from insert_raw_batches(self, batch, chunks, allow_parquet=True)
 
 
   def fetch_all(self, sql: str) -> list[tuple]:
@@ -436,6 +444,12 @@ class DatabricksDialect(SqlDialect):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "databricks"
+
+  # Generated Calendar inserts use dialect-rendered literals, not RAW
+  # connector parameter batches. Bound statement size as well as row count.
+  CALENDAR_INSERT_BATCH_SIZE = 1000
+  CALENDAR_INSERT_MAX_ROWS = 1000
+  CALENDAR_INSERT_MAX_SQL_BYTES = 512 * 1024
 
   @classmethod
   def tmdl_binding(cls):
@@ -927,8 +941,8 @@ class DatabricksDialect(SqlDialect):
     """.strip()
 
   def param_placeholder(self) -> str:
-    # Databricks connector uses Python DB-API paramstyle; keep consistent with %s.
-    return "%s"
+    # Official Databricks connector native positional parameters.
+    return "?"
 
   # ---------------------------------------------------------------------------
   # 6. Expression / Select renderer

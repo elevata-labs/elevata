@@ -12,6 +12,89 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Keep a C
 
 ---
 
+## [4.1.0] - 2026-12-21
+
+**Native Performance. Driven by Architecture.**
+
+This release extends native execution to the movement of data itself and introduces controlled, on-demand full processing and identity reconstruction. Physical execution is optimized for each platform while the canonical metadata, lineage, identity and approval contracts remain authoritative.
+
+### ✨ Added
+
+#### Native RAW ingestion
+
+- A shared, typed native batch contract for relational and file/API RAW ingestion, with ordered target columns, bounded input batches and dialect-owned transport selection.  
+- DuckDB: typed Apache Arrow tables, temporary relation registration and set-based INSERT SELECT, with transactional writes per qualified batch.  
+- PostgreSQL: native psycopg2 COPY with bounded CSV serialization, explicit NULL handling and type-aware value representation.  
+- SQL Server: qualified Microsoft ODBC parameter arrays; exact DECIMAL values are transported as bounded Unicode parameters so the database retains ownership of conversion, rounding and overflow.  
+- BigQuery: adaptive selection between streaming inserts and typed Parquet load jobs for relational RAW ingestion, with bounded lookahead, explicit physical schemas, local file rotation, distinct job identities and verified output row counts.  
+- Databricks: bounded, natively bound JSON with explicit physical casts, and adaptive typed Parquet ingestion through uniquely owned Unity Catalog managed volumes and COPY INTO. Native DB-API binding remains available for unqualified physical contracts.  
+- Transport qualification before inserting landing data; unsupported formats or capabilities use the established or qualified alternative only where safe. Failed or uncertain writes are not replayed through another transport. Native batch commits do not imply whole-landing atomicity.  
+
+#### Controlled Initial Load and Identity Rebuild
+
+- On-demand **Initial Load** in Architecture Control for eligible incremental source and Bizcore datasets within the selected execution scope. Choose full processing once without modifying the configured incremental policies; subsequent runs return to normal processing.  
+- Full extraction for qualified selected sources while retaining static source filters; full reconstruction of affected incremental targets, with source and retained-input coverage checks, dependency-aware planning and Target-only Execution support.  
+- **Preserve History** by default. Optional, individually reviewed and explicitly confirmed destructive history resets, executed after successful reconstruction of the corresponding current data. Existing historization semantics remain unchanged.  
+- **Review identity changes** for incompatible recorded identity contracts, including affected roots, downstream consumers and history impact. Supported Identity Rebuilds execute only the affected scope, required prerequisites and mandatory history companions, not unrelated datasets.  
+- Explicit separation between rebuilding data and administratively reconciling an independently migrated and verified installation. No automatic reconstruction of incompatible historical identities, implicit history reset or general approval bypass.  
+- Revalidation of reviewed rebuild requests before execution, scope-bound execution evidence and confirmed history actions in Architecture Execution Records. Unrelated applied and semantic contracts remain protected and pending changes remain reviewable.  
+
+### 🔄 Improved
+
+- Dialect-specific Calendar INSERT batching on BigQuery and Databricks: up to 1,000 generated rows per statement, with additional splitting against a conservative rendered SQL byte budget. Calendar range, validation and retention semantics are unchanged.  
+- Architecture Control performance: batched metadata retrieval for state snapshots, reuse of current state within the operation, and phase timings and query counts without logging SQL text or parameter values.  
+- Lazy creation of applied-state directories and isolated temporary runtime artifact paths for regression tests, keeping test states, approvals, execution records and scheduler plans separate from real runtime evidence.  
+- Modernized Python backend dependencies. BigQuery uses the maintained `sqlalchemy-bigquery` dialect for SQLAlchemy-based access and retains its separate native client. Databricks uses the official `databricks-sqlalchemy` dialect and SQL connector 4.x with native parameter binding.  
+- Updated Airflow example to Airflow 3.4.1 and Python 3.14, with separate Airflow and elevata Python environments, refreshed OS CA certificates, explicit pip/certifi constraints for the eMudhra/emSign CA incident and dependency checks during build and startup.  
+- Updated installation guidance, third-party notices and architecture documentation for native transport, controlled rebuilding and operational safety boundaries. The base requirements explicitly include `openpyxl` for Excel ingestion.  
+
+### 🐛 Fixed
+
+- Canonical query-derived result-type inference for WINDOW functions and shared aggregate semantics, including navigation functions, integer COUNT, widened SUM and fractional AVG; aligned physical SQL rendering with the declared inferred contracts.  
+- BigQuery initial managed-target discovery distinguishes verified missing relations from inaccessible or otherwise unverified relations. Streaming insert handling qualifies the target project and accounts for initial table visibility without treating unrelated failures as evidence of absence.  
+- BigQuery table creation and recreation preserve required-column nullability, including external RAW technical columns; external landing verification is not weakened to accept an incompatible schema.  
+- BigQuery transactional Bizcore merge keeps the populated temporary snapshot until COMMIT. Post-commit cleanup is best effort and its diagnostic is separate from transaction success or failure.  
+- Databricks native parameter execution avoids oversized combined parameter lists; generic/non-qualified statements retain individual native binding. Legacy connection secrets and catalog-path URLs are normalized for the maintained dialect.  
+- PostgreSQL default SQLAlchemy driver selection is explicit for psycopg2; intentionally configured alternative driver URLs remain unchanged.  
+
+### 📈 Measured performance
+
+Selected development measurements from December 19–21, 2026. Each row describes its own workload and timing boundary; these are not cross-platform rankings or general speed guarantees.
+
+| Platform | Measured workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| DuckDB | Relational RAW ingestion, six sources / 90,371 rows | 313.484 s | 4.328 s | 72.4× |
+| DuckDB | All-datasets follow-up load, 60 datasets | 330.396 s | 22.452 s | 14.7× |
+| DuckDB | Initial architecture deployment, 60 datasets | 360.081 s | 39.976 s | 9.0× |
+| PostgreSQL | Isolated COPY validation, 20,000 rows into ordinary logged tables | 6.943 s | 0.248 s | 28.0× |
+| SQL Server | Relational RAW ingestion, six sources / 90,362 rows | 48.212 s | 7.676 s | 6.3× |
+| BigQuery | Generated Calendar initialization, three Calendar tables / 7,305 rows | 326.939 s | 38.511 s | 8.5× |
+| Databricks | Generated Calendar initialization, three Calendar tables / 7,305 rows | 131.735 s | 23.629 s | 5.6× |
+
+Calendar measurements sum per-dataset execution durations, not total pipeline wall time. SQL Server relational timing excludes a separately observed HTTP-file retrieval delay; the complete run did not show the same improvement. See the release notes for additional isolated transport measurements and their boundaries.
+
+### 🧪 Validation
+
+- Full regression suites passed throughout integration of the runtime, dependency and orchestration changes.  
+- Representative native transport probes exercised type/value preservation, qualified fallback, rejected writes and recovery. Actual transaction and cleanup guarantees remain platform-specific.  
+- Successful controlled initial and follow-up processing on DuckDB, PostgreSQL, SQL Server, BigQuery and Databricks in the development targets; selected comparisons and timings are documented separately. External RAW data population remains external, and normal reuse/skip decisions are retained.  
+- On-demand Initial Load, History Preserve/Reset, return to configured incremental processing, Target-only Bizcore full processing and the scoped Identity Rebuild were exercised on DuckDB. PostgreSQL also exercised the identity-repair workflow. This is representative workflow validation, not an exhaustive cross-platform matrix.  
+- BigQuery RAW value digest matched for 29,966 rows at the same extraction cutoff, excluding run-specific technical columns; Parquet job execution and Calendar batching were verified. Databricks native transport probes and qualified managed-volume staging/cleanup passed.  
+- The rebuilt Airflow example successfully executed full and Partial Load DAGs against SQL Server, including manifest checks, immutable Run Plan execution and finalization. Airflow verification was representative rather than repeated against every target.  
+- Fabric Warehouse and Snowflake did not receive new native live verification in this release. Existing native consumer coverage and Fabric Preview status are unchanged. No general frozen-source, legacy-versus-native warehouse equivalence or whole-dataset transaction guarantee is implied by these tests.  
+
+### ⬆️ Upgrade from 4.0.1
+
+1. Finish active loads and scheduler finalizations; back up the metadata database, runtime configuration, applied Architecture States and relevant warehouse data. Review existing target contracts separately.  
+2. Install the updated base and applicable backend requirements in the intended environment. Remove legacy `pybigquery` and/or `sqlalchemy-databricks` packages if installed, before installing the replacement dialects from `requirements/bigquery.txt` and `requirements/databricks.txt`. Run `python -m pip check`. See [Source Backends](docs/source_backends.md) and [Target Backends](docs/target_backends.md) for configuration and staging permissions.  
+3. No new Django migration is included. Check the metadata environment with `python core/manage.py check`, `python core/manage.py makemigrations --check --dry-run` and `python core/manage.py migrate --plan`. Earlier pending migrations remain subject to the normal upgrade procedure.  
+4. Review Architecture Control for any corrected derived-column contracts or incompatible physical structures. Resolve them through supported synchronization, controlled execution or explicitly verified migration and reconciliation; do not delete the baseline or reset history solely because of the version upgrade.  
+5. For the Airflow example, rebuild with `docker compose build --pull --no-cache` as described in [the example documentation](https://github.com/elevata-labs/elevata/blob/main/examples/airflow/README.md), regenerate the manifest where applicable and create fresh execution plans with the intended runtime version.  
+
+No blanket warehouse reset or full data reload is required by 4.1.0. Full reconstruction and destructive History Reset remain explicit reviewed operational decisions.
+
+---
+
 ## [4.0.1] - 2026-12-18
 
 **Native Metric Presentation.**

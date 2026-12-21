@@ -380,6 +380,23 @@ Contact: <https://github.com/elevata-labs/elevata>.
           {% endif %}
         {% endfor %}
 
+        {% if identity_repair_available and perms.metadata.change_targetdataset %}
+          <div class="alert alert-warning small mt-3 mb-0">
+            <div class="fw-semibold">Identity or stored contract change requires resolution</div>
+            <div class="mb-2">Review the affected datasets before proceeding. Reconciliation is only for a migration already completed and verified outside elevata.</div>
+            <div class="d-flex flex-wrap gap-2">
+              <a class="btn btn-sm btn-outline-primary" href="{% url 'architecture_control_identity_review' %}?{{ scope_querystring }}">
+                <i class="bi bi-diagram-3"></i> Review identity changes
+              </a>
+              {% if request.user.is_superuser %}
+                <a class="btn btn-sm btn-outline-primary" href="{% url 'architecture_control_reconcile' %}?{{ scope_querystring }}">
+                  <i class="bi bi-shield-check"></i> Reconcile migrated datasets…
+                </a>
+              {% endif %}
+            </div>
+          </div>
+        {% endif %}
+
         <div class="d-flex justify-content-end mt-3">
           <button
             class="btn btn-sm btn-outline-secondary"
@@ -986,6 +1003,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
               Execute controlled load
             </button>
 
+            {% if initial_load_available %}
+              <a class="btn btn-sm btn-outline-primary ms-1"
+                 href="{% url 'architecture_control_initial_load' %}?{{ scope_querystring }}">
+                <i class="bi bi-arrow-repeat"></i> Initial Load…
+              </a>
+            {% endif %}
             <span class="small text-muted ms-2">
               The load scope is derived from the selected Architecture Control scope.
             </span>
@@ -1155,7 +1178,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
                       <span class="badge text-bg-secondary">{{ record.status }}</span>
                     {% endif %}
                   </td>
-                  <td><code>{{ record.scope_key }}</code></td>
+                  <td>{% if "Identity Rebuild" in record.scope_label %}{{ record.scope_label }}{% else %}<code>{{ record.scope_key }}</code>{% endif %}</td>
                   <td><code>{{ record.dependency_mode }}</code></td>
                   <td><code>{{ record.duration_label }}</code></td>
                   <td>

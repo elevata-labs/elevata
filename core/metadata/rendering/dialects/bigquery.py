@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import os
 import json
+import base64
+import logging
 import time
 from typing import Any, Sequence
 from datetime import date, datetime, time as dt_time, timezone
@@ -47,13 +49,16 @@ from metadata.materialization.logging import LOAD_RUN_LOG_REGISTRY
 from metadata.rendering.dialects.keywords.bigquery import RESERVED_KEYWORDS as BIGQUERY_RESERVED_KEYWORDS
 
 
+logger = logging.getLogger(__name__)
+_MERGE_CLEANUP_WARNING_COLUMN = "elevata_merge_cleanup_warning"
+
+
 class BigQueryExecutionEngine:
   """
-  Minimal execution adapter for BigQuery.
+  Native execution adapter for BigQuery.
 
-  Exposes:
-    - execute(sql: str) -> rows_affected | None
-    - execute_many(insert_sql: str, params: list[tuple]) -> int
+  Supports query jobs, streaming inserts and grouped Parquet load jobs
+  for qualified relational RAW datasets.
   """
 
   supports_scripted_merge = True
@@ -67,6 +72,21 @@ class BigQueryExecutionEngine:
   def execute(self, sql: str) -> int | None:
     job = self.client.query(sql, location=self.location)
     result = job.result()
+
+    # A merge cleanup error occurs after COMMIT and must not turn a committed
+    # merge into a failed load. The script handles the error and returns a
+    # diagnostic as its final result; report it on a best-effort basis.
+    if f"AS {_MERGE_CLEANUP_WARNING_COLUMN}" in sql:
+      try:
+        schema = getattr(result, "schema", None)
+        if isinstance(schema, (list, tuple)) and len(schema) == 1 and (
+          schema[0].name == _MERGE_CLEANUP_WARNING_COLUMN
+        ):
+          row = next(iter(result), None)
+          if row is not None:
+            logger.warning("BigQuery merge committed, but snapshot cleanup failed: %s", row[0])
+      except Exception:
+        logger.warning("Could not read the BigQuery merge cleanup diagnostic.", exc_info=True)
 
     # BigQuery often does not provide an affected-row count consistently.
     try:
@@ -94,6 +114,11 @@ class BigQueryExecutionEngine:
     if isinstance(v, Decimal):
       # Keep precision as string for NUMERIC
       return str(v)
+
+    if isinstance(v, (bytes, bytearray, memoryview)):
+      # The JSON streaming API expects base64 text for physical BYTES.
+      # Do not decode arbitrary binary as Unicode or stringify Python bytes.
+      return base64.b64encode(bytes(v)).decode("ascii")
 
     return v
 
@@ -128,6 +153,11 @@ class BigQueryExecutionEngine:
 
     # Anything else is invalid
     raise ValueError(f"Invalid BigQuery table_id: {tid!r}")
+
+  def insert_batches(self, batch, chunks):
+    """Select one native transport for a complete relational RAW load."""
+    from .bigquery_raw import insert_relational_batches
+    yield from insert_relational_batches(self, batch, chunks)
 
   def execute_many(self, insert_sql: str, params: list[tuple]) -> int:
     """
@@ -235,20 +265,8 @@ class BigQueryExecutionEngine:
 
 class BigQueryDialect(SqlDialect):
   """
-  BigQuery SQL dialect.
-
-  Scope:
-    - schema (dataset) creation
-    - table creation
-    - truncate
-    - SQL execution
-    - optional load_run_log insert
-
-  Explicitly out of scope for v0.7.0:
-    - native RAW ingestion
-    - MERGE / UPSERT optimizations
-    - parameter binding
-    - project-qualified identifiers beyond basic support
+  BigQuery SQL dialect with native query execution, scripted atomic merge,
+  dataset/table provisioning, physical contract discovery and RAW ingestion.
   """
 
   # ---------------------------------------------------------------------------
@@ -256,6 +274,12 @@ class BigQueryDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "bigquery"
   RESERVED_KEYWORDS = BIGQUERY_RESERVED_KEYWORDS
+
+  # Each INSERT is a separate BigQuery query job. Larger batches reduce job
+  # overhead; keep the rendered SQL well below the 1 MB unresolved query limit.
+  CALENDAR_INSERT_BATCH_SIZE = 1000
+  CALENDAR_INSERT_MAX_ROWS = 1000
+  CALENDAR_INSERT_MAX_SQL_BYTES = 512 * 1024
 
   @property
   def supports_merge(self) -> bool:
@@ -423,20 +447,13 @@ class BigQueryDialect(SqlDialect):
     table: str,
     columns: list[dict[str, object]],
   ) -> str:
-    """
-    BigQuery does not accept "NULL"/"NOT NULL" tokens in column definitions
-    the same way ANSI dialects do. We therefore omit nullability markers.
-    """
-    target = self.render_table_identifier(schema, table)
-    col_defs: list[str] = []
-    for c in columns:
-      name = self.render_identifier(str(c["name"]))
-      ctype = str(c["type"])
-      # omit NULL/NOT NULL
-      col_defs.append(f"{name} {ctype}")
-    cols_sql = ",\n  ".join(col_defs)
-    return f"CREATE TABLE IF NOT EXISTS {target} (\n  {cols_sql}\n)"
-  
+    """Honor the same column nullability contract on initial creation and rebuild."""
+    return self.render_create_table_from_columns(
+      schema=schema,
+      table=table,
+      columns=columns,
+    )
+
 
   def render_create_table_from_columns(
     self,
@@ -647,18 +664,31 @@ class BigQueryDialect(SqlDialect):
     lock = f"DELETE FROM {target_sql} WHERE FALSE"
     create = f"CREATE TEMP TABLE {snapshot} AS SELECT {target_cols} FROM {target_sql} WHERE FALSE"
     populate = f"INSERT INTO {snapshot} ({projected})\n{source_select_sql}"
-    return snapshot, (lock, create, populate), f"DROP TABLE {snapshot}"
+    return snapshot, (lock, create, populate), f"DROP TABLE IF EXISTS {snapshot}"
 
   def render_atomic_merge_script(
     self, *, setup_sql: tuple[str, ...], validation_checks: tuple[tuple[str, str], ...],
     merge_sql: str, cleanup_sql: str,
   ) -> str:
-    """Run all checks and DML in one query; errors roll back the transaction."""
+    """Keep the populated snapshot until commit, then clean it up best-effort."""
     statements = ["BEGIN TRANSACTION", *setup_sql]
     for sql, message in validation_checks:
       diagnostic = json.dumps(message, ensure_ascii=False)
       statements.append(f"ASSERT (\n{sql.strip().rstrip(';')}\n) = 0 AS {diagnostic}")
-    statements.extend((merge_sql, cleanup_sql, "COMMIT TRANSACTION"))
+    # The INSERT into the temporary snapshot is part of the transaction's
+    # write set. Dropping that table before COMMIT can make BigQuery fail the
+    # commit even when every assertion and the MERGE itself succeeded.
+    statements.extend((merge_sql, "COMMIT TRANSACTION"))
+    # Cleanup is deliberately outside the transaction and its exception
+    # handler cannot catch validation, DML or commit failures. If DROP fails,
+    # BigQuery expires the query-local temporary table automatically.
+    statements.append(
+      "BEGIN\n"
+      f"  {cleanup_sql.strip().rstrip(';')};\n"
+      "EXCEPTION WHEN ERROR THEN\n"
+      f"  SELECT @@error.message AS {_MERGE_CLEANUP_WARNING_COLUMN};\n"
+      "END"
+    )
     return "\n\n".join(sql.strip().rstrip(";") + ";" for sql in statements)
 
   def render_merge_statement(
@@ -992,24 +1022,14 @@ class BigQueryDialect(SqlDialect):
     # BigQuery API introspection is more reliable than INFORMATION_SCHEMA.
     client = getattr(exec_engine, "client", None) if exec_engine is not None else None
     if client is None:
-      # Fallback: if someone wires SQLAlchemy for BQ introspection, allow default.
-      return SqlDialect.introspect_table(
-        self,
-        schema_name=schema_name,
-        table_name=table_name,
-        introspection_engine=introspection_engine,
-        exec_engine=exec_engine,
-        debug_plan=debug_plan,
-      )
+      # The generic SQLAlchemy fallback can collapse reflection errors into
+      # absence. BigQuery physical discovery requires authoritative API evidence.
+      raise RuntimeError("BigQuery physical introspection requires a native client.")
 
     ds = (schema_name or "").strip()
     tbl = (table_name or "").strip()
     if not ds or not tbl:
-      return {
-        "table_exists": False,
-        "physical_table": table_name,
-        "actual_cols_by_norm_name": {},
-      }
+      raise ValueError("BigQuery physical introspection requires a dataset and table name.")
 
     pid = (
       getattr(exec_engine, "project_id", None)
@@ -1018,16 +1038,18 @@ class BigQueryDialect(SqlDialect):
       or os.getenv("GCLOUD_PROJECT")
     )
     if not pid:
-      return {
-        "table_exists": False,
-        "physical_table": table_name,
-        "actual_cols_by_norm_name": {},
-      }
+      raise RuntimeError("BigQuery physical introspection requires a project.")
 
     table_ref = f"{pid}.{ds}.{tbl}"
     try:
       t = client.get_table(table_ref)
-    except Exception:
+    except Exception as exc:
+      # Only a native NotFound is evidence of absence. Authentication,
+      # permission, quota and transport failures leave existence unverified.
+      # Propagate them so Architecture Control cannot certify an empty target.
+      not_found = globals().get("NotFound")
+      if not_found is None or not isinstance(exc, not_found):
+        raise
       return {
         "table_exists": False,
         "physical_table": table_name,

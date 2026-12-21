@@ -5,8 +5,9 @@ This document describes the **supported target systems** for elevata execution (
 Execution means:
 
 - SQL is rendered by elevata  
-- SQL is **executed inside the target system**  
-- Schemas, tables, and run logs are auto-provisioned (idempotent)
+- Modeled SQL transformations are **executed inside the target system**  
+- Native RAW acquisition selects target-specific transport capabilities  
+- Schemas, tables, and run logs are auto-provisioned where applicable
 
 ---
 
@@ -16,7 +17,7 @@ BigQuery is supported as a **fully executable SQL-based target backend**.
 
 Schemas are mapped to BigQuery datasets. Tables and execution metadata are provisioned automatically if they do not exist.
 
-Execution is performed via BigQuery query jobs using standard SQL.
+Modeled SQL execution uses BigQuery query jobs. Native relational RAW acquisition uses streaming inserts or Parquet load jobs, depending on the qualified input and physical target contract. See [Load SQL Architecture](load_sql_architecture.md).
 
 ### 🧩 System prerequisites
 
@@ -44,13 +45,17 @@ Must match dataset location; meta/raw/... will be created in this location
 pip install -r requirements/bigquery.txt
 ```
 
+For SQLAlchemy-based discovery, use the maintained `sqlalchemy-bigquery` dialect. If updating an environment containing legacy `pybigquery`, remove the old package as described in [Source Backends](source_backends.md). Native target execution uses `google-cloud-bigquery`; the optional BigQuery Storage client is not required for native Parquet load jobs.
+
 ### 🧩 Target configuration
 
-The target system may optionally define a project identifier. If omitted, elevata falls back to the default project from the active BigQuery client credentials.
+Native target execution resolves the project from the configured system project identifier or `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT`. Set the intended project explicitly; execution fails if the project is missing.
 
 Internally, elevata always qualifies BigQuery table identifiers as `project.dataset.table` when required (e.g. for streaming inserts), to avoid ambiguous or cross-project resolution errors.
 
 Schemas correspond to BigQuery datasets.
+
+Qualified Parquet acquisition uploads local temporary files directly as load jobs into existing RAW tables; no separate Cloud Storage bucket is required by this path. Allow sufficient temporary disk space and the required target table and job permissions. Execution metadata logging remains a separate write path.
 
 Execution metadata tables (e.g. `meta.load_run_log`, `meta.load_run_snapshot`) are written using BigQuery streaming inserts.
 
@@ -96,7 +101,7 @@ Example (generic format):
 
 ```json
 {
-  "dialect": "databricks+connector",
+  "dialect": "databricks",
   "host": "adb-xxxx.azuredatabricks.net",
   "database": "dbdwh",
   "password": "dapiXXXXXXXX",
@@ -130,13 +135,13 @@ Within the generic elevata configuration model, these map to:
 - `password` → Personal Access Token  
 - `extra.http_path` → SQL Warehouse HTTP path
 
-If you don't provide the catalog, the default catalog will be used to create your warehouse.
+If no catalog is configured, ordinary SQL objects are resolved in the session catalog. Configure the intended Unity Catalog explicitly to enable qualified managed-volume staging for native Parquet RAW ingestion. elevata does not create the SQL Warehouse.
 
 Example (env secret as JSON payload):
 
 ```bash
 SEC_DEV_CONN_DATABRICKS_DBDWH={
-  "dialect":"databricks+connector",
+  "dialect":"databricks",
   "host":"adb-xxxx.azuredatabricks.net",
   "database":"dbdwh",
   "password":"dapiXXXX",
@@ -163,7 +168,17 @@ before executing DDL/DML statements.
 
 #### 🔎 SQLAlchemy engine (materialization/introspection)
 
-Some execution paths (e.g. materialization planning / introspection) require a SQLAlchemy engine. In that case the resolved DB secret must also provide a `dialect` identifier that allows building a SQLAlchemy URL (e.g. `databricks+connector`).
+Some execution paths (e.g. materialization planning / introspection) require a SQLAlchemy engine. Use the official `databricks-sqlalchemy` dialect (SQLAlchemy 2.x) and the Databricks SQL connector 4.x. The generic `database` field becomes the `catalog` query parameter; `schema` is optional. Existing `databricks+connector` secrets and URLs with a legacy catalog path are normalized without changing stored secrets.
+
+When upgrading an existing virtual environment, remove the obsolete community dialect before installing the updated requirements:
+
+```bash
+python -m pip uninstall sqlalchemy-databricks
+python -m pip install -r requirements/databricks.txt
+python -m pip check
+```
+
+For native Parquet RAW ingestion, the identity needs permission to create and remove a managed volume in the RAW schema and read/write staged files, in addition to the existing table privileges. The runtime uploads bounded local Parquet files and uses COPY INTO; it cleans up only its own uniquely named staging volume. If CREATE VOLUME is explicitly denied or the feature is explicitly unavailable before inserting data, the qualified relational writer uses bounded native JSON parameters instead. No alternate write is attempted after an uncertain staging outcome or a COPY or other write failure. See [Load SQL Architecture](load_sql_architecture.md) for qualification and recovery details.
 
 #### 🔎 DDL nullability behavior
 
@@ -255,8 +270,8 @@ pip install -r requirements/fabric_warehouse.txt
 Microsoft SQL Server is supported as a **fully executable target backend**. SQL Server alias types and money datatypes are handled explicitly.
 
 ### 🧩 System prerequisites
-- Install **Microsoft ODBC Driver for SQL Server** (recommended: ODBC Driver 18)
-
+- Install **Microsoft ODBC Driver for SQL Server** (recommended: ODBC Driver 18)  
+- Qualified native RAW loads use Microsoft ODBC parameter arrays with supported drivers; otherwise the established parameter path is retained.  
 - Verify driver availability (optional):
 
 ```python

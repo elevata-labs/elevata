@@ -1,102 +1,75 @@
-# NOTICE
+# Third-Party Notices
 
-This project includes third-party software components that are licensed under their own respective terms.
+elevata's original source code is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only); see [LICENSE](LICENSE). Third-party software, assets and services retain their respective licenses and terms.
 
----
+This notice identifies the main third-party components declared in the repository's requirements, used directly by the application, loaded by the web interface, or required by the optional orchestration example. The packages are normally obtained separately through package managers, content delivery networks or vendor installations. The notice is not an exhaustive inventory of transitive dependencies or a license compliance assessment of a specific resolved environment or container image.
 
-## Included Components
+## Application and ingestion dependencies
 
-### Django
-- License: [BSD 3-Clause License](https://opensource.org/licenses/BSD-3-Clause)
-- Copyright © Django Software Foundation
-- Source: [https://www.djangoproject.com/](https://www.djangoproject.com/)
+| Component | License | Purpose / source |
+| --- | --- | --- |
+| Django (`django`) | BSD-3-Clause | Web application, ORM and management commands. [Upstream license](https://github.com/django/django/blob/main/LICENSE) |
+| Django-CRUM (`django-crum`) | BSD-3-Clause | Current request and user context. Copyright (c) 2020 Nine More Minutes, Inc. [Upstream license](https://github.com/ninemoreminutes/django-crum/blob/master/LICENSE) |
+| SQLAlchemy (`sqlalchemy`) | MIT | Database connectivity, abstraction and source metadata inspection. [Upstream license](https://github.com/sqlalchemy/sqlalchemy/blob/main/LICENSE) |
+| python-dotenv | MIT | Environment configuration. [Upstream license](https://github.com/theskumar/python-dotenv/blob/main/LICENSE) |
+| dj-database-url | BSD-3-Clause | Django database configuration from connection URLs. [Upstream license](https://github.com/jazzband/dj-database-url/blob/master/LICENSE) |
+| PyYAML (`pyyaml`) | MIT | YAML configuration parsing. [Upstream license](https://github.com/yaml/pyyaml/blob/main/LICENSE) |
+| Apache Arrow (`pyarrow`) | Apache-2.0 | Typed Arrow batches and Parquet ingestion. [Upstream license and notices](https://github.com/apache/arrow) |
+| pyodbc | MIT (as reported for 5.3.0); MIT-0 (as reported for 5.5.0) | ODBC connectivity to SQL Server and Fabric Warehouse. [Package metadata](https://pypi.org/project/pyodbc/) and [upstream license](https://github.com/mkleehammer/pyodbc/blob/master/LICENSE.txt). Consult the installed release's license. |
+| openpyxl | MIT | Excel source discovery and ingestion. [Package metadata and source](https://pypi.org/project/openpyxl/) |
+| python-dateutil | BSD-3-Clause; some contributions additionally available under Apache-2.0 | Date and time calculations. [Upstream license](https://github.com/dateutil/dateutil/blob/master/LICENSE) |
+| Azure SDK for Python (`azure-identity`, `azure-keyvault-secrets`) | MIT | Authentication and secret resolution through Azure Key Vault. Copyright Microsoft Corporation. [Upstream license](https://github.com/Azure/azure-sdk-for-python/blob/main/LICENSE) |
 
-### django-crum
-- License: [GNU Affero General Public License v3.0](https://www.gnu.org/licenses/agpl-3.0.html)
-- Copyright © 2013–present, Robert Townley and contributors
-- Source: [https://github.com/ninemoreminutes/django-crum](https://github.com/ninemoreminutes/django-crum)
+## Optional database backend dependencies
 
-### SQLAlchemy
-- License: [MIT License](https://opensource.org/licenses/MIT)
-- Copyright © 2005–present, SQLAlchemy authors and contributors
-- Source: [https://www.sqlalchemy.org/](https://www.sqlalchemy.org/)
-- Usage: Database abstraction and metadata inspection
+The selected source and target systems determine which additional requirements are installed. SQLAlchemy dialects used for discovery or extraction are distinguished from the native connectors used for execution.
 
-### PyYAML
-- License: [MIT License](https://opensource.org/licenses/MIT)
-- Copyright © 2006–present, Kirill Simonov and contributors
-- Source: [https://pyyaml.org/](https://pyyaml.org/)
-- Usage: YAML configuration parsing
+| Component | License | Purpose / source |
+| --- | --- | --- |
+| DuckDB (`duckdb`) | MIT | Embedded database and native execution. [Upstream license](https://github.com/duckdb/duckdb/blob/main/LICENSE) |
+| duckdb-engine | MIT | SQLAlchemy dialect for DuckDB. [Package metadata and source](https://pypi.org/project/duckdb-engine/) |
+| Psycopg 2 (`psycopg2`) | LGPL-3.0-or-later with OpenSSL linking exception; certain files have an alternative BSD-like license | PostgreSQL execution and COPY ingestion, SQLAlchemy connectivity. [Upstream license](https://github.com/psycopg/psycopg2/blob/master/LICENSE) |
+| Google Cloud BigQuery (`google-cloud-bigquery`) | Apache-2.0 | Native BigQuery execution and load jobs. [Package metadata and source](https://pypi.org/project/google-cloud-bigquery/) |
+| Google API Core (`google-api-core`) | Apache-2.0 | BigQuery API exception handling; installed as a dependency of the Google Cloud client. [Upstream license](https://github.com/googleapis/python-api-core/blob/main/LICENSE) |
+| BigQuery SQLAlchemy (`sqlalchemy-bigquery`) | MIT | Maintained SQLAlchemy dialect for BigQuery source metadata inspection and extraction. [Package metadata and source](https://pypi.org/project/sqlalchemy-bigquery/) |
+| Databricks SQL Connector for Python (`databricks-sql-connector`) | Apache-2.0 | Native Databricks SQL execution and managed volume ingestion. [Upstream project](https://github.com/databricks/databricks-sql-python) |
+| Databricks SQLAlchemy (`databricks-sqlalchemy`) | Apache-2.0 | Official SQLAlchemy dialect for Databricks metadata inspection and source extraction. [Upstream project](https://github.com/databricks/databricks-sqlalchemy) |
+| Snowflake Connector for Python (`snowflake-connector-python`) | Apache-2.0 | Native Snowflake execution. [Upstream project](https://github.com/snowflakedb/snowflake-connector-python) |
+| Snowflake SQLAlchemy (`snowflake-sqlalchemy`) | Apache-2.0 | SQLAlchemy dialect for Snowflake. [Upstream project](https://github.com/snowflakedb/snowflake-sqlalchemy) |
 
-### python-dotenv
-- License: [MIT License](https://opensource.org/licenses/MIT)
-- Copyright © 2014–present, Saurabh Kumar and contributors
-- Source: [https://github.com/theskumar/python-dotenv](https://github.com/theskumar/python-dotenv)
-- Usage: Environment variable management
+Some connectors install further data processing libraries, such as pandas (BSD-3-Clause; [upstream license](https://github.com/pandas-dev/pandas/blob/main/LICENSE)). These may be present even though they are not separately declared as application requirements.
 
-### dj-database-url
-- License: [BSD 3-Clause License](https://opensource.org/licenses/BSD-3-Clause)
-- Copyright © 2012–present, Kenneth Reitz and contributors
-- Source: [https://github.com/jacobian/dj-database-url](https://github.com/jacobian/dj-database-url)
-- Usage: Parse database URLs for Django settings
+## Web interface
 
-### Azure SDK for Python
-- Components: `azure-identity`, `azure-keyvault-secrets`
-- License: [MIT License](https://opensource.org/licenses/MIT)
-- Copyright © Microsoft Corporation
-- Source: [https://learn.microsoft.com/en-us/python/api/overview/azure/](https://learn.microsoft.com/en-us/python/api/overview/azure/)
-- Usage: Secure secret resolution from Azure Key Vault
+The following components are referenced by the application HTML and loaded from external content delivery networks, not vendored as JavaScript or CSS libraries in the repository.
 
-### Inter Font
-- License: [SIL Open Font License 1.1](https://scripts.sil.org/OFL)
-- Copyright © 2016–2024 Rasmus Andersson
-- Source: [https://github.com/rsms/inter](https://github.com/rsms/inter)
+| Component | License | Purpose / source |
+| --- | --- | --- |
+| Bootstrap (5.3.3) | MIT | UI layout and components. [Upstream license](https://github.com/twbs/bootstrap/blob/main/LICENSE) |
+| Bootstrap Icons (1.11.3) | MIT | UI icons. [Upstream license](https://github.com/twbs/icons/blob/main/LICENSE) |
+| htmx (2.0.3) | 0BSD | HTML-driven interactions. [Upstream license](https://github.com/bigskysoftware/htmx/blob/master/LICENSE) |
+| Lucide | ISC; Feather-derived icons under MIT | UI icons. Lucide contributors and Cole Bemis (Feather). [Upstream license and attributions](https://github.com/lucide-icons/lucide/blob/main/LICENSE) |
 
-### Lucide Icons
-- Project: Lucide (https://lucide.dev)
-- License: [ISC License](https://lucide.dev/license)
-- Copyright © 2022 Lucide Contributors
-- Source: [https://github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide)
-- Usage: Icon set used in the elevata web interface (navigation and UI elements)
+The application stylesheet prefers the Inter font when available on the client (SIL Open Font License 1.1; [upstream license](https://github.com/rsms/inter/blob/master/LICENSE.txt)). The application does not bundle the font.
 
-### Other Python Packages
-- **pandas** – BSD License  
-- **HTMX** – BSD 2-Clause License  
-- **Bootstrap 5** – MIT License  
-- **pytest** - MIT License – used for automated testing
+## Testing and documentation
 
-### Optional Runtime Dependencies
-- **PostgreSQL** – optional database backend  
-  (not bundled with this software; distributed under the PostgreSQL License)  
-  See [https://www.postgresql.org/about/licence/](https://www.postgresql.org/about/licence/)
+| Component | License | Purpose / source |
+| --- | --- | --- |
+| pytest | MIT | Regression testing. [Upstream license](https://github.com/pytest-dev/pytest/blob/main/LICENSE) |
+| pytest-django | BSD-3-Clause | Django integration for pytest. [Upstream license](https://github.com/pytest-dev/pytest-django/blob/main/LICENSE) |
+| MkDocs (`mkdocs`) | BSD-2-Clause | Documentation site generation. [Upstream license](https://github.com/mkdocs/mkdocs/blob/master/LICENSE) |
+| Material for MkDocs (`mkdocs-material`) | MIT | Documentation theme. [Upstream project](https://github.com/squidfunk/mkdocs-material) |
+| mkdocs-include-markdown-plugin | Apache-2.0 | Markdown content inclusion in the documentation build. [Upstream project](https://github.com/mondeja/mkdocs-include-markdown-plugin) |
 
-### Optional Example Integrations
+## External software and optional integrations
 
-- **Apache Airflow** – optional orchestration example  
-  (not bundled with this software; distributed under the Apache License 2.0)  
-  See https://www.apache.org/licenses/LICENSE-2.0
+- PostgreSQL is an optional database backend, separately distributed under the [PostgreSQL License](https://www.postgresql.org/about/licence/).  
+- The Microsoft ODBC Driver for SQL Server is a separately installed vendor component, subject to Microsoft's license terms. The optional Airflow image can install this driver from Microsoft's package repository. See the [installation documentation](https://learn.microsoft.com/en-us/sql/connect/odbc/linux/installing-the-microsoft-odbc-driver-for-sql-server-on-linux).  
+- Apache Airflow is used by the optional orchestration example and distributed under Apache-2.0. See [Third-Party Notices for the Airflow example](examples/airflow/THIRD_PARTY_NOTICES.md).
 
----
+## Distribution and license scope
 
-## License Compatibility
+The license of elevata's original code does not change the license of independently licensed components. Retain the copyright notices, license texts, NOTICE files and other materials required by the applicable upstream licenses when redistributing third-party components, resolved environments, generated assets or container images. Consult the license materials supplied with the particular versions and artifacts being distributed. External database products and cloud services are also subject to their own terms.
 
-This project as a whole is licensed under the **GNU Affero General Public License v3 (AGPLv3)**.
-
-- All included third-party components remain under their original licenses.  
-- The combination is permitted because each license (BSD, MIT, ISC, OFL, PostgreSQL, Public Domain) is compatible with AGPLv3.  
-- elevata’s original source code is governed by AGPLv3.  
-
----
-
-## Removed Components (as of v0.2.2)
-
-In earlier experimental stages, a placeholder for a `dbt_project/` folder and related configuration variables existed.  
-These artefacts have been removed as of version **0.2.2**.  
-elevata is now fully independent of dbt or any other external transformation runtime.
-
----
-
-## Additional Components
-
-Future features of elevata may integrate further third-party libraries.  
-Once included in the codebase, their license information will be documented here.
+This document does not grant additional rights in third-party software or certify the compatibility or security of every possible dependency combination.

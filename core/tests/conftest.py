@@ -20,6 +20,9 @@ along with elevata. If not, see <https://www.gnu.org/licenses/>.
 Contact: <https://github.com/elevata-labs/elevata>.
 """
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import pytest
 
 from metadata.models import (
@@ -30,6 +33,22 @@ from metadata.models import (
   TargetDatasetInput,
 )
 from metadata.generation.target_generation_service import TargetGenerationService
+
+
+@pytest.fixture(autouse=True)
+def isolated_architecture_artifacts(settings, monkeypatch):
+  """Keep default architecture artifact paths outside the real runtime."""
+  with TemporaryDirectory(prefix="elevata-test-architecture-") as directory:
+    root = Path(directory)
+    for name, folder in (
+      ("ELEVATA_ARCH_STATE_DIR", "state"),
+      ("ELEVATA_ARCH_APPROVAL_DIR", "approvals"),
+      ("ELEVATA_ARCH_EXECUTION_DIR", "executions"),
+    ):
+      # An explicit environment override otherwise takes precedence over settings.
+      monkeypatch.delenv(name, raising=False)
+      setattr(settings, name, str(root / folder))
+    yield root
 
 
 @pytest.fixture

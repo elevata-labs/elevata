@@ -88,6 +88,12 @@ class BaseExecutionEngine:
     """
     raise NotImplementedError
 
+  def insert_batch(self, batch, rows) -> int | None:
+    """Insert a structured RAW batch; default to the established parameter path."""
+    if not rows:
+      return 0
+    return self.execute_many(batch.parameterized_sql, rows)
+
   def execute_scalar(self, sql: str):
     """
     Optional: execute a SELECT returning a single scalar value (first column of first row).
@@ -773,6 +779,11 @@ class SqlDialect(ABC):
     cols = ', '.join(self.render_identifier(col) for col in columns)
     day = self.render_identifier('calendar_date')
     return f'SELECT {cols} FROM {tbl} ORDER BY {day}'
+
+  # Preserve the established conservative policy unless a dialect opts in.
+  CALENDAR_INSERT_BATCH_SIZE = 50
+  CALENDAR_INSERT_MAX_ROWS = 100
+  CALENDAR_INSERT_MAX_SQL_BYTES: int | None = None
 
   def render_calendar_insert_rows(self, *, schema: str, table: str,
       columns: list[str], rows) -> str:
@@ -1510,6 +1521,17 @@ class SqlDialect(ABC):
     table_sql = self.render_table_identifier(schema_name, table_name)
     return f"SELECT COUNT(*) AS row_count\nFROM {table_sql}"
 
+
+  RAW_COVERAGE_COUNT_FUNCTION = "COUNT"
+
+  def render_raw_coverage_counts(self, *, schema_name: str, table_name: str, load_run_id: str) -> str:
+    """Count all RAW rows and those produced by the exact completed ingestion."""
+    table = self.render_table_identifier(schema_name, table_name)
+    run_column = self.render_identifier("load_run_id")
+    run_value = self.render_literal(load_run_id)
+    count = self.RAW_COVERAGE_COUNT_FUNCTION
+    return (f"SELECT {count}(*), {count}(CASE WHEN {run_column} = {run_value} THEN 1 ELSE NULL END) "
+            f"FROM {table}")
 
   def render_atomic_merge_script(
     self, *, setup_sql: tuple[str, ...], validation_checks: tuple[tuple[str, str], ...],

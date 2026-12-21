@@ -73,6 +73,7 @@ class ArchitectureExecutionRecord:
   scope_mode: str | None = None
   root_dataset_keys: tuple[str, ...] = ()
   execution_dataset_keys: tuple[str, ...] = ()
+  controlled_rebuild: dict[str, Any] | None = None
 
   @property
   def record_fingerprint(self) -> str:
@@ -142,6 +143,10 @@ class ArchitectureExecutionRecord:
           self.execution_dataset_keys
         ),
       }
+
+    if self.controlled_rebuild is not None:
+      payload["record_version"] = 5
+      payload["controlled_rebuild"] = self.controlled_rebuild
 
     if include_fingerprint:
       payload["record_fingerprint"] = self.record_fingerprint
@@ -384,6 +389,7 @@ def build_architecture_execution_record(result: Any) -> ArchitectureExecutionRec
       for key, value in impact_decision_counts
     ),
     execution_outcomes=execution_outcomes,
+    controlled_rebuild=getattr(result, "controlled_rebuild", None),
     scope_mode=(
       str(getattr(result, "scope_mode", "") or "").strip()
       or None

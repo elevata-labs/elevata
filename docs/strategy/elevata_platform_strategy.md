@@ -56,6 +56,8 @@ The same principle applies to analytical consumption. A canonical Semantic Model
 
 Physical transformations execute in the configured warehouse or lakehouse. The runtime does not introduce a separate data-processing engine to achieve portability.
 
+The same ownership principle applies to native RAW acquisition. elevata coordinates extraction and bounded transport into the target; dialect-owned, capability-qualified writers can use native bulk interfaces without changing the modeled extraction scope or downstream transformation contract. Where native transport selection is supported, it takes place before inserting landing data; execution failures do not authorize replay through a different transport. Physical optimization does not imply a common transaction boundary across independently committed writes or platforms.
+
 Analytical execution likewise belongs to the consuming platform. The Semantic Catalog validates the declared model; a read-only, session-authenticated API exposes its canonical metadata, and qualified TMDL export translates supported models into native artifacts. The API does not expose warehouse data or execute analytical queries.
 
 Power BI Import is the first reference consumer, not an architectural boundary. SQL Server and Databricks SQL native import and refresh have been verified; Fabric Warehouse is Preview, with automated binding tests but without native import and refresh verification. Further bindings are strategic opportunities, not implied current capabilities. See [Semantic Layer & Catalog](../semantic_layer.md) for precise support and validation limits.

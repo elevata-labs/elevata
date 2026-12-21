@@ -57,6 +57,7 @@ from metadata.rendering.portable_expression import (
   predicate_contract_to_ast,
 )
 from metadata.rendering.column_expression import column_expression_contract_to_ast
+from metadata.ingestion.extraction import SourceExtractionMode, applies_increment_filter, validate_source_extraction_mode
 from metadata.generation.query_contract import (
   infer_query_node_contract, query_node_selectable_input_columns,
   union_branch_selectable_columns, union_authoring_enabled, IncompleteUnionConfiguration,
@@ -261,8 +262,11 @@ def build_source_dataset_where_expr(
   *,
   source_alias: str = "s",
   delta_cutoff=None,
+  extraction_mode: SourceExtractionMode = "configured",
 ) -> Expr | None:
-  """Build one source-extraction filter from portable source predicates."""
+  """Build portable source predicates; full mode retains the static filter."""
+  validate_source_extraction_mode(extraction_mode)
+
   source_columns_manager = getattr(source_dataset, "source_columns", None)
   if source_columns_manager is None:
     source_columns = []
@@ -295,7 +299,7 @@ def build_source_dataset_where_expr(
       )
     )
 
-  if getattr(source_dataset, "incremental", False):
+  if applies_increment_filter(source_dataset, extraction_mode):
     portable_increment = getattr(source_dataset, "portable_increment_filter", None)
     if portable_increment:
       def resolve_runtime_value(name: str) -> Expr:
@@ -328,6 +332,7 @@ def build_source_dataset_select_sql(
   source_column_names,
   source_alias: str = "s",
   delta_cutoff=None,
+  extraction_mode: SourceExtractionMode = "configured",
 ) -> str:
   """Render the relational source SELECT used by preview and native RAW ingestion."""
   names = [str(name) for name in source_column_names if str(name or "").strip()]
@@ -348,6 +353,7 @@ def build_source_dataset_select_sql(
     source_dataset,
     source_alias=source_alias,
     delta_cutoff=delta_cutoff,
+    extraction_mode=extraction_mode,
   )
   if where_expr is not None:
     sql += " WHERE " + dialect.render_expr(where_expr)
@@ -355,9 +361,11 @@ def build_source_dataset_select_sql(
   return sql + ";"
 
 
-def source_increment_filter_uses_delta_cutoff(source_dataset) -> bool:
-  """Return whether the selected incremental filter requires the Delta cutoff runtime value."""
-  if not getattr(source_dataset, "incremental", False):
+def source_increment_filter_uses_delta_cutoff(
+  source_dataset, *, extraction_mode: SourceExtractionMode = "configured",
+) -> bool:
+  """Return whether the applicable incremental filter requires the Delta cutoff."""
+  if not applies_increment_filter(source_dataset, extraction_mode):
     return False
 
   portable_increment = getattr(source_dataset, "portable_increment_filter", None)
@@ -1113,7 +1121,7 @@ def _build_filter_plan_for_node(node, required_input_columns: set[str] | None = 
 
 
 def _aggregate_output_type_contract(node, output_name: str) -> dict[str, object] | None:
-  """Return the synchronized physical output contract for one aggregate output.
+  """Return the synchronized physical output contract for one aggregate output (including windows).
 
   QueryContractColumnSyncService owns aggregate result-type inference. The query
   builder consumes that synchronized TargetColumn contract rather than repeating
@@ -1462,6 +1470,14 @@ def _build_window_select_items(window_node, upstream_alias: str, input_cols=None
           offset=getattr(col, "frame_end_offset", None),
         ),
       )
+
+    if fn in ("SUM", "AVG") and fn_args:
+      # Use the same numeric calculation domain as grouped aggregates. In
+      # particular, widen integer SUM before accumulation and avoid integer
+      # truncation / floating-point AVG over exact numeric inputs.
+      output_type = _aggregate_output_type_contract(getattr(window_node, "node", None), out_name)
+      if output_type and output_type.get("datatype") in {"INTEGER", "BIGINT", "DECIMAL", "FLOAT"}:
+        fn_args[0] = _cast_to_type_contract(fn_args[0], output_type)
 
     wf = WindowFunction(
       name=fn,

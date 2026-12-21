@@ -753,3 +753,297 @@ def test_architecture_control_execute_requires_displayed_preview(monkeypatch):
   response = _unwrap_view(views.architecture_control_execute)(request)
   assert response.status_code == 302
   assert emitted == [("error", "Execution preview is missing. Refresh Architecture Control before executing.")]
+
+
+def test_initial_load_review_is_read_only_and_preserves_history_by_default(monkeypatch):
+  from metadata.architecture import controlled_rebuild_review
+  from metadata.architecture.controlled_rebuild import ControlledRebuildAction
+
+  rendered = _patch_render(monkeypatch)
+  calls = []
+  history = "rawcore.products_hist"
+
+  def review(scope, **kwargs):
+    calls.append((scope, kwargs))
+    return SimpleNamespace(
+      fingerprint="a"*64, can_confirm=True, issues=(), execution_selection=None,
+      architecture_preview_fingerprint="preview",
+      proposal=SimpleNamespace(
+        plan=SimpleNamespace(
+          profile_name="dev", target_system_short="test",
+          actions=(ControlledRebuildAction("raw.products", "FULL_EXTRACT"),
+                   ControlledRebuildAction(history, "PRESERVE_HISTORY")),
+          history_reset_dataset_keys=(),
+        ),
+        scope=SimpleNamespace(affected_history_dataset_keys=(history,)),
+      ),
+    )
+
+  monkeypatch.setattr(controlled_rebuild_review, "build_controlled_rebuild_review", review)
+  executed = []
+  monkeypatch.setattr(views, "execute_architecture_control_scope", lambda *a, **k: executed.append(True))
+  request = RequestFactory().post("/architecture-control/initial-load/", data={
+    "scope_mode": "all", "initial_load_source": "7",
+  })
+  response = _unwrap_view(views.architecture_control_initial_load)(request)
+  assert response.status_code == 200
+  assert calls[0][1] == {
+    "no_deps": False, "source_dataset_ids": (7,), "bizcore_dataset_keys": (),
+    "all_datasets": False, "reset_history_dataset_keys": (),
+  }
+  ctx = rendered["context"]
+  assert ctx["review"].can_confirm
+  assert ctx["history_keys"] == (history,)
+  assert ctx["reset_keys"] == ()
+  assert ctx["action_rows"][1]["label"] == "Preserve history"
+  assert not executed
+
+
+def test_initial_load_confirmation_forwarded_to_existing_execute_service(monkeypatch):
+  emitted = _patch_messages(monkeypatch)
+  _patch_redirect(monkeypatch)
+  monkeypatch.setattr(views, "reverse", lambda name: "/architecture-control/")
+  calls = []
+  history = "rawcore.products_hist"
+
+  def execute(scope, **kwargs):
+    calls.append((scope, kwargs))
+    return SimpleNamespace(succeeded=True, message="Initial Load complete.")
+
+  monkeypatch.setattr(views, "execute_architecture_control_scope", execute)
+  request = RequestFactory().post("/architecture-control/execute/", data={
+    "scope_mode": "all", "preview_fingerprint": "preview-1",
+    "initial_load": "1", "initial_load_review_fingerprint": "b"*64,
+    "initial_load_source": "7", "initial_load_reset_history": history,
+    "initial_load_confirm_reset": history,
+  })
+  request.user = SimpleNamespace(email="", username="Ilona")
+  request.session = {}
+  response = _unwrap_view(views.architecture_control_execute)(request)
+  assert response.status_code == 302
+  assert emitted == [("success", "Initial Load complete.")]
+  scope, kwargs = calls[0]
+  assert scope.mode == "all"
+  assert kwargs["expected_preview_fingerprint"] == "preview-1"
+  confirmation = kwargs["controlled_rebuild_confirmation"]
+  assert confirmation.expected_review_fingerprint == "b"*64
+  assert confirmation.source_dataset_ids == (7,)
+  assert confirmation.reset_history_dataset_keys == (history,)
+  assert confirmation.confirmed_history_reset_dataset_keys == (history,)
+
+
+def test_initial_load_incomplete_confirmation_cannot_fall_back_to_normal_load(monkeypatch):
+  emitted = _patch_messages(monkeypatch)
+  _patch_redirect(monkeypatch)
+  monkeypatch.setattr(views, "reverse", lambda name: "/architecture-control/")
+  attempted = []
+  def forbidden(*args, **kwargs):
+    attempted.append(True)
+    raise AssertionError("Incomplete Initial Load must not execute any load")
+  monkeypatch.setattr(views, "execute_architecture_control_scope", forbidden)
+
+  for fields in (
+    {"initial_load_source": "7"},
+    {"initial_load": "1", "initial_load_source": "7"},
+    {"initial_load": "1", "initial_load_source": "7",
+     "initial_load_review_fingerprint": "b"*64, "initial_load_reset_history": "rawcore.products_hist"},
+  ):
+    request = RequestFactory().post("/architecture-control/execute/", data={
+      "scope_mode": "all", "preview_fingerprint": "preview-1", **fields,
+    })
+    request.user = SimpleNamespace(email="", username="Ilona")
+    request.session = {}
+    response = _unwrap_view(views.architecture_control_execute)(request)
+    assert response.status_code == 302
+  assert len(emitted) == 3
+  assert all(level == "error" for level, _ in emitted)
+  assert not attempted
+
+
+def test_initial_load_requires_explicit_scope(monkeypatch):
+  rendered = _patch_render(monkeypatch)
+  request = RequestFactory().get("/architecture-control/initial-load/")
+  response = _unwrap_view(views.architecture_control_initial_load)(request)
+  assert response.status_code == 200
+  assert "explicit Architecture Control scope" in rendered["context"]["error_message"]
+
+
+def test_initial_load_selection_reuses_target_only_scope(monkeypatch):
+  from metadata.architecture import controlled_rebuild_scope, execution_preview
+  from tests.test_controlled_rebuild_scope import _graph, BIZ
+
+  rendered = _patch_render(monkeypatch)
+  scope = views.ArchitectureControlScope(mode="target_dataset", dataset_key=BIZ)
+  resolution = SimpleNamespace(execution_dataset_keys=(BIZ,), dependency_mode="target_only")
+  calls = []
+  monkeypatch.setattr(views, "_architecture_control_scope_from_params", lambda params: scope)
+  def resolve(selected_scope, *, no_deps):
+    assert selected_scope == scope
+    calls.append(no_deps)
+    return resolution
+  monkeypatch.setattr(execution_preview, "resolve_architecture_execution_scope", resolve)
+  monkeypatch.setattr(views, "build_architecture_control_context", lambda scope, **kw: SimpleNamespace(current_state=object(),
+    artifact_context=SimpleNamespace(profile_name="dev", target_system_short="test")))
+  monkeypatch.setattr(views, "build_architecture_execution_preview", lambda scope, **kw: SimpleNamespace(
+    gate=SimpleNamespace(can_execute=True),
+  ))
+  monkeypatch.setattr(controlled_rebuild_scope, "build_controlled_rebuild_graph", lambda **kw: _graph())
+  request = RequestFactory().get("/architecture-control/initial-load/", data={
+    "scope_mode": "target_dataset", "target_dataset_id": "8", "execution_no_deps": "1",
+  })
+  response = _unwrap_view(views.architecture_control_initial_load)(request)
+  assert response.status_code == 200
+  assert calls == [True]
+  ctx = rendered["context"]
+  assert ctx["execution_no_deps"] is True
+  assert ctx["source_options"] == ()
+  assert ctx["bizcore_options"] == (BIZ,)
+  assert not ctx["all_available"]
+  assert ctx["selection_available"]
+
+
+def test_initial_load_affordance_requires_ready_gate_and_incremental_dataset(monkeypatch):
+  scope = views.ArchitectureControlScope(mode="target_dataset", dataset_key="bizcore.full")
+  preview = SimpleNamespace(gate=SimpleNamespace(can_execute=True))
+  full = SimpleNamespace(target_schema=SimpleNamespace(short_name="bizcore"),
+                         effective_materialization_type="table", incremental_strategy="full")
+  resolution = SimpleNamespace(execution_order=(full,))
+  assert not views._initial_load_available(scope, resolution, preview)
+  full.incremental_strategy = "merge"
+  assert views._initial_load_available(scope, resolution, preview)
+  preview.gate.can_execute = False
+  assert not views._initial_load_available(scope, resolution, preview)
+
+
+def test_initial_load_templates_compile():
+  from django.template.loader import get_template
+  for template in (
+    "architecture_control_initial_load.html", "architecture_execution_record_detail.html",
+  ):
+    assert get_template(f"metadata/architecture/{template}")
+  for template in ("_initial_load_scope_fields.html", "_initial_load_selection_fields.html"):
+    assert get_template(f"metadata/partials/{template}")
+
+
+def test_identity_repair_templates_compile():
+  from django.template.loader import get_template
+  for template in ("architecture_control.html", "architecture_control_identity_review.html",
+                   "architecture_control_reconcile.html"):
+    assert get_template(f"metadata/architecture/{template}")
+
+
+def test_reconciliation_missing_attestation_never_verifies_or_commits(monkeypatch):
+  from metadata.architecture import reconciliation
+  from tests.test_controlled_rebuild_policy import graph, csv_states, report_for, BASE
+  rendered = _patch_render(monkeypatch)
+  old, new = csv_states(graph())
+  context = SimpleNamespace(
+    report=report_for(old, new),
+    artifact_context=SimpleNamespace(profile_name="dev", target_system_short="pgdwh"),
+  )
+  scope = views.ArchitectureControlScope.for_all()
+  monkeypatch.setattr(views, "_identity_repair_context", lambda request: ({"scope_mode":"all"}, scope, context))
+  attempted = []
+  monkeypatch.setattr(reconciliation, "verify_reconciliation_scope", lambda **kw: attempted.append("verify"))
+  monkeypatch.setattr(reconciliation, "commit_reconciliation", lambda **kw: attempted.append("commit"))
+  request = RequestFactory().post("/architecture-control/reconcile/", data={
+    "scope_mode":"all", "reconciliation_phase":"confirm", "reconcile_dataset": BASE,
+    "reconciliation_fingerprint":"fingerprint", "reconciliation_reason":"reason",
+  })
+  request.user = SimpleNamespace(is_superuser=True)
+  response = _unwrap_view(views.architecture_control_reconcile)(request)
+  assert response.status_code == 200
+  assert "Explicit confirmation" in rendered["context"]["error_message"]
+  assert not attempted
+
+
+def test_reconciliation_administrator_permission(monkeypatch):
+  from django.core.exceptions import PermissionDenied
+  import pytest
+  request = RequestFactory().get("/architecture-control/reconcile/?scope_mode=all")
+  request.user = SimpleNamespace(is_superuser=False)
+  with pytest.raises(PermissionDenied):
+    _unwrap_view(views.architecture_control_reconcile)(request)
+
+
+def test_reconciliation_review_and_confirmation_bind_current_runtime(monkeypatch):
+  from metadata.architecture import reconciliation
+  from metadata.config import profiles, targets
+  from tests.test_controlled_rebuild_policy import graph, csv_states, report_for, BASE, HIST
+
+  rendered = _patch_render(monkeypatch)
+  emitted = _patch_messages(monkeypatch)
+  _patch_redirect(monkeypatch)
+  monkeypatch.setattr(views, "reverse", lambda name: "/architecture-control/")
+  old, new = csv_states(graph())
+  runtime = SimpleNamespace(profile_name="dev", target_system_short="pgdwh")
+  store = SimpleNamespace(load=lambda: old)
+  context = SimpleNamespace(
+    report=report_for(old, new), artifact_context=runtime, state_store=store,
+    current_state=new, baseline_resolution=SimpleNamespace(previous_state=old),
+  )
+  scope = views.ArchitectureControlScope.for_all()
+  monkeypatch.setattr(views, "_identity_repair_context", lambda request: ({"scope_mode":"all"}, scope, context))
+  monkeypatch.setattr(profiles, "load_profile", lambda _: SimpleNamespace(name="dev"))
+  monkeypatch.setattr(targets, "get_target_system", lambda _: SimpleNamespace(short_name="pgdwh", type="postgres"))
+  monkeypatch.setattr(views, "get_active_dialect", lambda _: object())
+  verified, commits = [], []
+  def verify(**kwargs):
+    verified.append(kwargs)
+    return "verified"
+  monkeypatch.setattr(reconciliation, "verify_reconciliation_scope", verify)
+  monkeypatch.setattr(reconciliation, "commit_reconciliation", lambda **kw: commits.append(kw) or "receipt")
+  base = {"scope_mode":"all", "reconcile_dataset":[BASE,HIST]}
+  def submit(**fields):
+    req = RequestFactory().post("/architecture-control/reconcile/", data=base | fields)
+    req.user = SimpleNamespace(is_superuser=True, email="", username="Ilona")
+    return _unwrap_view(views.architecture_control_reconcile)(req)
+  assert submit(reconciliation_phase="review").status_code == 200
+  fp = rendered["context"]["review"]["reconciliation_fingerprint"]
+  assert verified[0]["scope"] == (BASE,HIST)
+  assert not commits
+  confirm = {"reconciliation_phase":"confirm","reconciliation_attested":"1","reconciliation_reason":"Migrated and checked"}
+  assert submit(**confirm, reconciliation_fingerprint="stale").status_code == 200
+  assert "fingerprint changed" in rendered["context"]["error_message"]
+  assert not commits
+  assert submit(**confirm, reconciliation_fingerprint=fp).status_code == 302
+  assert commits[0]["scope"] == (BASE,HIST)
+  assert commits[0]["reason"] == "Ilona: Migrated and checked"
+  assert emitted == [("success", "Selected architecture contracts reconciled.")]
+
+def test_identity_rebuild_confirmation_uses_existing_execute_service(monkeypatch):
+  from metadata.architecture.identity_rebuild_execution import IdentityRebuildConfirmation
+  emitted = _patch_messages(monkeypatch)
+  _patch_redirect(monkeypatch)
+  monkeypatch.setattr(views, "reverse", lambda name: "/architecture-control/")
+  calls = []
+  def execute(scope, **kwargs):
+    calls.append((scope, kwargs))
+    return SimpleNamespace(succeeded=True, message="Identity Rebuild complete.")
+  monkeypatch.setattr(views, "execute_architecture_control_scope", execute)
+  base, history = "rawcore.products", "rawcore.products_hist"
+  fields = {
+    "scope_mode": "all", "preview_fingerprint": "preview-1",
+    "identity_rebuild": "1", "identity_rebuild_confirmed": "1",
+    "identity_review_fingerprint": "b"*64, "identity_root": [base, history],
+    "identity_reset_history": history, "identity_confirm_reset": history,
+  }
+  def post(fields):
+    request = RequestFactory().post("/architecture-control/execute/", data=fields)
+    request.user = SimpleNamespace(email="", username="Ilona")
+    request.session = {}
+    return _unwrap_view(views.architecture_control_execute)(request)
+  assert post({k: v for k, v in fields.items() if k != "identity_confirm_reset"}).status_code == 302
+  assert not calls
+  assert post(dict(fields, initial_load="1")).status_code == 302
+  assert not calls
+  assert post(fields).status_code == 302
+  assert len(calls) == 1
+  scope, kwargs = calls[0]
+  assert scope.mode == "all"
+  confirmation = kwargs["controlled_rebuild_confirmation"]
+  assert isinstance(confirmation, IdentityRebuildConfirmation)
+  assert confirmation.changed_dataset_keys == (base, history)
+  assert confirmation.confirmed_history_reset_dataset_keys == (history,)
+  assert kwargs["expected_preview_fingerprint"] == "preview-1"
+  assert [level for level, _ in emitted] == ["error", "error", "success"]

@@ -49,3 +49,51 @@ def test_bigquery_render_create_table_from_columns_does_not_emit_nullable_keywor
   # Use token pairs so "IF NOT EXISTS" does not satisfy this.
   pairs = list(zip(tokens, tokens[1:]))
   assert ("NOT", "NULL") in pairs
+
+
+def test_bigquery_initial_create_and_rebuild_use_same_column_contract():
+  d = BigQueryDialect()
+  columns = [
+    {"name": "payload", "type": "STRING", "nullable": True},
+    {"name": "load_run_id", "type": "STRING", "nullable": False},
+    {"name": "loaded_at", "type": "TIMESTAMP", "nullable": False},
+    {"name": "optional_value", "type": "INT64"},
+  ]
+  initial = d.render_create_table_if_not_exists_from_columns(
+    schema="raw", table="raw_sap_kna1", columns=columns,
+  )
+  rebuild = d.render_create_table_from_columns(
+    schema="raw", table="raw_sap_kna1", columns=columns,
+  )
+  assert initial == rebuild
+  assert initial.startswith("CREATE TABLE IF NOT EXISTS ")
+  assert "payload STRING," in initial
+  assert "load_run_id STRING NOT NULL," in initial
+  assert "loaded_at TIMESTAMP NOT NULL," in initial
+  assert "optional_value INT64\n)" in initial
+  assert initial.count("NOT NULL") == 2
+
+
+def test_bigquery_external_raw_creation_preserves_required_technical_columns():
+  from types import SimpleNamespace
+
+  def column(name, datatype, nullable, ordinal):
+    return SimpleNamespace(
+      target_column_name=name, datatype=datatype, nullable=nullable,
+      ordinal_position=ordinal, active=True,
+    )
+
+  td = SimpleNamespace(
+    target_schema=SimpleNamespace(schema_name="raw"),
+    target_dataset_name="raw_sap_lfa1",
+    target_columns=[
+      column("payload", "STRING", True, 1),
+      column("load_run_id", "STRING", False, 2),
+      column("loaded_at", "TIMESTAMP", False, 3),
+    ],
+  )
+  sql = BigQueryDialect().render_create_table_if_not_exists(td)
+  assert "payload STRING," in sql
+  assert "load_run_id STRING NOT NULL," in sql
+  assert "loaded_at TIMESTAMP NOT NULL\n)" in sql
+  assert sql.count("NOT NULL") == 2

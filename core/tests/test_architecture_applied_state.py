@@ -405,3 +405,64 @@ def test_applied_state_idempotent_commit_does_not_write(tmp_path, monkeypatch):
     store=store, expected_state=initial, current_state=initial,
     dataset_keys={key}, relevant_dataset_keys={key},
   ) == (initial, initial)
+
+def test_identity_rebuild_preserves_pending_semantic_review(tmp_path):
+  from dataclasses import replace
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.report_builder import build_architecture_change_report
+  from metadata.architecture.store import ArchitectureStateStore
+  from tests.test_controlled_rebuild_policy import BASE, HIST, OTHER, graph, csv_states, policy
+
+  old, new = csv_states(graph())
+  old = replace(old, semantic_contract=({"kind": "grain", "dataset": OTHER, "name": "Before"},))
+  new = replace(new, semantic_contract=({"kind": "grain", "dataset": OTHER, "name": "After"},))
+  store = ArchitectureStateStore(tmp_path)
+  for complete_scope, keys in (
+      (True, set(new.datasets_by_key)), (False, {BASE, HIST}),
+  ):
+    store.save(old)
+    _, applied = persist_applied_architecture_state(
+      store=store, expected_state=old, current_state=new, dataset_keys=keys,
+      relevant_dataset_keys=keys, complete_scope=complete_scope, allow_rebase=False,
+      preserve_semantic_contract=True,
+    )
+    assert applied == store.load()
+    assert applied.datasets_by_key[BASE] == new.datasets_by_key[BASE]
+    assert applied.datasets_by_key[HIST] == new.datasets_by_key[HIST]
+    assert applied.semantic_contract == old.semantic_contract
+    report = build_architecture_change_report(
+      previous_state=applied, current_state=new, policy=policy(),
+    )
+    assert report.semantic_has_changes
+    assert report.has_changes
+    assert not report.is_blocked
+    assert not report.column_changes
+
+  # A subsequent ordinary approved load can apply the pending semantic state.
+  prior = store.load()
+  _, applied = persist_applied_architecture_state(
+    store=store, expected_state=prior, current_state=new,
+    dataset_keys=set(new.datasets_by_key), relevant_dataset_keys=set(new.datasets_by_key),
+    complete_scope=True,
+  )
+  assert applied == new
+
+
+def test_identity_semantic_preservation_does_not_allow_stale_baseline(tmp_path):
+  import pytest
+  from dataclasses import replace
+  from metadata.architecture.applied_state import persist_applied_architecture_state
+  from metadata.architecture.store import ArchitectureStateConflict, ArchitectureStateStore
+
+  key = "rawcore.a"
+  old = ArchitectureState(datasets=(_dataset(key),))
+  new = ArchitectureState(datasets=(_dataset(key, "merge"),))
+  latest = replace(old, semantic_contract=({"kind": "grain", "dataset": key, "name": "Concurrent"},))
+  store = ArchitectureStateStore(tmp_path)
+  store.save(latest)
+  with pytest.raises(ArchitectureStateConflict):
+    persist_applied_architecture_state(
+      store=store, expected_state=old, current_state=new, dataset_keys={key},
+      relevant_dataset_keys={key}, allow_rebase=False, preserve_semantic_contract=True,
+    )
+  assert store.load() == latest

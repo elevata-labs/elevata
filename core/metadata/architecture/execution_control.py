@@ -31,7 +31,7 @@ import os
 import re
 from time import perf_counter
 import uuid
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, TYPE_CHECKING
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -57,6 +57,11 @@ from metadata.architecture.execution_record import (
   ArchitectureExecutionRecordStore,
   build_architecture_execution_record,
 )
+
+
+if TYPE_CHECKING:
+  from metadata.architecture.controlled_rebuild_review import ControlledRebuildConfirmation
+  from metadata.architecture.identity_rebuild_execution import IdentityRebuildConfirmation
 
 
 ArchitectureControlledExecutionStatus = Literal[
@@ -107,6 +112,7 @@ class ArchitectureControlledExecutionResult:
   scope_mode: str | None = None
   root_dataset_keys: tuple[str, ...] = ()
   execution_dataset_keys: tuple[str, ...] = ()
+  controlled_rebuild: dict[str, Any] | None = None
 
   @property
   def succeeded(self) -> bool:
@@ -122,6 +128,7 @@ def execute_architecture_control_scope(
   actor: str = "",
   no_deps: bool = False,
   expected_preview_fingerprint: str | None = None,
+  controlled_rebuild_confirmation: ControlledRebuildConfirmation | IdentityRebuildConfirmation | None = None,
   command_runner: Callable[..., Any] = call_command,
   record_store: ArchitectureExecutionRecordStore | None = None,
 ) -> ArchitectureControlledExecutionResult:
@@ -132,6 +139,11 @@ def execute_architecture_control_scope(
   started_by = actor
   started_at = _utc_now_iso()
   started_perf = perf_counter()
+
+  identity_confirmation = False
+  if controlled_rebuild_confirmation is not None:
+    from metadata.architecture.identity_rebuild_execution import IdentityRebuildConfirmation
+    identity_confirmation = isinstance(controlled_rebuild_confirmation, IdentityRebuildConfirmation)
 
   try:
     execution_scope_resolution = resolve_architecture_execution_scope(
@@ -148,12 +160,23 @@ def execute_architecture_control_scope(
     ),
     dependency_mode=execution_scope_resolution.dependency_mode,
   )
-  preview = build_architecture_execution_preview(
-    scope,
-    control_context=context,
-    no_deps=no_deps,
-    execution_scope_resolution=execution_scope_resolution,
-  )
+  selected_root_dataset_keys = execution_scope_resolution.root_dataset_keys if identity_confirmation else ()
+  if identity_confirmation:
+    from metadata.architecture.identity_rebuild_execution import build_identity_execution_context
+    try:
+      context, preview, execution_scope_resolution = build_identity_execution_context(
+        scope, changed_dataset_keys=controlled_rebuild_confirmation.changed_dataset_keys,
+        selected_resolution=execution_scope_resolution, selected_context=context,
+      )
+    except (TypeError, ValueError) as exc:
+      raise ArchitectureControlledExecutionError(str(exc)) from exc
+  else:
+    preview = build_architecture_execution_preview(
+      scope,
+      control_context=context,
+      no_deps=no_deps,
+      execution_scope_resolution=execution_scope_resolution,
+    )
 
   if (expected_preview_fingerprint is not None
       and expected_preview_fingerprint != preview.preview_fingerprint):
@@ -161,7 +184,8 @@ def execute_architecture_control_scope(
       "Execution preview changed. Refresh Architecture Control and execute the current preview."
     )
 
-  if not preview.gate.can_execute:
+  if not preview.gate.can_execute and not (
+      identity_confirmation and preview.gate.status == "blocked_by_policy"):
     raise ArchitectureControlledExecutionError(preview.gate.message)
 
   _validate_execution_impact_plan_binding(
@@ -169,11 +193,51 @@ def execute_architecture_control_scope(
     preview=preview,
   )
 
-  impact_selection = _build_controlled_execution_impact_selection(
+  impact_selection = None if identity_confirmation else _build_controlled_execution_impact_selection(
     context=context,
     preview=preview,
   )
   execution_outcome_collector: list[dict[str, Any]] = []
+
+  rebuild_request = None
+  rebuild_audit = None
+  if controlled_rebuild_confirmation is not None:
+    from metadata.architecture.controlled_rebuild_review import ControlledRebuildConfirmation
+    from metadata.architecture.controlled_rebuild_batch import (
+      ControlledRebuildBatchRequest, require_controlled_rebuild_outcomes,
+    )
+
+    try:
+      if not isinstance(controlled_rebuild_confirmation, (ControlledRebuildConfirmation, IdentityRebuildConfirmation)):
+        raise ValueError("Controlled Rebuild requires explicit confirmation of the reviewed request.")
+      review = controlled_rebuild_confirmation.confirm(
+        scope, context=context, preview=preview, execution_scope_resolution=execution_scope_resolution,
+      )
+      if identity_confirmation:
+        if not review.identity_policy_authorization or review.proposal.plan.intent != "IDENTITY_REBUILD":
+          raise ValueError("Identity Rebuild authorization is missing.")
+        impact_selection = review.execution_selection.original_selection
+        if impact_selection.plan_fingerprint != preview.impact_plan_binding.plan_fingerprint:
+          raise ValueError("Identity Rebuild impact binding changed.")
+      else:
+        original_delete_scope = getattr(preview, "merge_delete_dataset_keys", None)
+        if (impact_selection is None or review.execution_selection.original_selection != impact_selection
+            or original_delete_scope is None
+            or review.execution_selection.original_merge_delete_dataset_keys != tuple(original_delete_scope)):
+          raise ValueError("Controlled Rebuild original execution selection changed.")
+      rebuild_request = ControlledRebuildBatchRequest(
+        review=review, expected_review_fingerprint=controlled_rebuild_confirmation.expected_review_fingerprint,
+        confirmed_history_reset_dataset_keys=review.proposal.plan.history_reset_dataset_keys,
+      )
+      # Record the exact confirmed intent separately from the original impact
+      # binding and actual dataset outcomes. These are metadata contracts and
+      # fingerprints, never raw source data, connection settings or SQL.
+      rebuild_audit = {
+        "review": review.to_dict(),
+        "confirmed_history_reset_dataset_keys": list(rebuild_request.confirmed_history_reset_dataset_keys),
+      }
+    except (TypeError, ValueError) as exc:
+      raise ArchitectureControlledExecutionError(str(exc)) from exc
 
   command_name, command_args, command_options = _build_elevata_load_command(
     scope,
@@ -182,7 +246,7 @@ def execute_architecture_control_scope(
 
   if scope.mode == "partial_load":
     expected_root_dataset_keys = tuple(
-      getattr(preview, "root_dataset_keys", ()) or ()
+      (selected_root_dataset_keys if identity_confirmation else getattr(preview, "root_dataset_keys", ())) or ()
     )
     if not expected_root_dataset_keys:
       raise ArchitectureControlledExecutionError(
@@ -200,6 +264,9 @@ def execute_architecture_control_scope(
       "execution_outcome_collector": execution_outcome_collector,
     }
 
+  if rebuild_request is not None:
+    command_options["controlled_rebuild_request"] = rebuild_request
+
   # Retirement is reviewed architecture intent, not an executable dataset.
   report = getattr(context, "report", None)
   if getattr(report, "migration_actions", ()):
@@ -215,7 +282,11 @@ def execute_architecture_control_scope(
     if retirement is not None:
       command_options["approved_retirement_selection"] = retirement
 
-  merge_delete_keys = getattr(preview, "merge_delete_dataset_keys", None)
+  merge_delete_keys = (
+    rebuild_request.review.execution_selection.original_merge_delete_dataset_keys
+    if identity_confirmation and rebuild_request is not None
+    else getattr(preview, "merge_delete_dataset_keys", None)
+  )
   if merge_delete_keys is not None:
     command_options["expected_merge_delete_dataset_keys"] = list(merge_delete_keys)
 
@@ -234,6 +305,10 @@ def execute_architecture_control_scope(
         *command_args,
         **command_options,
       )
+      if rebuild_request is not None:
+        require_controlled_rebuild_outcomes(
+          execution_outcome_collector, rebuild_request.review,
+        )
   except CommandError as exc:
     _write_error(stderr, str(exc))
     result = _execution_result(
@@ -251,6 +326,7 @@ def execute_architecture_control_scope(
       stdout=stdout,
       stderr=stderr,
       execution_outcomes=execution_outcome_collector,
+      controlled_rebuild=rebuild_audit,
     )
     return _attach_execution_record(result, record_store=record_store)
   
@@ -271,6 +347,7 @@ def execute_architecture_control_scope(
       stdout=stdout,
       stderr=stderr,
       execution_outcomes=execution_outcome_collector,
+      controlled_rebuild=rebuild_audit,
     )
     return _attach_execution_record(result, record_store=record_store)
 
@@ -281,7 +358,13 @@ def execute_architecture_control_scope(
     started_at=started_at,
     started_perf=started_perf,
     status="success",
-    message=f"Architecture execution completed for {scope.label}{actor_suffix}.",
+    message=(
+      f"Controlled Identity Rebuild completed for {len(preview.execution_dataset_keys)} datasets{actor_suffix}."
+      if identity_confirmation else (
+        f"Controlled Initial Load completed for {scope.label}{actor_suffix}."
+        if rebuild_request is not None else f"Architecture execution completed for {scope.label}{actor_suffix}."
+      )
+    ),
     preview=preview,
     scope_mode=scope.mode,
     command_name=command_name,
@@ -290,6 +373,7 @@ def execute_architecture_control_scope(
     stdout=stdout,
     stderr=stderr,
     execution_outcomes=execution_outcome_collector,
+    controlled_rebuild=rebuild_audit,
   )
   return _attach_execution_record(result, record_store=record_store)
 
@@ -443,6 +527,7 @@ def _execution_result(
   stdout: StringIO,
   stderr: StringIO,
   execution_outcomes: list[dict[str, Any]],
+  controlled_rebuild: dict[str, Any] | None = None,
 ) -> ArchitectureControlledExecutionResult:
   """
   Build a normalized controlled execution result.
@@ -457,6 +542,7 @@ def _execution_result(
       "execution_outcome_collector",
       "expected_partial_load_root_keys",
       "approved_retirement_selection",
+      "controlled_rebuild_request",
     }
   }
   output_lines, output_truncated = _captured_lines(stdout.getvalue())
@@ -495,6 +581,7 @@ def _execution_result(
     error_tail=_tail_from_lines(error_lines),
     error_truncated=error_truncated,
     impact_plan_binding=preview.impact_plan_binding,
+    controlled_rebuild=controlled_rebuild,
     execution_outcomes=tuple(
       dict(item)
       for item in execution_outcomes

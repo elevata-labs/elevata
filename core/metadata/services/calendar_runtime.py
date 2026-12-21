@@ -185,16 +185,41 @@ def _chunks(values, size):
     yield chunk
 
 
+def _calendar_insert_statements(*, dialect, schema, table, columns, rows):
+  """Yield rendered statements and row counts, splitting before execution.
+
+  Enforce the dialect's optional UTF-8 SQL size budget on the complete SQL
+  (including identifiers and literals), not on an estimated row width.
+  """
+  statement = dialect.render_calendar_insert_rows(
+    schema=schema, table=table, columns=columns, rows=rows,
+  )
+  max_bytes = dialect.CALENDAR_INSERT_MAX_SQL_BYTES
+  if max_bytes is None or len(statement.encode('utf-8')) <= max_bytes:
+    yield statement, len(rows)
+    return
+  if len(rows) == 1:
+    raise ValueError('A single Calendar insert row exceeds the dialect SQL size budget.')
+  midpoint = len(rows) // 2
+  for part in (rows[:midpoint], rows[midpoint:]):
+    yield from _calendar_insert_statements(
+      dialect=dialect, schema=schema, table=table, columns=columns, rows=part,
+    )
+
+
 def execute_calendar_dataset(*, definition, engine, dialect,
     initialize: bool = False, reference_year: int | None = None,
-    batch_size: int = 50) -> CalendarRuntimeResult:
+    batch_size: int | None = None) -> CalendarRuntimeResult:
   """Execute within the existing dataset load step using its dialect and engine.
 
   No SQLAlchemy side connection or separate calendar job is created.  The
   caller owns provisioning, run logging, retries, dependency order and outcome.
   """
-  if batch_size < 1 or batch_size > 100:
-    raise ValueError('Calendar insert batch size must be between 1 and 100.')
+  if batch_size is None:
+    batch_size = dialect.CALENDAR_INSERT_BATCH_SIZE
+  max_rows = dialect.CALENDAR_INSERT_MAX_ROWS
+  if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= max_rows:
+    raise ValueError(f'Calendar insert batch size must be between 1 and {max_rows}.')
   year = reference_year if reference_year is not None else date.today().year
   required, columns = prepare_calendar_runtime(definition=definition, reference_year=year)
   dataset = definition.generated_dataset
@@ -223,12 +248,11 @@ def execute_calendar_dataset(*, definition, engine, dialect,
   inserted = 0
   for span in plan.append:
     for chunk in _chunks(iter_calendar_rows(span, fiscal_start_month=fiscal_month), batch_size):
-      statement = dialect.render_calendar_insert_rows(
-        schema=schema, table=table, columns=columns, rows=chunk,
-      )
-      engine.execute(statement)
-      executed_sql_length += len(statement)
-      inserted += len(chunk)
+      for statement, row_count in _calendar_insert_statements(
+          dialect=dialect, schema=schema, table=table, columns=columns, rows=chunk):
+        engine.execute(statement)
+        executed_sql_length += len(statement)
+        inserted += row_count
   # Validate all generated attributes *before* optional retention pruning.
   # A bad insert must not be followed by a successful destructive prune.
   verify_calendar_content(

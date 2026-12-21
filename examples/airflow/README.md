@@ -14,12 +14,29 @@ From the repository root:
 
 ```bash
 cd examples/airflow
-docker compose up --build
+docker compose build --pull --no-cache
+docker compose up -d
 ```
+
+The example uses Airflow 3.4.1 with Python 3.14 and refreshes the operating system CA certificates during the build. The explicit pull and cache-free build ensure that the base image and certificate update layers are refreshed.
 
 Then open the Airflow UI:
 
 - http://localhost:8080
+
+The example binds the API server port to the local host only. Its demo credentials and shared secrets are intended exclusively for local development; this is not a production deployment configuration.
+
+### Updating an existing example
+
+Finish active DAG runs before updating. Back up the Airflow metadata database if you need to retain its history; initialization runs Airflow database migrations.
+
+```bash
+docker compose build --pull --no-cache
+docker compose down
+docker compose up -d
+```
+
+Do not use `docker compose down -v` for a normal image update: it removes the example's Airflow database and log volumes.
 
 ---
 
@@ -42,7 +59,8 @@ For a completely fresh local Airflow metadata database:
 
 ```bash
 docker compose down -v
-docker compose up --build
+docker compose build --pull --no-cache
+docker compose up -d
 ```
 
 ---
@@ -390,7 +408,18 @@ and ensure a matching file exists in:
 requirements/<dialect>.txt
 ```
 
-To avoid re-installing dependencies on every container start, the entrypoint writes a small stamp file after the first successful installation.
+To avoid re-installing backend dependencies on every container start, the entrypoint writes a small stamp file after successful installation and dependency verification. Changes to the backend requirements or security constraints invalidate the stamp.
+
+### TLS trust and dependency checks
+
+The example requires patched Python 3.14 (at least 3.14.10). The image's Airflow environment and the independent elevata virtual environment both use `security-constraints.txt` to enforce minimum pip and certifi versions for the eMudhra / emSign CA incident. The same constraints apply to backend installations at container startup, and dependency checks fail the build or startup if the respective environment is inconsistent. Rebuild with `docker compose build --pull --no-cache` to refresh system certificates and the base image. See the [Python security announcement](https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576).
+
+Check both environments after starting the scheduler:
+
+```bash
+docker compose exec airflow-scheduler python -m pip check
+docker compose exec airflow-scheduler /opt/airflow/elevata_venv/bin/python -m pip check
+```
 
 ---
 

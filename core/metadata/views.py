@@ -43,7 +43,7 @@ from django.http import JsonResponse, HttpResponse, HttpResponseBadRequest, Http
 from django.shortcuts import get_object_or_404, render, redirect
 from django.template.loader import render_to_string
 from django.urls import reverse
-from django.views.decorators.http import require_POST, require_GET
+from django.views.decorators.http import require_POST, require_GET, require_http_methods
 from sqlalchemy.exc import SQLAlchemyError
 
 from generic import GenericCRUDView
@@ -60,6 +60,16 @@ from metadata.architecture.control import (
 from metadata.architecture.execution_preview import (
   ArchitectureExecutionPreviewError,
   build_architecture_execution_preview,
+)
+from metadata.architecture.identity_repair_ui import (
+  reconciliation_blockers, reconciliation_candidate_keys,
+  require_reconciliation_selection, require_manual_confirmation,
+)
+from metadata.architecture.controlled_rebuild_ui import (
+  initial_load_action_rows,
+  initial_load_candidates,
+  parse_initial_load_confirmation,
+  parse_initial_load_selection,
 )
 from metadata.architecture.execution_impact_presentation import (
   ExecutionImpactPresentationError,
@@ -1299,6 +1309,46 @@ def targetdataset_query_contract_view(request, pk: int):
   return render(request, "metadata/query/targetdataset_query_contract.html", ctx)
 
 
+def _initial_load_available(scope, resolution, preview):
+  """Cheap UI affordance only; never build coverage or a rebuild review here."""
+  if not scope or not resolution or not preview or not preview.gate.can_execute:
+    return False
+  source_target_ids = []
+  for dataset in resolution.execution_order:
+    layer = dataset.target_schema.short_name
+    materialization = dataset.effective_materialization_type
+    if (
+      (layer == "bizcore" or (scope.mode == "all" and layer == "rawcore"))
+      and materialization in {"table", "incremental"}
+      and dataset.incremental_strategy in {"append", "merge", "snapshot"}
+    ):
+      return True
+    if (
+      layer in {"raw", "stage", "rawcore"}
+      and materialization != "external_passthrough"
+      and not dataset.is_hist
+    ):
+      source_target_ids.append(dataset.pk)
+  return bool(source_target_ids) and TargetDatasetInput.objects.filter(
+    target_dataset_id__in=source_target_ids, active=True, source_dataset__incremental=True,
+  ).exists()
+
+
+def _initial_load_scope_params(request):
+  """Do not normalize a missing/malformed operational scope into a global load."""
+  values = request.POST if request.method == "POST" else request.GET
+  mode = values.get("scope_mode")
+  required = {
+    "schema": "schema_short", "target_dataset": "target_dataset_id",
+    "partial_load": "partial_load_name",
+  }
+  params = _architecture_control_scope_params(request)
+  if (mode not in {"all", *required} or mode != params["scope_mode"]
+      or (mode in required and not params.get(required[mode]))):
+    raise ValueError("Select an explicit Architecture Control scope before requesting an Initial Load.")
+  return params
+
+
 @login_required
 @permission_required("metadata.view_targetdataset", raise_exception=True)
 def architecture_control(request):
@@ -1542,8 +1592,22 @@ def architecture_control(request):
   )
   partial_loads = PartialLoad.objects.order_by("name")
 
+  initial_load_available = False
+  if getattr(getattr(request, "user", None), "has_perm", lambda _: False)("metadata.change_targetdataset"):
+    try:
+      initial_load_available = _initial_load_available(scope, execution_scope_resolution, execution_preview)
+    except Exception:
+      # Availability is an optional UI affordance; normal Architecture
+      # Control and its execution gate must remain usable.
+      logger.exception("Could not determine Initial Load availability")
+
   ctx = {
     "title": "Architecture Control",
+    "initial_load_available": initial_load_available,
+    "identity_repair_available": bool(
+      scope and getattr(baseline_resolution, "is_recorded", False)
+      and reconciliation_candidate_keys(getattr(control_context, "report", None))
+    ),
     "scope": scope,
     "scope_mode": scope_mode,
     "scope_selected": scope_selected,
@@ -1888,6 +1952,256 @@ def architecture_control_approval_check(request):
   return _architecture_control_redirect(scope_params)
 
 
+def _identity_repair_context(request):
+  """Use the existing control context, including its dependency mode and runtime."""
+  params = _initial_load_scope_params(request)
+  scope = _architecture_control_scope_from_params(params)
+  context = build_architecture_control_context(
+    scope, **({"dependency_mode": "target_only"} if _architecture_control_no_deps_from_params(params) else {}),
+  )
+  if not reconciliation_candidate_keys(context.report):
+    raise ValueError("No current column-reconciliation policy block in this scope.")
+  if not context.baseline_resolution.is_recorded:
+    raise ValueError("Identity change review requires a recorded architecture baseline.")
+  return params, scope, context
+
+
+@login_required
+@permission_required("metadata.change_targetdataset", raise_exception=True)
+@require_GET
+def architecture_control_identity_review(request):
+  """Review identity impact and offer an explicitly confirmed scoped rebuild."""
+  from metadata.architecture.controlled_rebuild_policy import (
+    assess_identity_rebuild_policy, _propose_assessed_identity_rebuild,
+  )
+  from metadata.architecture.controlled_rebuild_scope import build_controlled_rebuild_graph
+  from metadata.materialization.policy import load_materialization_policy
+
+  ctx = {"title": "Identity change review"}
+  try:
+    params, scope, context = _identity_repair_context(request)
+    ctx.update(
+      scope=scope, scope_params=params, scope_querystring=urlencode(params), runtime_context=context.artifact_context,
+      blockers=reconciliation_blockers(context.report),
+      blocker_rows=tuple({"dataset_key": item.dataset_key, "column_name": item.column_name,
+                          "reason": item.message.split(". Restore", 1)[0]}
+                         for item in reconciliation_blockers(context.report)),
+    )
+    graph = build_controlled_rebuild_graph(current_state=context.current_state)
+    assessment = assess_identity_rebuild_policy(
+      graph=graph, previous_state=context.baseline_resolution.previous_state,
+      current_state=context.current_state, policy=load_materialization_policy(),
+    )
+    # Roots are limited to the currently displayed scope. The impact closure
+    # itself is complete, including consumers outside that scope.
+    roots = tuple(sorted(set(assessment.candidate_root_dataset_keys)
+                         & set(reconciliation_candidate_keys(context.report))))
+    ctx["findings"] = tuple(
+      item for item in assessment.findings
+      if item.dataset_key in set(reconciliation_candidate_keys(context.report))
+    )
+    if roots:
+      proposal = _propose_assessed_identity_rebuild(
+        graph=graph, assessment=assessment, changed_dataset_keys=roots,
+        profile_name=context.artifact_context.profile_name,
+        target_system_short=context.artifact_context.target_system_short,
+        scope_key=scope.key,
+      )
+      resolved = proposal.rebuild_proposal.scope
+      execution_keys = set(context.execution_dataset_keys)
+      ctx.update(
+        identity_proposal=proposal, roots=resolved.root_dataset_keys,
+        affected_keys=resolved.affected_dataset_keys,
+        required_resets=resolved.required_history_reset_dataset_keys,
+        history_review_keys=resolved.history_compatibility_review_dataset_keys,
+        outside_execution_keys=tuple(sorted(set(resolved.affected_dataset_keys) - execution_keys)),
+        remaining_findings=tuple(item for item in assessment.findings
+          if item.decision_index in proposal.remaining_scope_blocker_indexes),
+      )
+      # Reset targets are proposed, never implicitly confirmed. The POST
+      # must confirm each table and the complete reviewed execution.
+      from metadata.architecture.identity_rebuild_execution import (
+        build_identity_execution_context, build_identity_rebuild_review_from_context, identity_rebuild_action_rows,
+      )
+      from metadata.architecture.execution_preview import resolve_architecture_execution_scope
+      from metadata.architecture.controlled_rebuild_ui import rebuild_issue_rows
+      try:
+        no_deps = _architecture_control_no_deps_from_params(params)
+        resolution = context.execution_scope_resolution or resolve_architecture_execution_scope(scope, no_deps=no_deps)
+        repair_context, preview, repair_resolution = build_identity_execution_context(
+          scope, changed_dataset_keys=roots, selected_resolution=resolution,
+          selected_context=context,
+        )
+        review = build_identity_rebuild_review_from_context(
+          scope, context=repair_context, preview=preview, execution_scope_resolution=repair_resolution,
+          changed_dataset_keys=roots, reset_history_dataset_keys=resolved.affected_history_dataset_keys,
+        )
+        ctx.update(
+          identity_review=review, identity_request_roots=roots,
+          reset_keys=review.proposal.plan.history_reset_dataset_keys,
+          review_fingerprint=review.fingerprint, preview_fingerprint=preview.preview_fingerprint,
+          action_rows=identity_rebuild_action_rows(review),
+          issues=rebuild_issue_rows(review.issues),
+        )
+      except (ArchitectureControlError, ArchitectureExecutionPreviewError, ValueError) as exc:
+        ctx["identity_execution_error"] = str(exc)
+  except (ArchitectureControlError, ValueError) as exc:
+    ctx["error_message"] = str(exc)
+  except Exception:
+    logger.exception("Identity change review failed")
+    ctx["error_message"] = "Could not prepare the identity change review. See the application log."
+  return render(request, "metadata/architecture/architecture_control_identity_review.html", ctx)
+
+
+@login_required
+@permission_required("metadata.change_targetdataset", raise_exception=True)
+@require_http_methods(["GET", "POST"])
+def architecture_control_reconcile(request):
+  """Administrative attestation of an independently completed physical migration."""
+  from metadata.architecture.reconciliation import (
+    reconciliation_scope, reconciliation_payload, verify_reconciliation_scope, commit_reconciliation,
+  )
+  from metadata.config.profiles import load_profile
+  from metadata.config.targets import get_target_system
+  import json
+
+  # Reconciliation advances applied state without running the normal load;
+  # it is an administrative operation, not a regular dataset edit.
+  if not request.user.is_superuser:
+    from django.core.exceptions import PermissionDenied
+    raise PermissionDenied("Architecture reconciliation requires an administrator.")
+
+  ctx = {"title": "Reconcile migrated datasets"}
+  try:
+    params, scope, context = _identity_repair_context(request)
+    candidates = reconciliation_candidate_keys(context.report)
+    ctx.update(
+      scope=scope, scope_params=params, scope_querystring=urlencode(params),
+      runtime_context=context.artifact_context, candidate_keys=candidates,
+      blockers=reconciliation_blockers(context.report),
+    )
+    if request.method == "POST":
+      phase = request.POST.get("reconciliation_phase")
+      if phase not in {"review", "confirm"}:
+        raise ValueError("Choose Review or Confirm reconciliation.")
+      keys = require_reconciliation_selection(request.POST.getlist("reconcile_dataset"), report=context.report)
+      reason = str(request.POST.get("reconciliation_reason") or "").strip()
+      expected = request.POST.get("reconciliation_fingerprint")
+      if phase == "confirm":
+        require_manual_confirmation(
+          phase=phase, confirmed=request.POST.get("reconciliation_attested"),
+          fingerprint=expected, reason=reason,
+        )
+
+      profile = load_profile(None)
+      system = get_target_system(None)
+      runtime = context.artifact_context
+      if profile.name != runtime.profile_name or system.short_name != runtime.target_system_short:
+        raise ValueError("Active reconciliation target changed. Refresh Architecture Control.")
+      store = context.state_store
+      current = context.current_state
+      previous = store.load()
+      if previous is None or previous != context.baseline_resolution.previous_state:
+        raise ValueError("Recorded architecture baseline changed. Refresh Architecture Control.")
+      keys = reconciliation_scope(current=current, previous=previous, dataset_keys=keys)
+      verified = verify_reconciliation_scope(
+        current=current, scope=keys, dialect=get_active_dialect(system.type), target_system=system,
+      )
+      review = reconciliation_payload(
+        context=runtime, previous=previous, current=current, scope=keys,
+        verified_metadata_fingerprint=verified,
+      )
+      if phase == "confirm":
+        if expected != review["reconciliation_fingerprint"]:
+          raise ValueError("Reconciliation fingerprint changed. Review the current selection again.")
+        receipt = commit_reconciliation(
+          store=store, previous=previous, current=current, scope=keys, review=review,
+          reason=f"{_approval_actor_name(request.user)}: {reason}",
+        )
+        messages.success(request, "Selected architecture contracts reconciled." if receipt
+                         else "Selected architecture contracts already match the recorded state.")
+        return _architecture_control_redirect(params)
+      ctx.update(
+        review=review, selected_keys=keys,
+        contract_json=json.dumps(review["dataset_contracts"], indent=2, ensure_ascii=False),
+      )
+  except (ArchitectureControlError, ValueError) as exc:
+    ctx["error_message"] = str(exc)
+  except Exception:
+    logger.exception("Architecture reconciliation failed")
+    ctx["error_message"] = "Reconciliation could not complete. See the application log."
+  return render(request, "metadata/architecture/architecture_control_reconcile.html", ctx)
+
+
+@login_required
+@permission_required("metadata.change_targetdataset", raise_exception=True)
+@require_http_methods(["GET", "POST"])
+def architecture_control_initial_load(request):
+  """Read-only Initial Load selection and review in the existing control scope."""
+  from metadata.architecture.controlled_rebuild_review import build_controlled_rebuild_review
+  from metadata.architecture.controlled_rebuild_ui import rebuild_issue_rows
+  from metadata.architecture.controlled_rebuild_scope import build_controlled_rebuild_graph
+  from metadata.architecture.execution_preview import resolve_architecture_execution_scope
+
+  ctx = {"title": "Initial Load", "scope_querystring": "", "scope_params": {}}
+  try:
+    params = _initial_load_scope_params(request)
+    scope = _architecture_control_scope_from_params(params)
+    no_deps = _architecture_control_no_deps_from_params(params)
+    ctx.update(
+      scope=scope, scope_params=params, scope_querystring=urlencode(params),
+      execution_no_deps=no_deps,
+    )
+    if request.method == "POST":
+      selection = parse_initial_load_selection(request.POST, scope_mode=scope.mode)
+      review = build_controlled_rebuild_review(scope, no_deps=no_deps, **selection.review_kwargs())
+      proposal = review.proposal
+      action_rows = initial_load_action_rows(proposal.plan.actions, review.execution_selection)
+      ctx.update(
+        profile_name=proposal.plan.profile_name, target_system_short=proposal.plan.target_system_short,
+        review=review, selection=selection,
+        review_fingerprint=review.fingerprint,
+        action_rows=action_rows,
+        configured_count=len(proposal.plan.actions) - len(action_rows),
+        history_keys=proposal.scope.affected_history_dataset_keys,
+        reset_keys=proposal.plan.history_reset_dataset_keys,
+        issues=rebuild_issue_rows(review.issues),
+      )
+    else:
+      resolution = resolve_architecture_execution_scope(scope, no_deps=no_deps)
+      context = build_architecture_control_context(
+        scope, execution_dataset_keys=resolution.execution_dataset_keys,
+        dependency_mode=resolution.dependency_mode,
+      )
+      preview = build_architecture_execution_preview(
+        scope, control_context=context, no_deps=no_deps, execution_scope_resolution=resolution,
+      )
+      if not preview.gate.can_execute:
+        raise ValueError(preview.gate.message)
+      graph = build_controlled_rebuild_graph(current_state=context.current_state)
+      sources, bizcore = initial_load_candidates(graph, resolution.execution_dataset_keys)
+      source_options = tuple(SourceDataset.objects.filter(pk__in=sources).select_related(
+        "source_system").order_by("source_system__short_name", "schema_name", "source_dataset_name")) if sources else ()
+      if {item.pk for item in source_options} != set(sources):
+        raise ValueError("Source dataset selection changed. Refresh Architecture Control.")
+      all_available = scope.mode == "all" and bool(sources or bizcore or any(
+        node.layer == "rawcore" and node.incremental_table
+        and node.dataset_key in resolution.execution_dataset_keys for node in graph.nodes
+      ))
+      ctx.update(
+        profile_name=context.artifact_context.profile_name,
+        target_system_short=context.artifact_context.target_system_short,
+        source_options=source_options, bizcore_options=bizcore,
+        all_available=all_available, selection_available=bool(sources or bizcore),
+      )
+  except (ArchitectureControlError, ArchitectureExecutionPreviewError, ValueError) as exc:
+    ctx["error_message"] = str(exc)
+  except Exception:
+    logger.exception("Initial Load review failed")
+    ctx["error_message"] = "Could not prepare the Initial Load review. See the application log."
+  return render(request, "metadata/architecture/architecture_control_initial_load.html", ctx)
+
+
 @login_required
 @permission_required("metadata.change_targetdataset", raise_exception=True)
 @require_POST
@@ -1906,11 +2220,33 @@ def architecture_control_execute(request):
       raise ArchitectureControlledExecutionError(
         "Execution preview is missing. Refresh Architecture Control before executing."
       )
+    kwargs = {}
+    has_identity = any(key.startswith("identity_") for key in request.POST)
+    has_initial = any(key.startswith("initial_load") for key in request.POST)
+    if has_identity and has_initial:
+      raise ArchitectureControlledExecutionError("Identity Rebuild and Initial Load require separate reviews.")
+    if has_identity:
+      from metadata.architecture.identity_rebuild_execution import parse_identity_rebuild_confirmation
+      try:
+        _initial_load_scope_params(request)
+        kwargs["controlled_rebuild_confirmation"] = parse_identity_rebuild_confirmation(request.POST)
+      except ValueError as exc:
+        raise ArchitectureControlledExecutionError(str(exc)) from exc
+    if has_initial:
+      try:
+        _initial_load_scope_params(request)
+        kwargs["controlled_rebuild_confirmation"] = parse_initial_load_confirmation(
+          request.POST, scope_mode=scope.mode,
+        )
+      except ValueError as exc:
+        raise ArchitectureControlledExecutionError(str(exc)) from exc
+
     result = execute_architecture_control_scope(
       scope,
       actor=actor,
       no_deps=execution_no_deps,
       expected_preview_fingerprint=expected_preview,
+      **kwargs,
     )
     execution_result_id = _store_architecture_control_execution_result(
       request,

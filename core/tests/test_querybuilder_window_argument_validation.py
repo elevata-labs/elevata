@@ -119,3 +119,29 @@ def test_required_frame_and_argument_guidance_uses_portable_contract():
   assert any("expects 1..1 args" in issue for issue in issues)
   assert any("requires ORDER BY" in issue for issue in issues)
   assert any("requires an explicit frame" in issue for issue in issues)
+
+@pytest.mark.parametrize("function,datatype,precision,scale,expected", [
+  ("SUM", "BIGINT", None, None, "SUM(CAST(u.product_id AS INT64)) OVER ()"),
+  ("SUM", "DECIMAL", 29, 4, "SUM(CAST(u.product_id AS NUMERIC)) OVER ()"),
+  ("AVG", "DECIMAL", 38, 10, "AVG(CAST(u.product_id AS BIGNUMERIC)) OVER ()"),
+])
+def test_window_numeric_calculation_respects_synchronized_contract(
+  function, datatype, precision, scale, expected, monkeypatch,
+):
+  from metadata.rendering.dialects.bigquery import BigQueryDialect
+
+  node = _window_node(
+    _window_column(function, "result", [_arg(arg_type="column", column_name="product_id")]),
+  )
+  node.node = SimpleNamespace()
+  monkeypatch.setattr(
+    "metadata.rendering.builder._aggregate_output_type_contract",
+    lambda node, name: {
+      "datatype": datatype,
+      "precision": precision,
+      "scale": scale,
+      "max_length": None,
+    },
+  )
+  items = _build_window_select_items(node, "u")
+  assert BigQueryDialect().render_expr(items[0].expr) == expected

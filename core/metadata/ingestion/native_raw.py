@@ -51,7 +51,13 @@ from metadata.ingestion.runtime_state import (
   ensure_load_run_log_table_once,
   ensure_target_schema_once,
 )
-from metadata.ingestion.landing import render_param_insert_sql, land_raw_json_records
+from metadata.ingestion.batches import insert_raw_batches
+from metadata.ingestion.file_read_limits import read_bounded_file_bytes
+from metadata.ingestion.extraction import (
+  SourceExtractionMode, applies_increment_filter, validate_source_extraction_mode,
+  require_native_relational_full_extraction,
+)
+from metadata.ingestion.landing import prepare_raw_batch_insert, land_raw_json_records
 from metadata.ingestion.normalization import (
   normalize_column_name,
   normalize_records_keep_payload,
@@ -67,7 +73,7 @@ def _now_utc():
 
 def _read_bytes(uri: str, *, max_bytes: int = 10_000_000) -> bytes:
   """
-  Best-effort reader for file-like URIs.
+  Bounded reader for file-like URIs. Oversized files fail instead of being truncated.
   Supports:
     - http(s)://...
     - file://...
@@ -77,8 +83,7 @@ def _read_bytes(uri: str, *, max_bytes: int = 10_000_000) -> bytes:
   p = urllib.parse.urlparse(uri or "")
   if p.scheme in ("http", "https"):
     with urllib.request.urlopen(uri, timeout=60) as resp:
-      data = resp.read(max_bytes + 1)
-    return data[:max_bytes]
+      return read_bounded_file_bytes(resp, max_bytes=max_bytes)
 
   if uri.startswith("file://"):
     uri = uri[len("file://"):]
@@ -92,7 +97,7 @@ def _read_bytes(uri: str, *, max_bytes: int = 10_000_000) -> bytes:
     raise ValueError(f"File not found: {uri}")
 
   with open(uri, "rb") as f:
-    return f.read(max_bytes)
+    return read_bounded_file_bytes(f, max_bytes=max_bytes)
 
 
 def _suffix_from_uri(uri: str) -> str:
@@ -297,12 +302,20 @@ def ingest_raw_relational(
   target_engine=None,
   meta_log_ensure_state: set[tuple[str, str]] | None = None,
   schema_ensure_state: set[tuple[str, str]] | None = None,
+  extraction_mode: SourceExtractionMode = "configured",
   **kwargs,
 ) -> dict[str, object]:
   """
   Relational/native RAW ingestion (Source DB -> RAW landing table).
   With externally provided td/load_run_id/batch_run_id to keep orchestration stable.
+  Full extraction bypasses the increment filter for this invocation only.
+  Both modes use the ordinary RAW landing and native batch insertion path.
   """
+  mode = validate_source_extraction_mode(extraction_mode)
+  if mode == "full":
+    require_native_relational_full_extraction(source_dataset=source_dataset, target_dataset=td)
+    if type(chunk_size) is not int or chunk_size <= 0:
+      raise ValueError("Full extraction requires a positive chunk size.")
   target_dialect = dialect
   if target_engine is None:
     target_engine = target_dialect.get_execution_engine(target_system)
@@ -318,6 +331,8 @@ def ingest_raw_relational(
   src_col_names = [c.source_column_name for c in src_cols_qs]
 
   if not src_col_names:
+    if mode == "full":
+      raise ValueError("Full extraction requires integrated source columns.")
     return {
       "status": "skipped",
       "reason": "no_integrated_columns",
@@ -330,11 +345,7 @@ def ingest_raw_relational(
   src_schema = source_dataset.schema_name
   src_table = source_dataset.source_dataset_name
 
-  portable_increment = getattr(source_dataset, "portable_increment_filter", None)
-  apply_increment = bool(
-    getattr(source_dataset, "incremental", False)
-    and portable_increment
-  )
+  apply_increment = applies_increment_filter(source_dataset, mode)
 
   cutoff = None
   if apply_increment and source_increment_filter_uses_delta_cutoff(source_dataset):
@@ -355,6 +366,7 @@ def ingest_raw_relational(
     source_column_names=src_col_names,
     source_alias="s",
     delta_cutoff=cutoff,
+    extraction_mode=mode,
   )
 
   # Build INSERT into RAW (DuckDB uses ? placeholders)
@@ -386,11 +398,8 @@ def ingest_raw_relational(
 
   insert_cols = business_col_names + tech_col_names
 
-  insert_sql = render_param_insert_sql(
-    dialect=target_dialect,
-    schema_name=td.target_schema.schema_name,
-    table_name=td.target_dataset_name,
-    target_columns=insert_cols,
+  batch = prepare_raw_batch_insert(
+    dialect=target_dialect, td=td, target_columns=tgt_cols, insert_cols=insert_cols,
   )
 
   started_at = _now_utc()
@@ -443,45 +452,26 @@ def ingest_raw_relational(
         )
       )
 
-    # Stream source rows and insert into RAW in chunks
+    # Keep extraction pages bounded, independently of native write grouping.
+    tech_values = tuple(
+      load_run_id if name == "load_run_id" else loaded_at if name == "loaded_at" else None
+      for name in tech_col_names
+    )
+
+    def prepared_chunks(result):
+      chunk = []
+      for row in result:
+        chunk.append(tuple(row) + tech_values)
+        if len(chunk) >= chunk_size:
+          yield chunk
+          chunk = []
+      if chunk:
+        yield chunk
+
     with source_sa_engine.connect() as conn:
       result = conn.execute(text(src_sql))
-      chunk = []
-
-      for row in result:
-        chunk.append(row)
-        if len(chunk) >= chunk_size:
-          params = []
-          for r in chunk:
-            values = list(tuple(r))
-            for tech_name in tech_col_names:
-              if tech_name == "load_run_id":
-                values.append(load_run_id)
-              elif tech_name == "loaded_at":
-                values.append(loaded_at)
-              else:
-                values.append(None)
-            params.append(tuple(values))
-
-          target_engine.execute_many(insert_sql, params)
-          rows_affected += len(chunk)
-          chunk = []
-
-      if chunk:
-        params = []
-        for r in chunk:
-          values = list(tuple(r))
-          for tech_name in tech_col_names:
-            if tech_name == "load_run_id":
-              values.append(load_run_id)
-            elif tech_name == "loaded_at":
-              values.append(loaded_at)
-            else:
-              values.append(None)
-          params.append(tuple(values))
-
-        target_engine.execute_many(insert_sql, params)
-        rows_affected += len(chunk)
+      for confirmed_rows in insert_raw_batches(target_engine, batch, prepared_chunks(result)):
+        rows_affected += confirmed_rows
 
     finished_at = _now_utc()
     exec_ms = (time.time() - t0) * 1000.0
@@ -536,6 +526,7 @@ def ingest_raw_relational(
       "batch_run_id": batch_run_id,
       "target_dataset": td.target_dataset_name,
       "source_sql": src_sql,
+      **({"source_extraction_mode": mode} if mode == "full" else {}),
     }
 
   except Exception as e:

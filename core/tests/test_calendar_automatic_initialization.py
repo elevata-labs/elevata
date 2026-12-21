@@ -29,6 +29,10 @@ from metadata.services.calendar_runtime import execute_calendar_dataset
 
 
 class CalendarDialect:
+  CALENDAR_INSERT_BATCH_SIZE = 50
+  CALENDAR_INSERT_MAX_ROWS = 100
+  CALENDAR_INSERT_MAX_SQL_BYTES = None
+
   def render_calendar_insert_rows(self, **kwargs):
     return f"INSERT {len(kwargs['rows'])}"
 

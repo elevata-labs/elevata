@@ -26,6 +26,7 @@ import datetime
 import json
 from typing import Any
 
+from metadata.ingestion.batches import NativeBatchInsert, insert_raw_batch
 from metadata.ingestion.json_path import extract_json_path
 from metadata.ingestion.normalization import normalize_param_value
 from metadata.materialization.logging import (
@@ -63,6 +64,28 @@ def render_param_insert_sql(
     table_name,
     target_columns=target_columns,
     values_sql=values_sql,
+  )
+
+
+def prepare_raw_batch_insert(*, dialect, td, target_columns, insert_cols):
+  """Keep physical order and canonical metadata together with the legacy SQL."""
+  types_by_name = {
+    c.target_column_name: getattr(c, "datatype", None)
+    for c in target_columns
+  }
+  schema_name = td.target_schema.schema_name
+  table_name = td.target_dataset_name
+  return NativeBatchInsert(
+    schema_name=schema_name,
+    table_name=table_name,
+    column_names=tuple(insert_cols),
+    column_types=tuple(types_by_name.get(name) for name in insert_cols),
+    parameterized_sql=render_param_insert_sql(
+      dialect=dialect,
+      schema_name=schema_name,
+      table_name=table_name,
+      target_columns=insert_cols,
+    ),
   )
 
 
@@ -202,11 +225,8 @@ def land_raw_json_records(
         )
       )
 
-  insert_sql = render_param_insert_sql(
-    dialect=target_dialect,
-    schema_name=td.target_schema.schema_name,
-    table_name=td.target_dataset_name,
-    target_columns=insert_cols,
+  batch = prepare_raw_batch_insert(
+    dialect=target_dialect, td=td, target_columns=tgt_cols, insert_cols=insert_cols,
   )
 
   rows_inserted = 0
@@ -251,13 +271,13 @@ def land_raw_json_records(
     chunk.append(tuple(values))
 
     if len(chunk) >= chunk_size:
-      target_engine.execute_many(insert_sql, chunk)
+      insert_raw_batch(target_engine, batch, chunk)
 
       rows_inserted += len(chunk)
       chunk = []
 
   if chunk:
-    target_engine.execute_many(insert_sql, chunk)
+    insert_raw_batch(target_engine, batch, chunk)
 
     rows_inserted += len(chunk)
 

@@ -1,0 +1,242 @@
+<!--
+elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+-->
+
+{% extends "base.html" %}
+
+{% block title %}Initial Load · elevata{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-start justify-content-between gap-3 mb-3">
+  <div>
+    <h1 class="h4 mb-1">Initial Load{% if review %} review{% endif %}</h1>
+    {% if scope %}
+      <div class="small text-muted">
+        {{ scope.label }} · {% if execution_no_deps %}Target-only execution{% else %}With dependencies{% endif %}
+      </div>
+    {% endif %}
+    {% if target_system_short %}
+      <div class="small text-muted">Profile: <code>{{ profile_name }}</code> · Target: <code>{{ target_system_short }}</code></div>
+    {% endif %}
+  </div>
+  <a class="btn btn-sm btn-outline-secondary" href="{% url 'architecture_control' %}{% if scope_querystring %}?{{ scope_querystring }}{% endif %}">
+    <i class="bi bi-arrow-left"></i> Architecture Control
+  </a>
+</div>
+
+{% if error_message %}
+  <div class="alert alert-warning">{{ error_message }}</div>
+  {% if scope %}
+    <a class="btn btn-sm btn-outline-primary" href="{% url 'architecture_control_initial_load' %}?{{ scope_querystring }}">Choose datasets again</a>
+  {% endif %}
+{% elif review %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <div class="d-flex align-items-start justify-content-between gap-3 mb-2">
+        <h2 class="h6 mb-0">Execution plan</h2>
+        <a class="small" href="{% url 'architecture_control_initial_load' %}?{{ scope_querystring }}">Change selection</a>
+      </div>
+      <p class="small text-muted">
+        {% if selection.all_datasets %}All incremental datasets in this scope were selected.{% endif %}
+        The following actions apply to this execution only. The scope, dependencies and configured load strategies remain unchanged.
+      </p>
+      {% if action_rows %}
+        <div class="table-responsive">
+          <table class="table table-sm align-middle small mb-2">
+            <thead><tr><th>Dataset</th><th>Action</th>{% if review.execution_selection %}<th>Execution decision</th>{% endif %}</tr></thead>
+            <tbody>
+              {% for action in action_rows %}
+                <tr>
+                  <td><code>{{ action.dataset_key }}</code></td>
+                  <td{% if action.kind == "RESET_HISTORY" %} class="text-danger fw-semibold"{% endif %}>{{ action.label }}</td>
+                  {% if review.execution_selection %}<td>{{ action.effective_decision }}</td>{% endif %}
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+      {% if configured_count %}
+        <div class="small text-muted">{{ configured_count }} other dataset{{ configured_count|pluralize }} follow the ordinary execution policy.</div>
+      {% endif %}
+      {% if not reset_keys %}
+        <div class="small text-success mt-2"><i class="bi bi-shield-check"></i> No history will be reset.</div>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if history_keys %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <details{% if reset_keys %} open{% endif %}>
+          <summary class="fw-semibold small">Change history policy (optional)</summary>
+          <p class="small text-muted mt-2 mb-2">
+            History is preserved unless explicitly selected for reset. A reset permanently removes existing versions from the selected history table and begins history again from the current population.
+          </p>
+          <form method="post" action="{% url 'architecture_control_initial_load' %}" id="initial-load-history-form">
+            {% csrf_token %}
+            {% include "metadata/partials/_initial_load_scope_fields.html" %}
+            {% include "metadata/partials/_initial_load_selection_fields.html" %}
+            {% for key in history_keys %}
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="initial_load_reset_history" value="{{ key }}"
+                       id="history-policy-{{ forloop.counter }}"{% if key in reset_keys %} checked{% endif %}>
+                <label class="form-check-label small" for="history-policy-{{ forloop.counter }}">Reset <code>{{ key }}</code></label>
+              </div>
+            {% endfor %}
+            <button type="submit" class="btn btn-sm btn-outline-primary mt-2">Review history selection</button>
+            <div class="small text-muted mt-1" id="initial-load-history-hint">Changes to this selection must be reviewed before they take effect.</div>
+          </form>
+        </details>
+      </div>
+    </div>
+  {% endif %}
+
+  {% if not review.can_confirm %}
+    <div class="alert alert-warning">
+      <div class="fw-semibold mb-2">Initial Load cannot be executed</div>
+      {% if issues %}
+        <ul class="small mb-0">
+          {% for issue in issues %}
+            <li>{{ issue.label }}{% if issue.dataset_key %}: <code>{{ issue.dataset_key }}</code>{% endif %}{% if issue.detail %} — {{ issue.detail }}{% endif %}</li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <div class="small">No qualified execution selection is available.</div>
+      {% endif %}
+    </div>
+  {% else %}
+    <form method="post" action="{% url 'architecture_control_execute' %}" id="initial-load-execution-form">
+      {% csrf_token %}
+      {% include "metadata/partials/_initial_load_scope_fields.html" %}
+      {% include "metadata/partials/_initial_load_selection_fields.html" %}
+      <input type="hidden" name="initial_load" value="1">
+      <input type="hidden" name="preview_fingerprint" value="{{ review.architecture_preview_fingerprint }}">
+      <input type="hidden" name="initial_load_review_fingerprint" value="{{ review_fingerprint }}">
+      {% if reset_keys %}
+        <div class="alert alert-danger">
+          <div class="fw-semibold mb-2"><i class="bi bi-exclamation-triangle"></i> Confirm permanent history reset</div>
+          {% for key in reset_keys %}
+            <input type="hidden" name="initial_load_reset_history" value="{{ key }}">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" name="initial_load_confirm_reset" value="{{ key }}"
+                     id="history-confirm-{{ forloop.counter }}" required>
+              <label class="form-check-label" for="history-confirm-{{ forloop.counter }}">
+                I confirm dropping and recreating <code>{{ key }}</code>, including loss of existing history.
+              </label>
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+      <p class="small text-muted">The current scope and review will be checked again before execution. Runtime coverage checks remain mandatory.</p>
+      <button type="submit" id="initial-load-execution-button" class="btn btn-sm {% if reset_keys %}btn-danger{% else %}btn-primary{% endif %}">
+        <i class="bi bi-play-circle"></i> Execute Initial Load{% if reset_keys %} with History Reset{% endif %}
+      </button>
+      <a class="btn btn-sm btn-outline-secondary ms-1" href="{% url 'architecture_control' %}?{{ scope_querystring }}">Cancel</a>
+      <div id="initial-load-running" class="alert alert-info small d-none mt-3">Initial Load is running. Larger scopes can take several minutes.</div>
+    </form>
+    <script>
+      (() => {
+        const form = document.getElementById("initial-load-execution-form");
+        const button = document.getElementById("initial-load-execution-button");
+        const notice = document.getElementById("initial-load-running");
+        const originalLabel = button.innerHTML;
+        const historyForm = document.getElementById("initial-load-history-form");
+        const historyChoices = historyForm ? Array.from(historyForm.querySelectorAll('input[type="checkbox"]')) : [];
+        const changedHistory = () => historyChoices.some(input => input.checked !== input.defaultChecked);
+        const syncHistory = () => {
+          button.disabled = changedHistory();
+          const hint = document.getElementById("initial-load-history-hint");
+          if (hint) {
+            hint.textContent = changedHistory()
+              ? "Review the changed history selection before executing."
+              : "Changes to this selection must be reviewed before they take effect.";
+            hint.classList.toggle("text-warning", changedHistory());
+          }
+        };
+        if (historyForm) historyForm.addEventListener("change", syncHistory);
+        form.addEventListener("submit", (event) => {
+          if (changedHistory() || !window.confirm("Execute the reviewed Initial Load for this scope?")) {
+            event.preventDefault();
+            return;
+          }
+          button.disabled = true;
+          button.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span> Running Initial Load…';
+          notice.classList.remove("d-none");
+        });
+        window.addEventListener("pageshow", () => {
+          button.innerHTML = originalLabel;
+          notice.classList.add("d-none");
+          syncHistory();
+        });
+        syncHistory();
+      })();
+    </script>
+  {% endif %}
+{% else %}
+  <p class="small text-muted">
+    Choose the incremental datasets to process in full for this execution only. All other datasets in the current execution scope retain their configured behavior. History is preserved by default.
+  </p>
+  {% if all_available %}
+    <form method="post" action="{% url 'architecture_control_initial_load' %}" class="mb-3">
+      {% csrf_token %}
+      {% include "metadata/partials/_initial_load_scope_fields.html" %}
+      <input type="hidden" name="initial_load_all" value="1">
+      <button type="submit" class="btn btn-sm btn-outline-primary">Review all incremental datasets</button>
+    </form>
+  {% endif %}
+  {% if selection_available %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <form method="post" action="{% url 'architecture_control_initial_load' %}">
+          {% csrf_token %}
+          {% include "metadata/partials/_initial_load_scope_fields.html" %}
+          {% if source_options %}
+            <h2 class="h6">Source datasets</h2>
+            <div class="small text-muted mb-2">Full extraction without the increment filter and rebuild of eligible Rawcore datasets in scope.</div>
+            {% for source in source_options %}
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="initial_load_source" value="{{ source.pk }}" id="initial-source-{{ source.pk }}">
+                <label class="form-check-label" for="initial-source-{{ source.pk }}">
+                  <code>{{ source.source_system.short_name }} · {% if source.schema_name %}{{ source.schema_name }}.{% endif %}{{ source.source_dataset_name }}</code>
+                </label>
+              </div>
+            {% endfor %}
+          {% endif %}
+          {% if bizcore_options %}
+            <h2 class="h6{% if source_options %} mt-3{% endif %}">Bizcore datasets</h2>
+            <div class="small text-muted mb-2">Full rebuild of the selected Bizcore datasets. Upstream execution follows the existing dependency mode.</div>
+            {% for key in bizcore_options %}
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" name="initial_load_bizcore" value="{{ key }}" id="initial-bizcore-{{ forloop.counter }}">
+                <label class="form-check-label" for="initial-bizcore-{{ forloop.counter }}"><code>{{ key }}</code></label>
+              </div>
+            {% endfor %}
+          {% endif %}
+          <button type="submit" class="btn btn-sm btn-primary mt-3">Review selected datasets</button>
+        </form>
+      </div>
+    </div>
+  {% elif not all_available %}
+    <div class="alert alert-secondary">No eligible incremental source or Bizcore dataset in this execution scope.</div>
+  {% endif %}
+{% endif %}
+{% endblock %}

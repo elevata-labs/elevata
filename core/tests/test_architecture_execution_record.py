@@ -399,3 +399,22 @@ def test_execution_record_persists_exact_execution_scope_evidence() -> None:
     ],
   }
   assert record.scope_mode == "partial_load"
+
+
+def test_controlled_rebuild_review_and_confirmation_are_part_of_record_fingerprint():
+  from dataclasses import replace
+
+  ordinary = build_architecture_execution_record(_result())
+  assert ordinary.to_dict()["record_version"] == 1
+  assert "controlled_rebuild" not in ordinary.to_dict()
+  audit = {
+    "review": {"review_fingerprint": "review-123", "history_reset_dataset_keys": ["rawcore.customer_hist"]},
+    "confirmed_history_reset_dataset_keys": ["rawcore.customer_hist"],
+  }
+  rebuild = replace(ordinary, controlled_rebuild=audit)
+  payload = rebuild.to_dict()
+  assert payload["record_version"] == 5
+  assert payload["controlled_rebuild"] == audit
+  assert rebuild.record_fingerprint != ordinary.record_fingerprint
+  different = replace(rebuild, controlled_rebuild={**audit, "confirmed_history_reset_dataset_keys": []})
+  assert different.record_fingerprint != rebuild.record_fingerprint

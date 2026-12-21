@@ -15,11 +15,13 @@ Key design goals:
 - Deterministic execution order  
 - Explicit separation of planning and execution  
 - Clear failure and retry semantics  
-- Non-destructive, best-effort behavior  
+- Explicit, policy-gated destructive operations and safe failure handling  
 - Metadata-first observability  
 - Dialect-agnostic orchestration logic
 
-Execution is **not** embedded in SQL generation and **not** dialect-specific. Dialects remain adapters, never logic carriers.
+Execution orchestration is **not** embedded in SQL generation and remains dialect-agnostic. Dialects own physical SQL and native transport capabilities, not the modeled business logic or dependency and approval decisions.
+
+Native RAW acquisition uses bounded, capability-qualified target writers. Adaptive selection and Calendar write batching optimize physical execution without changing the execution scope or declared load policy. Confirmed writes, failures and cleanup diagnostics remain distinct; a bounded batch is not evidence of atomic replacement of the entire landing. See [Load SQL Architecture](load_sql_architecture.md) for transport and recovery semantics.
 
 ---
 
@@ -552,6 +554,8 @@ Calendar Definitions own generated Bizcore tables and ordinary Serving views. Ca
 
 Range planning, validation of existing rows, missing-date insertion and configured retention are handled by the Calendar runtime. Initialization is the repair path for invalid Calendar content. The physical Calendar load is distinct from Metric Time Context evaluation.
 
+Calendar INSERT batching is dialect-owned. BigQuery and Databricks group up to 1,000 generated rows per INSERT to reduce statement execution overhead, splitting batches further when the rendered UTF-8 SQL exceeds the dialect's conservative 512 KiB budget. Databricks Calendar inserts use rendered literals, not the bound parameters used by RAW ingestion. Other dialects retain the conservative default of 50 rows (maximum 100). This changes only statement grouping; deterministic generation, content verification, range completeness and retention safeguards remain unchanged.
+
 See [Semantic Layer & Catalog](semantic_layer.md).
 
 ## 🔧 14. Design Summary
@@ -559,7 +563,7 @@ See [Semantic Layer & Catalog](semantic_layer.md).
 The execution architecture of elevata is:
 
 - explicit, not implicit  
-- deterministic, not heuristic  
+- deterministic in its declared scope, dependencies and execution contracts  
 - metadata-driven, not SQL-driven  
 - bound to immutable scheduler contracts  
 - active-only at execution time  

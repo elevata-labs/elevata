@@ -85,7 +85,12 @@ Contact: <https://github.com/elevata-labs/elevata>.
       </div>
       <div class="col-md-4">
         <div class="text-muted">Scope</div>
-        <code>{{ record.scope_key }}</code>
+        {% if payload.controlled_rebuild.review.proposal.plan.intent == "IDENTITY_REBUILD" %}
+          Identity Rebuild ({{ payload.execution_scope.execution_dataset_keys|length }} datasets)
+          <div class="small text-muted">Selected control scope: <code>{{ record.scope_key }}</code></div>
+        {% else %}
+          <code>{{ record.scope_key }}</code>
+        {% endif %}
       </div>
       <div class="col-md-4">
         <div class="text-muted">Report fingerprint</div>
@@ -118,6 +123,40 @@ Contact: <https://github.com/elevata-labs/elevata>.
     </div>
   </div>
 </div>
+
+{% if payload.controlled_rebuild %}
+  <div class="card mb-4">
+    <div class="card-body">
+      <div class="fw-semibold mb-2">{% if payload.controlled_rebuild.review.proposal.plan.intent == "IDENTITY_REBUILD" %}Identity Rebuild{% else %}Initial Load{% endif %}</div>
+      <div class="small mb-2">
+        {% if payload.controlled_rebuild.review.proposal.plan.intent == "IDENTITY_REBUILD" %}Changed identity contracts{% elif payload.controlled_rebuild.review.proposal.all_datasets %}All incremental datasets{% else %}Selected incremental datasets{% endif %}
+        · {% if payload.controlled_rebuild.confirmed_history_reset_dataset_keys %}History reset confirmed{% else %}No history reset requested{% endif %}
+      </div>
+      {% if payload.controlled_rebuild.confirmed_history_reset_dataset_keys %}
+        <div class="small text-danger mb-2">
+          Confirmed resets:
+          {% for key in payload.controlled_rebuild.confirmed_history_reset_dataset_keys %}<code>{{ key }}</code>{% if not forloop.last %}, {% endif %}{% endfor %}
+        </div>
+      {% endif %}
+      <details>
+        <summary class="small fw-semibold">Recorded dataset outcomes</summary>
+        <div class="table-responsive mt-2">
+          <table class="table table-sm align-middle small mb-0">
+            <thead><tr><th>Dataset</th><th>Action</th><th>Status</th></tr></thead>
+            <tbody>
+              {% for outcome in payload.execution_outcomes %}
+                {% if outcome.controlled_rebuild_action and outcome.controlled_rebuild_action != "CONFIGURED_LOAD" %}
+                  <tr><td><code>{{ outcome.dataset }}</code></td><td>{{ outcome.controlled_rebuild_action }}</td><td>{{ outcome.status }}</td></tr>
+                {% endif %}
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="small text-muted mt-1">Only reported rebuild actions are shown here. Download JSON for the complete review and outcomes.</div>
+      </details>
+    </div>
+  </div>
+{% endif %}
 
 <div class="row g-4 mb-4">
   <div class="col-lg-6">

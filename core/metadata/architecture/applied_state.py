@@ -23,7 +23,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .diff import diff_architecture_states
 from .report_builder import scoped_semantic_contract
@@ -246,13 +246,22 @@ def persist_applied_architecture_state(
   allow_rebase: bool = True,
   approved_retirement: AppliedRetirementSelection | None = None,
   allow_already_applied: bool = False,
+  preserve_semantic_contract: bool = False,
 ) -> tuple[ArchitectureState | None, ArchitectureState | None]:
   """Commit applied outcomes against the baseline used for execution.
 
   Only unrelated structural changes may be rebased. Full-scope reviews,
   retirement approvals and concurrent semantic changes retain strict snapshot
   binding. The lock protects state persistence, not physical dataset writes.
+
+  A separately authorized physical Identity Rebuild preserves the recorded
+  semantic snapshot. Its pending semantic changes require normal review and
+  approval rather than being adopted by successful physical dataset outcomes.
   """
+  if preserve_semantic_contract and (
+      expected_state is None or allow_rebase or approved_retirement is not None
+      or allow_already_applied):
+    raise ValueError("Preserving the semantic contract requires an exclusive recorded-baseline update.")
   keys = set(dataset_keys)
   retired = set(approved_retirement.dataset_keys) if approved_retirement else set()
   relevant = set(relevant_dataset_keys) | keys | retired
@@ -290,6 +299,8 @@ def persist_applied_architecture_state(
       previous_state=expected_state, current_state=current_state,
       dataset_keys=keys, complete_scope=complete_scope, retired_dataset_keys=retired,
     )
+    if preserve_semantic_contract:
+      proposed = replace(proposed, semantic_contract=expected.semantic_contract)
     if recorded == expected_state:
       return proposed
 

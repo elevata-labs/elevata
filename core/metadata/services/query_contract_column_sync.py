@@ -770,33 +770,18 @@ class QueryContractColumnSyncService:
       return self._infer_types_from_node(head)
 
     out: dict[str, dict[str, Any]] = {}
-    nodes = list(QueryNode.objects.filter(target_dataset_id=td_id).only("id", "node_type"))
+    nodes = list(QueryNode.objects.filter(target_dataset_id=td_id).only("id", "node_type", "active"))
 
     for n in nodes:
       nt = (getattr(n, "node_type", "") or "").strip().lower()
 
       if nt == "window":
         win = getattr(n, "window", None)
-        if not win:
+        if not win or not getattr(n, "active", True):
           continue
-        try:
-          cols = list(win.columns.all().order_by("ordinal_position", "id"))
-        except Exception:
-          cols = []
-        for c in cols:
-          out_name = (getattr(c, "output_name", "") or "").strip()
-          if not out_name:
-            continue
-          fn_raw = (
-            getattr(c, "function", None)
-            or getattr(c, "window_function", None)
-            or getattr(c, "op", None)
-            or ""
-          )
-
-          fn = self._norm_fn(fn_raw)
-          if fn in ("row_number", "rownumber", "rank", "dense_rank", "denserank"):
-            out[_norm(out_name)] = {"datatype": self._best_integer_datatype()}
+        inp = getattr(win, "input_node", None)
+        input_types = self._infer_types_from_node(inp) if inp else {}
+        out.update(self._infer_window_output_types(win, input_types))
 
       elif nt == "aggregate":
         agg = getattr(n, "aggregate", None)
@@ -850,6 +835,47 @@ class QueryContractColumnSyncService:
           out[_norm(out_name)] = {"datatype": "STRING"}
 
     return out 
+
+
+  def _infer_window_output_types(
+    self, win, input_types: dict[str, dict[str, Any]],
+  ) -> dict[str, dict[str, Any]]:
+    """Infer window outputs from the input-node types, using canonical aggregate rules."""
+    out: dict[str, dict[str, Any]] = {}
+    if win is None:
+      return out
+    for col in win.columns.all().order_by("ordinal_position", "id"):
+      if not getattr(col, "active", True):
+        continue
+      name = _norm(getattr(col, "output_name", "") or "")
+      if not name:
+        continue
+      fn = self._norm_fn(
+        getattr(col, "function", None)
+        or getattr(col, "window_function", None)
+        or getattr(col, "op", None)
+        or ""
+      )
+      if fn in ("row_number", "rownumber", "rank", "dense_rank", "denserank", "ntile", "count"):
+        out[name] = {"datatype": self._best_integer_datatype()}
+        continue
+
+      # Navigation and aggregate functions use the first positional argument.
+      # LAG/LEAD offsets and default values do not determine the result type.
+      args = getattr(col, "args", None)
+      ordered_args = list(args.all().order_by("ordinal_position", "id")) if args is not None else []
+      arg = ordered_args[0] if ordered_args else None
+      input_type = None
+      if arg is not None and (getattr(arg, "arg_type", "") or "").strip().lower() == "column":
+        input_type = input_types.get(_norm(getattr(arg, "column_name", "") or ""))
+
+      if fn in ("lag", "lead", "first_value", "last_value"):
+        out[name] = dict(input_type) if input_type else {"datatype": "STRING"}
+      elif fn in ("sum", "avg", "min", "max"):
+        out[name] = self._infer_aggregate_result_type(fn, input_type)
+      else:
+        out[name] = {"datatype": "STRING"}
+    return out
 
 
   # ------------------------------------------------------------
@@ -1033,37 +1059,10 @@ class QueryContractColumnSyncService:
     # -----------------------------
     if node_type == "window":
       win = getattr(node, "window", None)
-
-      # inherit upstream types first
       inp = getattr(win, "input_node", None)
-      if inp:
-        out.update(self._infer_types_from_node(inp))
-
-      cols = []
-      try:
-        cols = list(win.columns.all().order_by("ordinal_position", "id"))
-      except Exception:
-        cols = []
-
-      for c in cols:
-        out_name = (getattr(c, "output_name", "") or "").strip()
-        if not out_name:
-          continue
-
-        fn_raw = (
-          getattr(c, "function", None)
-          or getattr(c, "window_function", None)
-          or getattr(c, "op", None)
-          or ""
-        )
-        fn = self._norm_fn(fn_raw)
-
-        if fn in ("row_number", "rownumber", "rank", "dense_rank", "denserank"):
-          out[_norm(out_name)] = {"datatype": self._best_integer_datatype()}
-        else:
-          # Make window output deterministic (otherwise it falls back later)
-          out[_norm(out_name)] = {"datatype": "STRING"}
-
+      upstream_types = self._infer_types_from_node(inp) if inp else {}
+      out.update(upstream_types)
+      out.update(self._infer_window_output_types(win, upstream_types))
       return out
 
     # -----------------------------

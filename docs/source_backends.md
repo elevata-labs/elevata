@@ -42,8 +42,8 @@ SEC_DEV_CONN_MSSQL_SAP=mssql+pyodbc://user:pwd@sql01,1433/SAPDB?driver=ODBC%20Dr
 
 | Type | Label | Driver / Package | Reflection Support | Example URI |
 |------|--------|------------------|--------------------|-------------|
-| `bigquery` | Google BigQuery | `pybigquery` | ✅ Columns only | `bigquery://project-id` |
-| `databricks` | Databricks SQL (beta) | `sqlalchemy-databricks` | ⚠️ Columns only | `databricks://token:<TOKEN>@<host>?http_path=/sql/1.0/warehouses/<id>` |
+| `bigquery` | Google BigQuery | `sqlalchemy-bigquery` | ✅ Columns only | `bigquery://project-id` |
+| `databricks` | Databricks SQL (beta) | `databricks-sqlalchemy` | ⚠️ Columns only | `databricks://token:<TOKEN>@<host>?http_path=/sql/1.0/warehouses/<id>&catalog=<catalog>&schema=<schema>` |
 | `duckdb` | DuckDB | `duckdb-engine` | ✅ Full | `duckdb:///C:/data/local.duckdb` |
 | `mssql` | Microsoft SQL Server | `pyodbc` | ✅ Full | `mssql+pyodbc://user:pwd@host,1433/db?driver=ODBC%20Driver%2018%20for%20SQL%20Server` |
 | `mysql` | MySQL / MariaDB | `mysqlclient` or `pymysql` | ✅ Full | `mysql+pymysql://user:pwd@localhost:3306/db` |
@@ -61,7 +61,9 @@ SEC_DEV_CONN_MSSQL_SAP=mssql+pyodbc://user:pwd@sql01,1433/SAPDB?driver=ODBC%20Dr
 - Backslashes in paths should be replaced by slashes (`C:/path/file.db`).  
 - SSL parameters and special driver arguments can be appended via query params.  
 - For cloud systems (e.g. Snowflake, BigQuery, Databricks), credentials and tokens can be stored in `.env` or a vault.  
-- For BigQuery, SQLAlchemy-based reflection is used for schema and column discovery. Execution as a target backend is described separately.
+- For BigQuery, the maintained `sqlalchemy-bigquery` dialect is used for SQLAlchemy-based source metadata discovery and extraction. Native target execution uses `google-cloud-bigquery` independently of the SQLAlchemy dialect.  
+- Install BigQuery support using `pip install -r requirements/bigquery.txt`. When upgrading an existing environment that still contains the legacy `pybigquery` package, remove it with `pip uninstall pybigquery` to avoid competing registrations of the `bigquery` SQLAlchemy dialect. Existing `bigquery://` connection URLs remain in use.  
+- The BigQuery Storage client is an optional dependency for efficient retrieval of large query results. It is not required for metadata reflection or native Parquet load jobs. A missing Storage client warning alone does not indicate a failed connection.
 
 ---
 
@@ -91,7 +93,7 @@ elevata supports file-based sources for native RAW ingestion. The file type is d
 | `parquet` | Parquet | **local path** or `file://` |
 | `excel` | Excel (`.xlsx`, `.xlsm`) | Sheet and header configurable |
 
-> RAW landing is **always Full Replace**: Drop/Create/Truncate/Insert.
+> Native RAW acquisition uses **Full Replace** of the extracted landing contents. Depending on the dialect and ingestion path, the runtime recreates or empties the landing before writing. Incremental extraction changes the input scope, not the replacement semantics. External RAW population is not performed by elevata; its physical contract is subject to separate non-destructive checks. See [Load SQL Architecture](load_sql_architecture.md) and [Schema Evolution](schema_evolution.md).
 
 RAW tables are system-managed landing zones and always include technical columns such as:
 
@@ -234,6 +236,8 @@ If not specified, elevata assumes UTF-8 encoding and standard CSV quoting.
 - Supported locations: local path or `file://` URI.
 
 ### 🧩 Excel-specific Options (`System.type = "excel"`)
+
+Excel ingestion uses `openpyxl`, included in the base requirements.
 
 ```json
 {
@@ -380,7 +384,7 @@ SEC_DEV_CONN_REST_REQRES={"base_url":"https://reqres.in","headers":{"Authorizati
 
 #### 🔎 Incremental scoping (cursor / since)
 
-> Note: RAW remains **Full Replace**. Cursor configuration affects only the **extraction scope**.
+> Note: Native RAW acquisition remains **Full Replace** of the extracted landing contents. Cursor configuration affects only the **extraction scope**.
 
 ```json
 {

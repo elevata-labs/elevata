@@ -227,6 +227,8 @@ Generated TargetDatasets that leave the eligible source scope are retained as in
 
 Applied Architecture State advances atomically for successfully executed scopes. Incomplete column contracts remain unknown until verified; administrative reconciliation can attest established contracts without modifying warehouse data. Identity changes and unsafe physical evolution remain subject to explicit safeguards.
 
+The on-demand **Initial Load** review allows eligible incremental datasets to be processed in full once, within the selected execution scope and with the ordinary runtime guards intact. Existing history is preserved by default; a destructive reset of affected history requires explicit review and confirmation. Subsequent loads retain the configured incremental policies. See [Architecture Control Plane](https://github.com/elevata-labs/elevata/blob/main/docs/architecture_control_plane.md).
+
 This keeps CI checks, scheduler integration, approvals, execution guardrails, architecture-state comparison and exact state finalization inside one controlled runtime model.
 
 ---
@@ -238,6 +240,8 @@ Pipelines are executed dataset-driven and lineage-aware.
 Execution supports full loads, Rawcore incremental merge and historization, qualified Bizcore full-source merge, schema evolution, controlled reference members, and structured load logging. Bizcore identity and optional delete detection are governed by explicit completeness and safety contracts. External Raw landing tables are protected by physical contract checks and supported non-destructive schema evolution.
 
 Behavior is deterministic and observable.
+
+**Native execution extends to data movement.** Qualified relational RAW loads use platform-specific transports: Arrow for DuckDB, COPY for PostgreSQL, ODBC parameter arrays for SQL Server, adaptive streaming or Parquet load jobs for BigQuery, and native JSON binding or Parquet COPY INTO for Databricks. Generated Calendar loads use dialect-aware write batching. These paths preserve the modeled data contract, extraction scope and execution evidence rather than introducing a separate transformation engine. Transport selection respects physical capabilities; a failed write does not trigger a replay through an alternative writer. See [Load SQL Architecture](https://github.com/elevata-labs/elevata/blob/main/docs/load_sql_architecture.md) and [Target Backends](https://github.com/elevata-labs/elevata/blob/main/docs/target_backends.md).
 
 Schema drift is reconciled through Architecture MigrationPlan-driven materialization:  
 renames, adds, type evolution and controlled rebuilds are derived from architecture state, while destructive changes remain explicitly policy-gated.

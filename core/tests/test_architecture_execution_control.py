@@ -598,3 +598,243 @@ def test_controlled_execution_passes_effective_delete_policy_to_runner(monkeypat
   )
   assert result.succeeded
   assert calls == [["bizcore.Customer"]]
+
+
+def _bind_rebuild_service_fixture(monkeypatch, review_fixture, scope):
+  from unittest.mock import Mock
+  from metadata.architecture import controlled_rebuild_review as review_module
+
+  context = review_fixture.context
+  preview = review_fixture.preview
+  context.scope = scope
+  preview.scope_label = scope.label
+  preview.gate.message = "Current Architecture Control gate is not ready."
+  plan = context.execution_impact_plan
+  plan.scope_key = scope.key
+  plan.report_fingerprint = context.report.report_fingerprint
+  plan.assessed_count = len(plan.items)
+  plan.decision_counts = {"INCREMENTAL_EXECUTE": len(plan.items)}
+  preview.impact_plan_binding = ArchitectureExecutionImpactBinding(
+    plan_fingerprint=plan.plan_fingerprint, assessed_count=plan.assessed_count,
+    decision_counts=tuple(plan.decision_counts.items()),
+  )
+  resolution = review_fixture.proposal.plan.execution_scope_binding
+  resolve = Mock(return_value=resolution)
+  build_context = Mock(return_value=context)
+  build_preview = Mock(return_value=preview)
+  monkeypatch.setattr(execution_control, "resolve_architecture_execution_scope", resolve)
+  monkeypatch.setattr(execution_control, "build_architecture_control_context", build_context)
+  monkeypatch.setattr(execution_control, "build_architecture_execution_preview", build_preview)
+  graph = Mock(return_value=review_fixture.f.graph)
+  monkeypatch.setattr(review_module, "build_controlled_rebuild_graph", graph)
+  monkeypatch.setattr(review_module, "prepare_rebuild_source_coverage", lambda **kw: review_fixture.source)
+  monkeypatch.setattr(review_module, "prepare_retained_rebuild_coverage", lambda **kw: review_fixture.retained)
+  monkeypatch.setattr(review_module, "prepare_history_resets", lambda **kw: review_fixture.history)
+  monkeypatch.setattr(review_module, "build_controlled_rebuild_review",
+                      Mock(side_effect=AssertionError("Must reuse the existing context and preview")))
+  return review_fixture.review(), resolve, build_context, build_preview, graph
+
+
+def _source_rebuild_service_fixture(monkeypatch):
+  from metadata.architecture.controlled_rebuild_review import ControlledRebuildConfirmation
+  from tests.test_controlled_rebuild_dataset_execution import Fixture
+  from tests.test_controlled_rebuild_planning import HIST
+
+  f = Fixture()
+  scope = ArchitectureControlScope.for_all()
+  review, resolve, build_context, build_preview, graph = _bind_rebuild_service_fixture(monkeypatch, f.f, scope)
+  assert review.fingerprint == f.review.fingerprint
+  confirmation = ControlledRebuildConfirmation(
+    expected_review_fingerprint=review.fingerprint, source_dataset_ids=(1,),
+    reset_history_dataset_keys=(HIST,), confirmed_history_reset_dataset_keys=(HIST,),
+  )
+  return f, scope, review, confirmation, resolve, build_context, build_preview, graph
+
+
+def _collect_source_rebuild_outcomes(f, collector):
+  from tests.test_controlled_rebuild_planning import RAW
+
+  for key, decision in f.review.execution_selection.effective_dataset_decisions:
+    row = f.run(key)
+    assert row["status"] == "success", row
+    if key == RAW:
+      row["raw_rebuild_coverage"] = f.raw.evidence_for(key).to_dict()
+    collector.append({**row, "impact_decision": decision})
+  f.guard.require_complete()
+
+
+def test_controlled_initial_load_passes_fresh_review_to_existing_command_and_records_exact_intent(monkeypatch):
+  import json
+  import os
+  from metadata.architecture.controlled_rebuild_batch import ControlledRebuildBatchRequest
+  from metadata.architecture.execution_record import render_architecture_execution_record_json
+  from tests.test_controlled_rebuild_planning import RAW, STAGE, BASE, HIST
+
+  f, scope, review, confirmation, resolve, build_context, build_preview, graph = _source_rebuild_service_fixture(monkeypatch)
+  monkeypatch.setenv("ELEVATA_ARCH_MODE", "compare")
+  store = FakeExecutionRecordStore()
+
+  def runner(command_name, *args, **options):
+    assert command_name == "elevata_load" and args == ()
+    assert options["all_datasets"] is True
+    assert options["execute"] is True and options["no_deps"] is False
+    assert os.environ["ELEVATA_ARCH_MODE"] == "enforce"
+    request = options["controlled_rebuild_request"]
+    assert isinstance(request, ControlledRebuildBatchRequest)
+    assert request.review == review
+    assert request.expected_review_fingerprint == confirmation.expected_review_fingerprint
+    assert request.confirmed_history_reset_dataset_keys == (HIST,)
+    assert options["execution_impact_selection"] == review.execution_selection.original_selection
+    assert options["expected_merge_delete_dataset_keys"] == list(review.execution_selection.original_merge_delete_dataset_keys)
+    _collect_source_rebuild_outcomes(f, options["execution_outcome_collector"])
+
+  result = execution_control.execute_architecture_control_scope(
+    scope, actor="Ilona", expected_preview_fingerprint=review.architecture_preview_fingerprint,
+    controlled_rebuild_confirmation=confirmation, command_runner=runner, record_store=store,
+  )
+  assert result.succeeded, result.message
+  assert result.message == "Controlled Initial Load completed for All datasets by Ilona."
+  assert os.environ["ELEVATA_ARCH_MODE"] == "compare"
+  resolve.assert_called_once_with(scope, no_deps=False)
+  build_context.assert_called_once_with(scope, execution_dataset_keys=(RAW, STAGE, BASE, HIST),
+                                       dependency_mode="with_dependencies")
+  build_preview.assert_called_once()
+  graph.assert_called_once()
+  assert "controlled_rebuild_request" not in result.command_options
+  assert result.controlled_rebuild["review"] == review.to_dict()
+  assert result.controlled_rebuild["confirmed_history_reset_dataset_keys"] == [HIST]
+  payload = json.loads(render_architecture_execution_record_json(store.saved_record))
+  assert payload["record_version"] == 5
+  assert payload["controlled_rebuild"] == json.loads(json.dumps(result.controlled_rebuild))
+  assert payload["execution_impact_plan"]["plan_fingerprint"] == review.impact_plan_fingerprint
+  assert payload["execution_outcomes"][0]["raw_rebuild_coverage"]["dataset_key"] == RAW
+  assert payload["execution_outcomes"][-1]["history_reset"]["operation"] == "DROP_CREATE"
+  assert payload["record_fingerprint"] == result.execution_record_fingerprint
+
+
+@pytest.mark.parametrize("case", ("stale", "reset_unconfirmed", "gate_blocked", "untrusted_request"))
+def test_controlled_initial_load_rejects_unconfirmed_request_before_loading(monkeypatch, case):
+  from dataclasses import replace
+  from unittest.mock import Mock
+
+  f, scope, review, confirmation, resolve, build_context, build_preview, graph = _source_rebuild_service_fixture(monkeypatch)
+  if case == "stale":
+    confirmation = replace(confirmation, expected_review_fingerprint="stale")
+  elif case == "reset_unconfirmed":
+    confirmation = replace(confirmation, confirmed_history_reset_dataset_keys=())
+  elif case == "gate_blocked":
+    f.f.preview.gate.can_execute = False
+  else:
+    confirmation = review  # a caller must never submit a ready-made review/permit
+  runner = Mock()
+  store = FakeExecutionRecordStore()
+
+  with pytest.raises(execution_control.ArchitectureControlledExecutionError):
+    execution_control.execute_architecture_control_scope(
+      scope, controlled_rebuild_confirmation=confirmation, command_runner=runner, record_store=store,
+    )
+  runner.assert_not_called()
+  assert store.saved_record is None
+  if case in {"gate_blocked", "untrusted_request"}:
+    graph.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ("command_failed", "no_outcomes", "wrong_decision", "missing_raw", "missing_history"))
+def test_controlled_initial_load_failure_keeps_confirmed_intent_and_actual_outcomes(monkeypatch, case):
+  f, scope, review, confirmation, *_ = _source_rebuild_service_fixture(monkeypatch)
+  store = FakeExecutionRecordStore()
+
+  def runner(command_name, *args, **options):
+    collector = options["execution_outcome_collector"]
+    if case == "command_failed":
+      collector.append({"dataset": f.review.execution_selection.original_selection.dataset_keys[0],
+                        "status": "error", "message": "RAW failed"})
+      raise CommandError("RAW failed")
+    if case == "no_outcomes":
+      return
+    _collect_source_rebuild_outcomes(f, collector)
+    if case == "wrong_decision":
+      collector[0]["impact_decision"] = "REUSE"
+    elif case == "missing_raw":
+      collector[0].pop("raw_rebuild_coverage")
+    elif case == "missing_history":
+      collector[-1].pop("history_reset")
+
+  result = execution_control.execute_architecture_control_scope(
+    scope, controlled_rebuild_confirmation=confirmation, command_runner=runner, record_store=store,
+  )
+  assert not result.succeeded
+  assert store.saved_record.status == "failed"
+  assert store.saved_record.to_dict()["record_version"] == 5
+  assert result.controlled_rebuild["review"] == review.to_dict()
+  assert store.saved_record.execution_outcomes == result.execution_outcomes
+
+
+def test_target_only_bizcore_rebuild_uses_existing_command_scope_without_raw_tasks(monkeypatch):
+  from metadata.architecture.controlled_rebuild_review import ControlledRebuildConfirmation
+  from tests import test_controlled_rebuild_retained_coverage as retained_fixture
+  from tests.test_controlled_rebuild_planning import BASE, BIZ, context as plan_context
+  from tests.test_controlled_rebuild_review import ReviewFixture
+
+  # Match the fixture's reviewed scope key to the actual existing target selection.
+  monkeypatch.setattr(retained_fixture, "context", lambda **kw: plan_context(**(kw | {"scope_key": BIZ})))
+  f = ReviewFixture()
+  scope = ArchitectureControlScope.from_target_dataset(f.f.targets[BIZ])
+  review, resolve, *_ = _bind_rebuild_service_fixture(monkeypatch, f, scope)
+  request = ControlledRebuildConfirmation(review.fingerprint, bizcore_dataset_keys=(BIZ,))
+  assert review.proposal.plan.scope_key == BIZ
+  assert [c.dataset_key for c in review.retained_preparation.retained_contracts] == [BASE]
+
+  def runner(command_name, *args, **options):
+    assert command_name == "elevata_load"
+    assert args == (BIZ.split(".", 1)[1],)
+    assert options["schema_short"] == "bizcore" and options["no_deps"] is True
+    assert "all_datasets" not in options
+    batch_request = options["controlled_rebuild_request"]
+    assert batch_request.review.execution_selection.effective_dataset_decisions == ((BIZ, "FULL_REBUILD"),)
+    assert not batch_request.review.source_preparation.raw_contracts
+    options["execution_outcome_collector"].append({
+      "dataset": BIZ, "status": "success", "load_run_id": "biz-load",
+      "impact_decision": "FULL_REBUILD", "controlled_rebuild_action": "FULL_REBUILD",
+    })
+
+  result = execution_control.execute_architecture_control_scope(
+    scope, no_deps=True, controlled_rebuild_confirmation=request,
+    command_runner=runner, record_store=FakeExecutionRecordStore(),
+  )
+  assert result.succeeded, result.message
+  resolve.assert_called_once_with(scope, no_deps=True)
+  assert result.execution_dataset_keys == (BIZ,)
+  assert result.dependency_mode == "target_only"
+
+
+def test_controlled_rebuild_keeps_partial_load_root_contract(monkeypatch):
+  from metadata.architecture.controlled_rebuild_review import ControlledRebuildConfirmation
+  from tests import test_controlled_rebuild_retained_coverage as retained_fixture
+  from tests.test_controlled_rebuild_dataset_execution import Fixture
+  from tests.test_controlled_rebuild_planning import BASE, HIST, context as plan_context
+
+  scope = ArchitectureControlScope.for_partial_load("products_refresh")
+  monkeypatch.setattr(retained_fixture, "context", lambda **kw: plan_context(**(kw | {"scope_key": scope.key})))
+  f = Fixture()
+  review, resolve, *_ = _bind_rebuild_service_fixture(monkeypatch, f.f, scope)
+  request = ControlledRebuildConfirmation(review.fingerprint, source_dataset_ids=(1,),
+                                          reset_history_dataset_keys=(HIST,),
+                                          confirmed_history_reset_dataset_keys=(HIST,))
+
+  def runner(command_name, *args, **options):
+    assert command_name == "elevata_load" and args == ()
+    assert options["partial_load_name"] == "products_refresh"
+    assert options["no_deps"] is False
+    assert options["expected_partial_load_root_keys"] == (BASE, HIST)
+    assert "all_datasets" not in options
+    _collect_source_rebuild_outcomes(f, options["execution_outcome_collector"])
+
+  result = execution_control.execute_architecture_control_scope(
+    scope, controlled_rebuild_confirmation=request,
+    command_runner=runner, record_store=FakeExecutionRecordStore(),
+  )
+  assert result.succeeded, result.message
+  resolve.assert_called_once_with(scope, no_deps=False)
+  assert result.root_dataset_keys == (BASE, HIST)
+  assert result.scope_mode == "partial_load"

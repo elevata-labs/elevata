@@ -28,6 +28,10 @@ from threading import Lock
 from weakref import WeakValueDictionary
 from typing import Any, Dict, Optional
 import re
+import datetime
+import logging
+from decimal import Decimal
+from uuid import UUID as PythonUUID, uuid4
 try:
   import duckdb
 except ModuleNotFoundError as e:
@@ -55,6 +59,102 @@ def _merge_target_lock(database, target_sql):
       lock = Lock()
       _merge_locks[key] = lock
     return lock
+
+
+_logger = logging.getLogger(__name__)
+
+
+def _decimal_arrow_type(pa, values):
+  # Infer an exact common decimal representation from the input values, not
+  # from the destination scale. DuckDB retains responsibility for target casts.
+  scale = integer_digits = 0
+  for value in values:
+    if not value.is_finite():
+      return None
+    parts = value.as_tuple()
+    exponent = parts.exponent
+    scale = max(scale, -exponent)
+    integer_digits = max(integer_digits, len(parts.digits) + exponent)
+  precision = max(1, integer_digits + scale)
+  if precision > 38:
+    return None
+  return pa.decimal128(precision, scale)
+
+
+def _arrow_column(pa, canonical, values):
+  """Return a lossless Arrow array, or None for an unqualified representation.
+
+  Do not coerce arbitrary driver objects into strings or narrow to destination
+  types in Python. Use the existing native parameter binder for those cases.
+  """
+  canonical = (canonical or "").upper()
+  non_null = [value for value in values if value is not None]
+  kinds = {type(value) for value in non_null}
+  if not kinds:
+    # All-null columns still have a concrete Arrow type. An unknown contract
+    # is not qualified for the optimized path, even if this batch is empty.
+    null_types = {
+      STRING: pa.string, JSON: pa.string, UUID: pa.string,
+      INTEGER: pa.int64, BIGINT: pa.int64, FLOAT: pa.float64,
+      BOOLEAN: pa.bool_, DATE: pa.date32, BINARY: pa.binary,
+      TIME: lambda: pa.time64("us"), TIMESTAMP: lambda: pa.timestamp("us"),
+      DECIMAL: lambda: pa.decimal128(1, 0),
+    }
+    make_type = null_types.get(canonical)
+    return pa.nulls(len(values), type=make_type()) if make_type else None
+
+  arrow_type = None
+  if canonical in (STRING, JSON) and kinds == {str}:
+    arrow_type = pa.string()
+  elif canonical == UUID and kinds == {PythonUUID}:
+    values = [str(value) if value is not None else None for value in values]
+    arrow_type = pa.string()
+  elif canonical == UUID and kinds == {str}:
+    arrow_type = pa.string()
+  elif canonical in (INTEGER, BIGINT) and kinds == {int}:
+    if any(value < -(2 ** 63) or value >= 2 ** 63 for value in non_null):
+      return None
+    arrow_type = pa.int64()
+  elif canonical == DECIMAL and kinds == {Decimal}:
+    arrow_type = _decimal_arrow_type(pa, non_null)
+  elif canonical == FLOAT and kinds == {float}:
+    arrow_type = pa.float64()
+  elif canonical == BOOLEAN and kinds == {bool}:
+    arrow_type = pa.bool_()
+  elif canonical == DATE and kinds == {datetime.date}:
+    arrow_type = pa.date32()
+  elif canonical == TIME and kinds == {datetime.time}:
+    if any(value.tzinfo is not None for value in non_null):
+      return None
+    arrow_type = pa.time64("us")
+  elif canonical == TIMESTAMP and kinds == {datetime.datetime}:
+    # Never strip timezone information; the same native DuckDB cast as the
+    # parameter path converts an aware input to the destination timestamp.
+    aware = {value.tzinfo is not None for value in non_null}
+    if len(aware) != 1:
+      return None
+    if True in aware:
+      if any(value.utcoffset() is None for value in non_null):
+        return None
+      arrow_type = pa.timestamp("us", tz="UTC")
+    else:
+      arrow_type = pa.timestamp("us")
+  elif canonical == BINARY and kinds == {bytes}:
+    arrow_type = pa.binary()
+  if arrow_type is None:
+    return None
+  return pa.array(values, type=arrow_type, safe=True)
+
+
+def _arrow_table(pa, batch, rows):
+  arrays = []
+  for canonical, values in zip(batch.column_types, zip(*rows, strict=True), strict=True):
+    array = _arrow_column(pa, canonical, values)
+    if array is None:
+      return None
+    arrays.append(array)
+  # Synthetic relation names avoid case collisions and preserve positional order.
+  return pa.Table.from_arrays(arrays, names=[f"c{i}" for i in range(len(arrays))])
 
 
 class DuckDbExecutionEngine(BaseExecutionEngine):
@@ -204,6 +304,66 @@ class DuckDbExecutionEngine(BaseExecutionEngine):
       pass
     # DuckDB doesn't always provide rowcount reliably; return None is OK
     return None
+
+  @contextmanager
+  def _batch_transaction(self, con):
+    con.execute("BEGIN TRANSACTION")
+    try:
+      yield
+      con.commit()
+    except BaseException:
+      with suppress(Exception):
+        con.rollback()
+      raise
+
+  def insert_batch(self, batch, rows) -> int:
+    """Native columnar RAW insert with one transaction per bounded batch.
+
+    Unsupported Python representations use native parameter binding, selected
+    before any target write. Conversion or SQL errors are never retried.
+    This is batch atomicity, not atomic replacement of an entire RAW dataset.
+    """
+    if not rows:
+      return 0
+    if any(len(row) != len(batch.column_names) for row in rows):
+      raise ValueError("Row width does not match native batch column contract.")
+
+    try:
+      import pyarrow as pa
+    except ModuleNotFoundError as exc:
+      if exc.name != "pyarrow":
+        raise
+      _logger.warning("PyArrow is unavailable; using DuckDB parameter batch inserts.")
+      table = None
+    else:
+      table = _arrow_table(pa, batch, rows)
+
+    with self._connection_guard:
+      con = self._get_conn()
+      if table is None:
+        _logger.debug("DuckDB parameter batch: %s.%s", batch.schema_name, batch.table_name)
+        with self._batch_transaction(con):
+          con.executemany(batch.parameterized_sql, rows)
+        return len(rows)
+
+      dialect = DuckDBDialect()
+      target = ".".join(dialect.quote_ident(name) for name in (batch.schema_name, batch.table_name) if name)
+      columns = ", ".join(dialect.quote_ident(name) for name in batch.column_names)
+      incoming = ", ".join(dialect.quote_ident(name) for name in table.column_names)
+      relation = "_elevata_raw_batch_" + uuid4().hex
+      sql = f"INSERT INTO {target} ({columns}) SELECT {incoming} FROM {dialect.quote_ident(relation)}"
+      _logger.debug("DuckDB Arrow batch: %s.%s", batch.schema_name, batch.table_name)
+      con.register(relation, table)
+      try:
+        with self._batch_transaction(con):
+          con.execute(sql)
+      except BaseException:
+        with suppress(Exception):
+          con.unregister(relation)
+        raise
+      else:
+        con.unregister(relation)
+      return len(rows)
 
   def fetch_all(self, sql: str, params=None):
     conn = duckdb.connect(self._database)

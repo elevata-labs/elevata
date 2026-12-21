@@ -370,6 +370,9 @@ urlpatterns += [
   path("architecture-control/report/download/", views.architecture_control_report_download, name="architecture_control_report_download"),
   path("architecture-control/approve/", views.architecture_control_approve, name="architecture_control_approve"),
   path("architecture-control/check/", views.architecture_control_approval_check, name="architecture_control_approval_check"),
+  path("architecture-control/identity-review/", views.architecture_control_identity_review, name="architecture_control_identity_review"),
+  path("architecture-control/reconcile/", views.architecture_control_reconcile, name="architecture_control_reconcile"),
+  path("architecture-control/initial-load/", views.architecture_control_initial_load, name="architecture_control_initial_load"),
   path("architecture-control/execute/", views.architecture_control_execute, name="architecture_control_execute"),
   path(
     "architecture-control/executions/delete-old/",

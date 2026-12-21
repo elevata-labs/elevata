@@ -63,16 +63,22 @@ def test_qualify_table_id_rejects_invalid_format():
 def test_bigquery_introspect_table_missing_returns_table_exists_false(monkeypatch):
   """
   Regression guard:
-  If BigQuery API lookup (client.get_table) fails, introspection must report table_exists=False.
+  Only a native BigQuery NotFound establishes that a table is absent.
   """
+  from metadata.rendering.dialects import bigquery as mod
   from metadata.rendering.dialects.bigquery import BigQueryDialect
+
+  class FakeNotFound(Exception):
+    pass
+
+  monkeypatch.setattr(mod, "NotFound", FakeNotFound, raising=False)
 
   class DummyClient:
     def __init__(self):
       self.project = "p"
 
     def get_table(self, _table_ref):
-      raise Exception("not found")
+      raise FakeNotFound("Table not found")
 
   class DummyExecEngine:
     client = DummyClient()
@@ -136,3 +142,75 @@ def test_bigquery_introspect_table_existing_returns_columns(monkeypatch):
   assert cols["id"]["type"] == "INT64"
   assert "name" in cols
   assert cols["name"]["type"] == "STRING"
+
+
+
+@pytest.mark.parametrize("error", [
+  PermissionError("access denied"),
+  RuntimeError("quota exhausted"),
+  TimeoutError("transport timeout"),
+  RuntimeError("not found"),
+])
+def test_bigquery_introspection_does_not_infer_absence_from_errors(monkeypatch, error):
+  from metadata.rendering.dialects import bigquery as mod
+
+  class FakeNotFound(Exception):
+    pass
+
+  monkeypatch.setattr(mod, "NotFound", FakeNotFound, raising=False)
+
+  class DummyClient:
+    project = "p"
+
+    def get_table(self, table_ref):
+      assert table_ref == "p.rawcore.rc_customer"
+      raise error
+
+  eng = mod.BigQueryExecutionEngine(DummyClient())
+  with pytest.raises(type(error)) as exc_info:
+    mod.BigQueryDialect().introspect_table(
+      schema_name="rawcore",
+      table_name="rc_customer",
+      introspection_engine=None,
+      exec_engine=eng,
+    )
+  assert exc_info.value is error
+
+
+def test_bigquery_introspection_without_native_client_is_not_verified_empty():
+  from metadata.rendering.dialects.bigquery import BigQueryDialect
+
+  with pytest.raises(RuntimeError, match="requires a native client"):
+    BigQueryDialect().introspect_table(
+      schema_name="rawcore",
+      table_name="rc_customer",
+      introspection_engine=object(),
+      exec_engine=None,
+    )
+
+
+@pytest.mark.parametrize("schema_name, table_name", [("", "rc_customer"), ("rawcore", "")])
+def test_bigquery_introspection_requires_valid_identifiers(schema_name, table_name):
+  from metadata.rendering.dialects.bigquery import BigQueryDialect
+
+  with pytest.raises(ValueError, match="requires a dataset and table name"):
+    BigQueryDialect().introspect_table(
+      schema_name=schema_name,
+      table_name=table_name,
+      introspection_engine=None,
+      exec_engine=_engine(DummyClient(project="p")),
+    )
+
+
+def test_bigquery_introspection_requires_known_project(monkeypatch):
+  from metadata.rendering.dialects.bigquery import BigQueryDialect
+
+  monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+  monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
+  with pytest.raises(RuntimeError, match="requires a project"):
+    BigQueryDialect().introspect_table(
+      schema_name="rawcore",
+      table_name="rc_customer",
+      introspection_engine=None,
+      exec_engine=_engine(DummyClient()),
+    )

@@ -1,0 +1,173 @@
+<!--
+elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+-->
+
+{% extends "base.html" %}
+{% block title %}Identity change review · elevata{% endblock %}
+{% block content %}
+<div class="d-flex align-items-start justify-content-between gap-3 mb-3">
+  <div>
+    <h1 class="h4 mb-1">Identity change review</h1>
+    {% if scope %}<div class="small text-muted">{{ scope.label }} · Profile: <code>{{ runtime_context.profile_name }}</code> · Target: <code>{{ runtime_context.target_system_short }}</code></div>{% endif %}
+  </div>
+  <a class="btn btn-sm btn-outline-secondary" href="{% url 'architecture_control' %}{% if scope_querystring %}?{{ scope_querystring }}{% endif %}"><i class="bi bi-arrow-left"></i> Architecture Control</a>
+</div>
+{% if error_message %}<div class="alert alert-warning">{{ error_message }}</div>{% endif %}
+{% if blockers %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h6">Blocking contract changes</h2>
+      <div class="table-responsive">
+        <table class="table table-sm small mb-0">
+          <thead><tr><th>Dataset</th><th>Column</th><th>Policy reason</th></tr></thead>
+          <tbody>{% for decision in blocker_rows %}
+            <tr><td><code>{{ decision.dataset_key }}</code></td><td><code>{{ decision.column_name }}</code></td><td>{{ decision.reason }}</td></tr>
+          {% endfor %}</tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+{% endif %}
+{% if identity_proposal %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h6">Identity rebuild impact</h2>
+      <p class="small text-muted">The current policy assessment identifies these changed identity contracts and their transitive data and reference consumers. Review the affected contracts before choosing how to resolve them.</p>
+      <div class="row g-3">
+        <div class="col-md-6">
+          <div class="fw-semibold small mb-1">Identity roots</div>
+          <ul class="small mb-0">{% for key in roots %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+        </div>
+        <div class="col-md-6">
+          <div class="fw-semibold small mb-1">Affected datasets ({{ affected_keys|length }})</div>
+          <ul class="small mb-0">{% for key in affected_keys %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+        </div>
+      </div>
+      {% if required_resets %}
+        <div class="alert alert-danger small mt-3 mb-0">
+          <div class="fw-semibold">Incompatible history identity</div>
+          An identity rebuild requires explicit history reset or an independently verified history migration for:
+          <ul class="mb-0 mt-1">{% for key in required_resets %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+        </div>
+      {% endif %}
+      {% if history_review_keys %}
+        <div class="alert alert-warning small mt-2 mb-0">
+          History compatibility must be established for:
+          <ul class="mb-0">{% for key in history_review_keys %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+        </div>
+      {% endif %}
+      {% if outside_execution_keys %}
+        <div class="alert alert-warning small mt-2 mb-0">
+          Affected datasets outside the selected execution scope:
+          <ul class="mb-0">{% for key in outside_execution_keys %}<li><code>{{ key }}</code></li>{% endfor %}</ul>
+          Expand the execution scope to include these datasets before rebuilding.
+        </div>
+      {% endif %}
+      {% if remaining_findings %}
+        <div class="alert alert-warning small mt-2 mb-0">
+          Additional policy blockers require independent resolution:
+          <ul class="mb-0">{% for item in remaining_findings %}<li><code>{{ item.dataset_key }}</code> — {{ item.column_name }} ({{ item.reason_code }})</li>{% endfor %}</ul>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+{% elif blockers and not error_message %}
+  <div class="alert alert-warning small">No eligible identity rebuild root was identified for these policy blocks. They require independent reconciliation or restoration of the applied contract.</div>
+{% endif %}
+{% if identity_proposal %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h6">Identity Rebuild</h2>
+      <p class="small">Reconstruct the affected datasets using their current metadata and complete input data. Only the affected datasets and the required prerequisites listed below are processed. Other datasets are not loaded. No external physical migration is required for this option.</p>
+      {% if identity_execution_error %}
+        <div class="alert alert-warning small">{{ identity_execution_error }}</div>
+      {% elif identity_review %}
+        {% if identity_review.identity_policy_authorization.semantic_review_pending %}
+          <div class="alert alert-info small">
+            <strong>Separate semantic review pending</strong>
+            This Identity Rebuild resolves the physical identity changes only.
+            The recorded semantic contract remains unchanged; review and approve the pending semantic changes separately after the rebuild.
+          </div>
+        {% endif %}
+        <div class="table-responsive">
+          <div class="fw-semibold small mb-1">Execution scope ({{ action_rows|length }} datasets)</div>
+          <table class="table table-sm small">
+            <thead><tr><th>Dataset</th><th>Planned action</th></tr></thead>
+            <tbody>{% for row in action_rows %}<tr><td><code>{{ row.dataset_key }}</code></td><td>{{ row.label }}</td></tr>{% endfor %}</tbody>
+          </table>
+        </div>
+        {% if issues %}
+          <div class="alert alert-warning small"><strong>Identity Rebuild cannot be executed yet</strong><ul class="mb-0">{% for issue in issues %}<li>{{ issue.label }}{% if issue.dataset_key %}: <code>{{ issue.dataset_key }}</code>{% endif %}{% if issue.detail %} — {{ issue.detail }}{% endif %}</li>{% endfor %}</ul></div>
+        {% endif %}
+        {% if identity_review.can_confirm %}
+          <form method="post" action="{% url 'architecture_control_execute' %}" id="identity-rebuild-form">
+            {% csrf_token %}
+            {% include "metadata/partials/_initial_load_scope_fields.html" %}
+            <input type="hidden" name="identity_rebuild" value="1">
+            <input type="hidden" name="identity_review_fingerprint" value="{{ review_fingerprint }}">
+            <input type="hidden" name="preview_fingerprint" value="{{ preview_fingerprint }}">
+            {% for key in identity_request_roots %}<input type="hidden" name="identity_root" value="{{ key }}">{% endfor %}
+            <div class="alert alert-danger small">
+              <strong>Destructive rebuild</strong>
+              <p class="mb-2">Affected tables are dropped and recreated.{% if reset_keys %} Existing history in the following tables is permanently lost if you confirm their reset.{% endif %}</p>
+              {% for key in reset_keys %}
+                <input type="hidden" name="identity_reset_history" value="{{ key }}">
+                <div class="form-check">
+                  <input class="form-check-input" type="checkbox" required name="identity_confirm_reset" value="{{ key }}" id="identity-reset-{{ forloop.counter }}">
+                  <label class="form-check-label" for="identity-reset-{{ forloop.counter }}">I confirm resetting <code>{{ key }}</code>, including loss of existing history.</label>
+                </div>
+              {% endfor %}
+              <div class="form-check mt-2">
+                <input class="form-check-input" type="checkbox" required name="identity_rebuild_confirmed" value="1" id="identity-rebuild-confirmed">
+                <label class="form-check-label" for="identity-rebuild-confirmed">I confirm rebuilding the affected datasets in this runtime context.</label>
+              </div>
+            </div>
+            <p class="small text-muted">The scope, policy findings and review will be checked again before execution. Applied dataset contracts advance only after successful execution. Review the business meaning of affected downstream datasets and references before proceeding.</p>
+            <button type="submit" class="btn btn-sm btn-danger" id="identity-rebuild-button"><i class="bi bi-play-circle"></i> Execute Identity Rebuild{% if reset_keys %} with History Reset{% endif %}</button>
+            <div class="alert alert-info small d-none mt-3" id="identity-rebuild-running" role="status">
+              <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>
+              Identity Rebuild is running.
+            </div>
+          </form>
+          <script>
+            (() => {
+              const form = document.getElementById("identity-rebuild-form");
+              const button = document.getElementById("identity-rebuild-button");
+              const notice = document.getElementById("identity-rebuild-running");
+              form.addEventListener("submit", () => { button.disabled = true; notice.classList.remove("d-none"); });
+              window.addEventListener("pageshow", () => { button.disabled = false; notice.classList.add("d-none"); });
+            })();
+          </script>
+        {% endif %}
+      {% endif %}
+    </div>
+  </div>
+{% endif %}
+{% if blockers %}
+  <div class="alert alert-light border small">
+    <div class="fw-semibold mb-1">Alternative: external migration and reconciliation</div>
+    Choose this option if you want to preserve existing history or migrate the affected data yourself. Only for this alternative, independently migrate and verify the affected data, history and dependencies first. An administrator can then reconcile the recorded contracts. Reconciliation itself does not change physical data.
+    {% if request.user.is_superuser %}
+      <div class="mt-2"><a class="btn btn-sm btn-outline-primary" href="{% url 'architecture_control_reconcile' %}?{{ scope_querystring }}"><i class="bi bi-shield-check"></i> Reconcile migrated datasets…</a></div>
+    {% endif %}
+  </div>
+{% endif %}
+{% endblock %}

@@ -73,9 +73,9 @@ DIALECT_HINTS = {
   "oracle": "Driver: python-oracledb.",
   "snowflake": "Install `snowflake-sqlalchemy`. Requires account, warehouse, and database parameters.",
   "redshift": "Install `sqlalchemy-redshift`. PostgreSQL-compatible dialect.",
-  "bigquery": "Install `pybigquery`. Supports ADC and service-account auth.",
+  "bigquery": "Install `sqlalchemy-bigquery`. Supports ADC and service-account auth.",
   "duckdb": "Install `duckdb-engine`. Local or remote connections supported.",
-  "databricks": "Install `sqlalchemy-databricks`. Use SQL Warehouse endpoints. Reflection may be limited.",
+  "databricks": "Install `databricks-sqlalchemy`. Use SQL Warehouse endpoints. Reflection may be limited.",
 
   # Beta / limited
   "trino": "Install `sqlalchemy-trino`. Beta; reflection partially supported.",

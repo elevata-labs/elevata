@@ -28,12 +28,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import hashlib
 
-from airflow import DAG
-from airflow.decorators import task
-from airflow.operators.bash import BashOperator
-from airflow.operators.empty import EmptyOperator
-from airflow.utils.task_group import TaskGroup
-from airflow.utils.trigger_rule import TriggerRule
+from airflow.sdk import DAG, TaskGroup, TriggerRule, task
+from airflow.providers.standard.operators.bash import BashOperator
+from airflow.providers.standard.operators.empty import EmptyOperator
 
 
 ELEVATA_CMD = os.environ.get("ELEVATA_CMD", "python manage.py")

@@ -1711,6 +1711,56 @@ def drop_managed_dependent_views_before_full_refresh(
     exec_engine.execute(sql)
 
 
+def recreate_managed_table_for_full_refresh(
+  *, td, dialect, exec_engine, execution_dataset_keys,
+  debug=False, stdout=None, style=None, require_drop_create=False,
+):
+  """Recreate a managed table using the existing scoped dependency handling.
+
+  Explicit history resets require both DDL statements before any mutation.
+  Ordinary full refresh retains its existing legacy dialect fallback.
+  """
+  if require_drop_create:
+    if not AUTO_PROVISION_TABLES:
+      raise CommandError("History reset requires automatic table provisioning (DROP/CREATE).")
+    render_drop = getattr(dialect, "render_drop_table_if_exists", None)
+    render_create = getattr(dialect, "render_create_table_if_not_exists", None)
+    if not callable(render_drop) or not callable(render_create):
+      raise CommandError("Dialect does not support history DROP/CREATE.")
+    drop_sql = render_drop(
+      schema=td.target_schema.schema_name, table=td.target_dataset_name, cascade=False,
+    )
+    create_sql = render_create(td)
+    if not all(isinstance(sql, str) and sql.strip() for sql in (drop_sql, create_sql)):
+      raise CommandError("Dialect cannot render history DROP/CREATE.")
+
+  # Only managed dependent views in the existing execution scope may be
+  # dropped by the ordinary dependency guard. Never use CASCADE.
+  drop_managed_dependent_views_before_full_refresh(
+    td=td, dialect=dialect, exec_engine=exec_engine,
+    execution_dataset_keys=execution_dataset_keys, debug=debug, stdout=stdout, style=style,
+  )
+
+  if require_drop_create:
+    exec_engine.execute(drop_sql)
+    exec_engine.execute(create_sql)
+  elif hasattr(dialect, "render_drop_table_if_exists"):
+    drop_sql = dialect.render_drop_table_if_exists(
+      schema=td.target_schema.schema_name, table=td.target_dataset_name, cascade=False,
+    )
+    if drop_sql:
+      exec_engine.execute(drop_sql)
+    ensure_target_table(
+      engine=exec_engine, dialect=dialect, td=td, auto_provision=AUTO_PROVISION_TABLES,
+    )
+  else:
+    # Preserve the ordinary full-refresh fallback for older dialects.
+    trunc_sql = dialect.render_truncate_table(
+      schema=td.target_schema.schema_name, table=td.target_dataset_name,
+    )
+    exec_engine.execute(trunc_sql)
+
+
 def _looks_like_cross_system_sql(sql: str, target_schema: str) -> bool:
   """
   Heuristic: detect SQL that likely references non-target objects.
@@ -1994,6 +2044,20 @@ def _plan_did_provision(plan) -> bool:
   return any(getattr(s, "op", None) not in (None, "ENSURE_SCHEMA") for s in steps)
 
 
+def _controlled_rebuild_raw_failure(*, dataset_key, load_run_id, exc):
+  # Use an unsuccessful dataset outcome, not CommandError's "blocked"
+  # preflight status. The existing executor propagates "error" to every
+  # dependent step, even with continue_on_error enabled, without a retry.
+  return {
+    "status": "error",
+    "kind": "ingestion" if dataset_key.startswith("raw.") else "preflight",
+    "dataset": dataset_key,
+    "message": str(exc),
+    "status_reason": "controlled_rebuild_raw_validation",
+    "load_run_id": load_run_id,
+  }
+
+
 # NOTE:
 # This function intentionally encapsulates the full lifecycle of a single dataset execution
 # (rendering, execution, logging, result normalization).
@@ -2027,6 +2091,8 @@ def run_single_target_dataset(
   schema_ensure_state: set[tuple[str, str]] | None = None,
   load_run_snapshot_ensure_state: set[tuple[str, str]] | None = None,
   materialization_schema_ensure_sql_state: set[str] | None = None,
+  controlled_rebuild_raw_execution=None,
+  controlled_rebuild_dataset_execution=None,
 ) -> dict[str, object]:
   """
   Execute or render exactly one dataset.
@@ -2062,6 +2128,35 @@ def run_single_target_dataset(
   if load_run_id is None:
     load_run_id = str(uuid.uuid4())
 
+  if controlled_rebuild_dataset_execution is not None:
+    from metadata.architecture.controlled_rebuild_dataset_execution import (
+      ControlledRebuildDatasetExecution, ControlledRebuildDatasetExecutionError,
+    )
+    if not execute or not isinstance(controlled_rebuild_dataset_execution, ControlledRebuildDatasetExecution):
+      raise ControlledRebuildDatasetExecutionError("Controlled dataset execution requires an active execute-mode guard.")
+    if (controlled_rebuild_raw_execution is not None
+        and controlled_rebuild_raw_execution is not controlled_rebuild_dataset_execution.raw_execution):
+      raise ControlledRebuildDatasetExecutionError("Controlled dataset and RAW execution evidence differ.")
+    controlled_rebuild_dataset_execution.check_active_attempt(
+      target_dataset=td, load_run_id=load_run_id, impact_decision=impact_decision,
+      profile=profile, target_system=target_system, engine=target_system_engine, batch_run_id=batch_run_id,
+    )
+    controlled_rebuild_raw_execution = controlled_rebuild_dataset_execution.raw_execution
+
+  if controlled_rebuild_raw_execution is not None:
+    from metadata.architecture.controlled_rebuild_raw_execution import ControlledRebuildRawExecutionError
+
+    if not execute:
+      raise CommandError("Controlled Rebuild RAW validation requires actual execution.")
+    try:
+      controlled_rebuild_raw_execution.check_context(
+        profile=profile, target_system=target_system,
+        engine=target_system_engine, batch_run_id=batch_run_id,
+      )
+      controlled_rebuild_raw_execution.require_raw_inputs(dataset_key)
+    except ControlledRebuildRawExecutionError as exc:
+      return _controlled_rebuild_raw_failure(dataset_key=dataset_key, load_run_id=load_run_id, exc=exc)
+
   # --- RAW datasets -------------------------------------------------
   if td.target_schema.short_name == "raw":
     if not execute:
@@ -2078,18 +2173,25 @@ def run_single_target_dataset(
         "load_run_id": load_run_id,
       }
 
-    result = execute_raw_via_ingestion(
-      target_dataset=td,
-      target_system=target_system,
-      profile=profile,
-      chunk_size=chunk_size,
-      batch_run_id=batch_run_id,
-      load_run_id=load_run_id,
-      target_system_engine=target_system_engine,
-      meta_log_ensure_state=meta_log_ensure_state,
-      schema_ensure_state=schema_ensure_state,
-      load_run_snapshot_ensure_state=load_run_snapshot_ensure_state,
-    )
+    try:
+      result = execute_raw_via_ingestion(
+        target_dataset=td,
+        target_system=target_system,
+        profile=profile,
+        chunk_size=chunk_size,
+        batch_run_id=batch_run_id,
+        load_run_id=load_run_id,
+        target_system_engine=target_system_engine,
+        meta_log_ensure_state=meta_log_ensure_state,
+        schema_ensure_state=schema_ensure_state,
+        load_run_snapshot_ensure_state=load_run_snapshot_ensure_state,
+        **({"controlled_rebuild_raw_execution": controlled_rebuild_raw_execution}
+           if controlled_rebuild_raw_execution is not None else {}),
+      )
+    except Exception as exc:
+      if controlled_rebuild_raw_execution is None or not isinstance(exc, ControlledRebuildRawExecutionError):
+        raise
+      return _controlled_rebuild_raw_failure(dataset_key=dataset_key, load_run_id=load_run_id, exc=exc)
 
     if not no_print:
       src_sql = (result or {}).get("source_sql")
@@ -2108,9 +2210,14 @@ def run_single_target_dataset(
     status = (result or {}).get("status", "success")
     msg = (result or {}).get("reason") or None
 
+    coverage = (
+      controlled_rebuild_raw_execution.evidence_for(dataset_key)
+      if controlled_rebuild_raw_execution is not None else None
+    )
     return {
       "status": "success" if status == "success" else status,
       "kind": "ingestion",
+      **({"raw_rebuild_coverage": coverage.to_dict()} if coverage is not None else {}),
       "dataset": dataset_key,
       "message": msg,
       "rows_affected": (result or {}).get("rows_affected"),
@@ -2721,42 +2828,11 @@ def run_single_target_dataset(
     )
 
   if calendar_definition is None and should_truncate_before_load(td, load_plan) and mat in ("table", "incremental"):
-    # Full refresh: prefer DROP+CREATE (recreate) so schema drift can be healed.
-    # Before dropping a table, remove only managed dependent views that are part
-    # of the current execution scope. Never use CASCADE for this.
-    drop_managed_dependent_views_before_full_refresh(
-      td=td,
-      dialect=dialect,
-      exec_engine=target_system_engine,
-      execution_dataset_keys=execution_dataset_keys,
-      debug=debug_materialization,
-      stdout=None if no_print else stdout,
-      style=style,
+    recreate_managed_table_for_full_refresh(
+      td=td, dialect=dialect, exec_engine=target_system_engine,
+      execution_dataset_keys=execution_dataset_keys, debug=debug_materialization,
+      stdout=None if no_print else stdout, style=style,
     )
-
-    if hasattr(dialect, "render_drop_table_if_exists"):
-      drop_sql = dialect.render_drop_table_if_exists(
-        schema=td.target_schema.schema_name,
-        table=td.target_dataset_name,
-        cascade=False,
-      )
-      if drop_sql:
-        target_system_engine.execute(drop_sql)
-
-      # Re-create table according to current metadata
-      ensure_target_table(
-        engine=target_system_engine,
-        dialect=dialect,
-        td=td,
-        auto_provision=AUTO_PROVISION_TABLES,
-      )
-    else:
-      # Fallback: truncate (older dialects)
-      trunc_sql = dialect.render_truncate_table(
-        schema=td.target_schema.schema_name,
-        table=td.target_dataset_name,
-      )
-      target_system_engine.execute(trunc_sql)
 
   if mat in ("table", "incremental") or is_hist:
     validate_physical_schema_before_load(
@@ -2849,6 +2925,18 @@ def run_single_target_dataset(
         delta_cutoff=delta_cutoff,
       )
 
+      if (controlled_rebuild_dataset_execution is not None
+          and controlled_rebuild_dataset_execution.requires_history_reset(dataset_key)):
+        from metadata.execution.load_graph import resolve_hist_base_for_companion
+        controlled_rebuild_dataset_execution.reset_history_before_load(
+          target_dataset=td, load_run_id=load_run_id, dialect=dialect, engine=target_system_engine,
+          resolve_base=resolve_hist_base_for_companion,
+          recreate_table=lambda *, target_dataset, execution_dataset_keys: recreate_managed_table_for_full_refresh(
+            td=target_dataset, dialect=dialect, exec_engine=target_system_engine,
+            execution_dataset_keys=execution_dataset_keys, debug=debug_materialization,
+            stdout=None if no_print else stdout, style=style, require_drop_create=True,
+          ),
+        )
       rows_affected = target_system_engine.execute(sql_exec)
 
       controlled_member_sqls = render_controlled_reference_member_sql_for_target(td, dialect)
@@ -3088,13 +3176,25 @@ def execute_raw_via_ingestion(
   meta_log_ensure_state: set[tuple[str, str]] | None = None,
   schema_ensure_state: set[tuple[str, str]] | None = None,
   load_run_snapshot_ensure_state: set[tuple[str, str]] | None = None,
+  controlled_rebuild_raw_execution=None,
 ):
   """
   Execute semantics for RAW: run ingestion instead of load-SQL.
   """
+  if controlled_rebuild_raw_execution is not None:
+    from metadata.architecture.controlled_rebuild_raw_execution import ControlledRebuildRawExecutionError
+
+    controlled_rebuild_raw_execution.check_context(
+      profile=profile, target_system=target_system,
+      engine=target_system_engine, batch_run_id=batch_run_id,
+    )
+    raw_contract = controlled_rebuild_raw_execution.begin_raw_attempt(target_dataset)
+
   src_ds = resolve_single_source_dataset_for_raw(target_dataset)
 
   mode = resolve_ingest_mode(src_ds)
+  if controlled_rebuild_raw_execution is not None and raw_contract is not None and mode != "native":
+    raise ControlledRebuildRawExecutionError("Fresh RAW coverage requires the planned native ingestion.")
 
   if mode == "none":
     # Allowed state only if landing_required=False, but then RAW shouldn't exist.
@@ -3137,7 +3237,7 @@ def execute_raw_via_ingestion(
 
   dialect = get_active_dialect(target_system.type)
 
-  return ingest_raw_for_source_dataset(
+  ingestion_kwargs = dict(
     source_dataset=src_ds,
     td=target_dataset,
     target_system=target_system,
@@ -3152,6 +3252,24 @@ def execute_raw_via_ingestion(
     schema_ensure_state=schema_ensure_state,
     load_run_snapshot_ensure_state=load_run_snapshot_ensure_state,
   )
+
+  if controlled_rebuild_raw_execution is not None and raw_contract is not None:
+    def ingest(extraction_mode):
+      return ingest_raw_for_source_dataset(
+        **ingestion_kwargs,
+        **({"extraction_mode": extraction_mode} if extraction_mode == "full" else {}),
+      )
+
+    def reload_metadata():
+      current_target = TargetDataset.objects.select_related("target_schema").get(pk=target_dataset.pk)
+      return resolve_single_source_dataset_for_raw(current_target), current_target
+
+    return controlled_rebuild_raw_execution.execute_raw(
+      source_dataset=src_ds, target_dataset=target_dataset, load_run_id=load_run_id,
+      dialect=dialect, ingest=ingest, reload_metadata=reload_metadata,
+    )
+
+  return ingest_raw_for_source_dataset(**ingestion_kwargs)
 
 
 def warn_if_stage_exec_without_raw(target_dataset):
@@ -3192,6 +3310,7 @@ class Command(BaseCommand):
     "expected_partial_load_root_keys",
     "expected_merge_delete_dataset_keys",
     "approved_retirement_selection",
+    "controlled_rebuild_request",
   )
 
   help = (
@@ -3545,6 +3664,7 @@ class Command(BaseCommand):
     schema_short: str | None,
     no_print: bool,
     partial_load_name: str | None = None,
+    identity_rebuild: bool = False,
   ) -> None:
     """
     Print execution plan in a deterministic, stdout-safe way.
@@ -3555,7 +3675,13 @@ class Command(BaseCommand):
 
     self.stdout.write("")
 
-    if partial_load_name:
+    if identity_rebuild:
+      self.stdout.write(self.style.NOTICE(
+        f"Execution plan (Identity Rebuild, {len(execution_order)} datasets, batch_run_id={batch_run_id}):"
+      ))
+      for i, td in enumerate(execution_order, start=1):
+        self.stdout.write(f"  {i}. {td.target_schema.short_name}.{td.target_dataset_name}")
+    elif partial_load_name:
       self.stdout.write(self.style.NOTICE(
         "Execution plan "
         f"(partial load={partial_load_name}, batch_run_id={batch_run_id}):"
@@ -3654,6 +3780,16 @@ class Command(BaseCommand):
     execution_outcome_collector = options.get(
       "execution_outcome_collector"
     )
+    controlled_rebuild_request = options.get("controlled_rebuild_request")
+    controlled_rebuild_runtime = None
+    if controlled_rebuild_request is not None:
+      from metadata.architecture.controlled_rebuild_batch import ControlledRebuildBatchRequest
+      if (not isinstance(controlled_rebuild_request, ControlledRebuildBatchRequest)
+          or not execute or execution_impact_selection is None
+          or not isinstance(execution_outcome_collector, list)
+          or expected_merge_delete_keys is None or run_plan_path or no_plan_guard or initialize_calendar
+          or (all_datasets and no_deps)):
+        raise CommandError("Controlled Rebuild requires the existing guarded controlled execute-mode batch.")
     raw_expected_partial_load_root_keys = options.get(
       "expected_partial_load_root_keys"
     )
@@ -3695,6 +3831,8 @@ class Command(BaseCommand):
     # Keep CLI behavior: --debug-migration acts as an alias for compare-mode.
     if debug_migration and arch_mode == "off":
       arch_mode = "compare"
+    if controlled_rebuild_request is not None and arch_mode != "enforce":
+      raise CommandError("Controlled Rebuild requires Architecture Guard enforcement.")
 
     # Run-plan steps share one scheduler batch id. Direct CLI calls retain
     # their existing independently generated batch id.
@@ -3768,6 +3906,9 @@ class Command(BaseCommand):
 
     # 4) Resolve dialect (+ engine only in execute mode)
     dialect = get_active_dialect(dialect_name)
+    if (controlled_rebuild_request is not None
+        and getattr(dialect, "DIALECT_NAME", None) != system.type):
+      raise CommandError("Controlled Rebuild requires the dialect of the reviewed target system.")
 
     engine = None
     if execute or diff_against_batch_run_id:
@@ -3788,6 +3929,42 @@ class Command(BaseCommand):
           execution_order = [root_td]
         else:
           execution_order = resolve_execution_order(root_td)
+
+      identity_rebuild = (
+        controlled_rebuild_request is not None
+        and controlled_rebuild_request.review.proposal.plan.intent == "IDENTITY_REBUILD"
+      )
+      if identity_rebuild:
+        from metadata.architecture.control import ArchitectureControlScope
+        from metadata.architecture.execution_preview import ArchitectureExecutionScopeResolution
+        from metadata.architecture.controlled_rebuild_scope import build_controlled_rebuild_graph
+        from metadata.architecture.identity_rebuild_execution import narrow_identity_execution_scope
+
+        # Preserve the selected control scope for binding and navigation.
+        # Independently derive the exact repair membership from current
+        # metadata before any impact selection or execution plan is used.
+        if partial_load_name:
+          control_scope = ArchitectureControlScope.for_partial_load(partial_load_name)
+        elif all_datasets:
+          control_scope = (ArchitectureControlScope.for_schema(schema_short)
+                           if schema_short else ArchitectureControlScope.for_all())
+        else:
+          control_scope = ArchitectureControlScope.from_target_dataset(root_td)
+        selected_resolution = ArchitectureExecutionScopeResolution(
+          roots=tuple(roots), execution_order=tuple(execution_order),
+          dependency_mode="target_only" if no_deps else "with_dependencies",
+        )
+        try:
+          graph = build_controlled_rebuild_graph(current_state=ArchitectureStateService().build_current_state())
+          narrowed = narrow_identity_execution_scope(
+            graph=graph, selected_resolution=selected_resolution,
+            changed_dataset_keys=controlled_rebuild_request.review.proposal.scope.root_dataset_keys,
+          )
+        except ValueError as exc:
+          raise CommandError(str(exc)) from exc
+        roots = list(narrowed.roots)
+        root_td = roots[0]
+        execution_order = list(narrowed.execution_order)
 
       run_plan_impact_decisions = None
       if execution_run_plan is not None:
@@ -3827,6 +4004,49 @@ class Command(BaseCommand):
         _validate_controlled_merge_delete_policy(
           execution_order=execution_order,
           impact_decisions=impact_decisions,
+          expected_keys=expected_merge_delete_keys,
+        )
+
+      if controlled_rebuild_request is not None:
+        from metadata.architecture.control import ArchitectureControlScope
+        from metadata.architecture.execution_preview import ArchitectureExecutionScopeResolution
+
+        # Initial Load keeps the normal selected execution scope; Identity
+        # Rebuild already derived its narrowed order within that scope.
+        if not identity_rebuild:
+          if partial_load_name:
+            control_scope = ArchitectureControlScope.for_partial_load(partial_load_name)
+          elif all_datasets:
+            control_scope = (ArchitectureControlScope.for_schema(schema_short)
+                             if schema_short else ArchitectureControlScope.for_all())
+          else:
+            control_scope = ArchitectureControlScope.from_target_dataset(root_td)
+        rebuild_scope_resolution = ArchitectureExecutionScopeResolution(
+          roots=tuple(roots), execution_order=tuple(execution_order),
+          dependency_mode="target_only" if no_deps else "with_dependencies",
+        )
+        rebuild_batch_binding = dict(
+          scope_key=control_scope.key, execution_scope_resolution=rebuild_scope_resolution,
+          original_selection=execution_impact_selection,
+          original_merge_delete_dataset_keys=expected_merge_delete_keys,
+          profile=profile, target_system=system,
+        )
+        try:
+          rebuild_selection = controlled_rebuild_request.require_selection(**rebuild_batch_binding)
+        except ValueError as exc:
+          raise CommandError(str(exc)) from exc
+
+        if (not AUTO_PROVISION_TABLES and any(
+            action.kind in {"FULL_REBUILD", "RESET_HISTORY"}
+            for action in controlled_rebuild_request.review.proposal.plan.actions
+        )):
+          raise CommandError("Controlled Rebuild requires table provisioning for planned DROP/CREATE operations.")
+        # The existing checks above validated the original preview. Only now
+        # apply the confirmed, separately bound effective decisions.
+        impact_decisions = rebuild_selection.effective_decisions_by_key
+        expected_merge_delete_keys = frozenset(rebuild_selection.merge_delete_dataset_keys)
+        _validate_controlled_merge_delete_policy(
+          execution_order=execution_order, impact_decisions=impact_decisions,
           expected_keys=expected_merge_delete_keys,
         )
 
@@ -3891,6 +4111,7 @@ class Command(BaseCommand):
         schema_short=schema_short,
         no_print=no_print,
         partial_load_name=partial_load_name,
+        **({"identity_rebuild": True} if identity_rebuild else {}),
       )
 
       if not no_print:
@@ -4041,6 +4262,8 @@ class Command(BaseCommand):
           schema_ensure_state=runtime_state.schema_ensure_state,
           load_run_snapshot_ensure_state=runtime_state.load_run_snapshot_ensure_state,
           materialization_schema_ensure_sql_state=runtime_state.materialization_schema_ensure_sql_state,
+          **({"controlled_rebuild_dataset_execution": controlled_rebuild_runtime}
+             if controlled_rebuild_runtime is not None else {}),
         )
         if execute:
           result = _apply_external_landing_evidence(
@@ -4054,6 +4277,7 @@ class Command(BaseCommand):
         return result
 
       # --- Architecture State (best effort, scope-aware) ---
+      identity_covered_columns = set()
       arch_service = None
       previous_state = None
       current_state = None
@@ -4066,7 +4290,8 @@ class Command(BaseCommand):
       arch_state_store = None
       baseline_was_recorded = False
       initial_scope_verified = False
-      complete_scope = bool(all_datasets and not schema_short and not no_deps and not partial_load_name)
+      complete_scope = bool(all_datasets and not schema_short and not no_deps and not partial_load_name
+                            and not identity_rebuild)
 
       try:
         arch_service = ArchitectureStateService()
@@ -4152,11 +4377,52 @@ class Command(BaseCommand):
           if ch.dataset_key in relevant_dataset_keys
         ]
 
+        if (controlled_rebuild_request is not None
+            and controlled_rebuild_request.review.proposal.plan.intent == "IDENTITY_REBUILD"):
+          # Independently re-resolve the exact policy authorization before
+          # allowing any reconciliation-required identity change to execute.
+          from metadata.architecture.control import build_architecture_control_context
+          from metadata.architecture.execution_preview import build_architecture_execution_preview
+          from metadata.architecture.identity_rebuild_execution import IdentityRebuildConfirmation
+          identity_review = controlled_rebuild_request.review
+          authorization = identity_review.identity_policy_authorization
+          if authorization is None or not baseline_was_recorded:
+            raise CommandError("Identity Rebuild requires a confirmed recorded-baseline policy review.")
+          identity_context = build_architecture_control_context(
+            control_scope, artifact_context=artifact_context,
+            execution_dataset_keys=rebuild_scope_resolution.execution_dataset_keys,
+            dependency_mode=rebuild_scope_resolution.dependency_mode,
+            review_execution_only=True,
+          )
+          if identity_context.current_state != current_state or identity_context.baseline_resolution.previous_state != previous_state:
+            raise CommandError("Identity Rebuild state changed before execution.")
+          identity_preview = build_architecture_execution_preview(
+            control_scope, control_context=identity_context, no_deps=no_deps,
+            execution_scope_resolution=rebuild_scope_resolution,
+          )
+          confirmation = IdentityRebuildConfirmation(
+            expected_review_fingerprint=controlled_rebuild_request.expected_review_fingerprint,
+            changed_dataset_keys=authorization.requested_dataset_keys,
+            reset_history_dataset_keys=identity_review.proposal.plan.history_reset_dataset_keys,
+            confirmed_history_reset_dataset_keys=controlled_rebuild_request.confirmed_history_reset_dataset_keys,
+          )
+          try:
+            fresh_review = confirmation.confirm(
+              control_scope, context=identity_context, preview=identity_preview,
+              execution_scope_resolution=rebuild_scope_resolution,
+            )
+          except ValueError as exc:
+            raise CommandError(str(exc)) from exc
+          if fresh_review != identity_review:
+            raise CommandError("Identity Rebuild authorization changed before execution.")
+          identity_covered_columns = set(fresh_review.identity_policy_authorization.covered_columns)
+
         if execute:
           reconciliation_errors = sorted({
             f"{ch.dataset_key}: {reason}"
             for ch in relevant_column_changes
             if (reason := column_reconciliation_reason(ch)) is not None
+            and (ch.dataset_key, ch.column_name) not in identity_covered_columns
           })
           if reconciliation_errors:
             raise CommandError(
@@ -4593,6 +4859,21 @@ class Command(BaseCommand):
 
       # -----------------------------------------------------
 
+      dataset_runner = _run_dataset_fn
+      if controlled_rebuild_request is not None:
+        from metadata.architecture.controlled_rebuild_batch import wrap_controlled_rebuild_dataset_runner
+
+        try:
+          controlled_rebuild_runtime = controlled_rebuild_request.prepare_runtime(
+            current_state=current_state, previous_state=previous_state,
+            engine=engine, batch_run_id=batch_run_id, **rebuild_batch_binding,
+          )
+        except ValueError as exc:
+          raise CommandError(str(exc)) from exc
+        dataset_runner = wrap_controlled_rebuild_dataset_runner(
+          runtime=controlled_rebuild_runtime, run_dataset_fn=_run_dataset_fn,
+        )
+
       results, had_error = execute_plan(
         plan=plan,
         execution_order=execution_order,
@@ -4601,13 +4882,31 @@ class Command(BaseCommand):
         root_td=root_td,
         root_load_run_id=root_load_run_id,
         root_load_plan=root_load_plan,
-        run_dataset_fn=_run_dataset_fn,
+        run_dataset_fn=dataset_runner,
         logger=logger,
         impact_decisions=impact_decisions,
         verify_reuse_fn=lambda td: probe_managed_view(
           target_dataset=td, dialect=dialect, exec_engine=engine,
         ),
       )
+
+      rebuild_completion_error = None
+      if controlled_rebuild_runtime is not None and not had_error:
+        try:
+          controlled_rebuild_runtime.require_complete()
+          if identity_covered_columns:
+            from metadata.architecture.controlled_rebuild_batch import require_controlled_rebuild_outcomes
+            confirmed_review = controlled_rebuild_request.review
+            require_controlled_rebuild_outcomes(results, confirmed_review)
+            required_applied = (set(confirmed_review.identity_policy_authorization.related_change_dataset_keys)
+                                | set(confirmed_review.proposal.scope.affected_dataset_keys))
+            if not required_applied <= applied_dataset_keys(results):
+              raise ValueError("Identity Rebuild did not apply every affected contract.")
+        except ValueError as exc:
+          # Preserve the actual step outcomes. A batch that lacks confirmed
+          # coverage must not be reported or persisted as a successful load.
+          rebuild_completion_error = str(exc)
+          had_error = True
 
       if isinstance(execution_outcome_collector, list):
         execution_outcome_collector.extend(
@@ -4637,8 +4936,9 @@ class Command(BaseCommand):
             relevant_dataset_keys=relevant_dataset_keys,
             complete_scope=complete_scope,
             initial_scope_verified=initial_scope_verified,
-            allow_rebase=not no_deps,
+            allow_rebase=not no_deps and not bool(identity_covered_columns),
             approved_retirement=approved_retirement,
+            **({"preserve_semantic_contract": True} if identity_covered_columns else {}),
           )
           if recorded is None and applied_state is not None:
             self.stdout.write(self.style.NOTICE(
@@ -4679,6 +4979,8 @@ class Command(BaseCommand):
             "Physical operations may already have completed. Do not retry blindly."
           ) from exc
         except Exception as exc:
+          if controlled_rebuild_request is not None and controlled_rebuild_request.review.proposal.plan.intent == "IDENTITY_REBUILD":
+            raise CommandError(f"Identity Rebuild could not advance Architecture State: {exc}") from exc
           if approved_retirement is not None:
             raise CommandError(f"Approved retirement could not be recorded in Architecture State: {exc}") from exc
           if initial_scope_verified:
@@ -4705,6 +5007,26 @@ class Command(BaseCommand):
         results=results,
         had_error=had_error,
       )
+
+      if controlled_rebuild_runtime is not None:
+        snapshot["controlled_rebuild"] = {
+          "review_fingerprint": controlled_rebuild_request.expected_review_fingerprint,
+          "selection_fingerprint": rebuild_selection.fingerprint,
+          "history_reset_dataset_keys": list(controlled_rebuild_request.review.proposal.plan.history_reset_dataset_keys),
+          "coverage_verified": not had_error,
+          "completion_error": rebuild_completion_error,
+          "dataset_evidence": [
+            {
+              "dataset": row.get("dataset"), "load_run_id": row.get("load_run_id"),
+              **{name: row[name] for name in (
+                "controlled_rebuild_action", "raw_rebuild_coverage", "history_reset",
+              ) if name in row},
+            }
+            for row in results if any(name in row for name in (
+              "controlled_rebuild_action", "raw_rebuild_coverage", "history_reset",
+            ))
+          ],
+        }
 
       if debug_execution and not no_print:
         self.stdout.write("")
@@ -4810,7 +5132,11 @@ class Command(BaseCommand):
       # 9) Execution summary
       if not no_print:
         self.stdout.write("")
-        if partial_load_name:
+        if identity_rebuild:
+          self.stdout.write(self.style.NOTICE(
+            f"Execution summary (Identity Rebuild, {len(execution_order)} datasets, batch_run_id={batch_run_id}):"
+          ))
+        elif partial_load_name:
           self.stdout.write(self.style.NOTICE(
             "Execution summary "
             f"(partial load={partial_load_name}, batch_run_id={batch_run_id}):"
@@ -4891,6 +5217,8 @@ class Command(BaseCommand):
       )
 
       # If the run had failures, raise after summary/logging so the CLI remains actionable.
+      if rebuild_completion_error is not None:
+        raise CommandError(rebuild_completion_error)
       _raise_for_execution_failures(
         had_error=bool(had_error),
         continue_on_error=bool(continue_on_error),

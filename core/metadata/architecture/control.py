@@ -278,6 +278,7 @@ def build_architecture_control_report_with_baseline(
   state_store: ArchitectureStateStore | None = None,
   current_state: ArchitectureState | None = None,
   execution_dataset_keys: tuple[str, ...] | None = None,
+  review_execution_only: bool = False,
 ) -> tuple[ArchitectureChangeReport, ArchitectureBaselineResolution]:
   """
   Build the Architecture Change Report and its resolved comparison baseline.
@@ -292,7 +293,9 @@ def build_architecture_control_report_with_baseline(
   )
 
   try:
-    if execution_dataset_keys is not None and scope.mode != "all":
+    if review_execution_only and not execution_dataset_keys:
+      raise ArchitectureControlError("Identity Rebuild requires a nonempty execution scope.")
+    if execution_dataset_keys is not None and (scope.mode != "all" or review_execution_only):
       current_dataset_keys = dataset_keys_from_execution_items(
         execution_dataset_keys, architecture_state=resolved_current_state,
         include_related_hist=True,
@@ -307,7 +310,7 @@ def build_architecture_control_report_with_baseline(
       state_store=store,
       relevant_dataset_keys=current_dataset_keys,
     )
-    review_dataset_keys = _resolve_review_dataset_keys(
+    review_dataset_keys = current_dataset_keys if review_execution_only else _resolve_review_dataset_keys(
       scope=scope,
       current_dataset_keys=current_dataset_keys,
       previous_state=baseline_resolution.previous_state,
@@ -322,7 +325,7 @@ def build_architecture_control_report_with_baseline(
     relevant_dataset_keys=review_dataset_keys,
     schema_short=scope.schema_short,
     target_name=scope.target_name,
-    scope_mode=_report_scope_mode(scope),
+    scope_mode="scoped" if review_execution_only else _report_scope_mode(scope),
   )
   return report, baseline_resolution
 
@@ -387,6 +390,7 @@ def build_architecture_control_context(
   artifact_context: ArchitectureArtifactContext | None = None,
   execution_dataset_keys: tuple[str, ...] | None = None,
   dependency_mode: str = "with_dependencies",
+  review_execution_only: bool = False,
 ) -> ArchitectureControlContext:
   """
   Build the shared Architecture Control context for one scope.
@@ -411,6 +415,7 @@ def build_architecture_control_context(
       state_store=state_store,
       current_state=current_state,
       execution_dataset_keys=execution_dataset_keys,
+      **({"review_execution_only": True} if review_execution_only else {}),
     )
 
   with _measure_control_phase("review status"):

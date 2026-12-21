@@ -8,5 +8,5 @@
 # It is not code, but part of the build and configuration setup.
 # ======================================================
 
-google-cloud-bigquery>=3.0.0
-pybigquery
+google-cloud-bigquery>=3.20.1,<4
+sqlalchemy-bigquery>=1.19.0,<2

@@ -1,0 +1,9 @@
+# elevata - Airflow example TLS trust security constraints
+# Copyright (c) 2026 elevata Ilona Tag
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Minimum versions for the eMudhra / emSign CA incident.
+# https://discuss.python.org/t/information-for-python-users-regarding-emudhra-emsign-ca-certificate-security-incident/109576
+# Apply to the example image's two Python environments and runtime backend installs.
+pip>=26.2.2
+certifi>=2026.10.19

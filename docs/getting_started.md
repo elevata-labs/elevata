@@ -42,7 +42,7 @@ source .venv/bin/activate   # on Linux / macOS
 
 ### 🧩 2.1 Installation
 
-Install base dependencies (required):
+Install base dependencies (required) in the activated virtual environment:
 
 ```bash
 pip install -r requirements/base.txt
@@ -87,7 +87,7 @@ ELEVATA_PROMOTION_PACKAGE_DIR=.elevata/promotion/packages
 ELEVATA_PROMOTION_HISTORY_DIR=.elevata/promotion/history
 ```
 
-Install the target backend you want to execute against:
+Install the backend requirements for each target you want to execute against and each relational source you want to connect to. If PostgreSQL is used as the metadata store, install its requirements as well. For source systems without a dedicated requirements file, refer to [Source Backends](source_backends.md) for the corresponding driver. Choose only the packages needed for your deployment.
 
 #### 🔎 BigQuery target:
 
@@ -132,7 +132,17 @@ pip install -r requirements/snowflake.txt
 ```
 
 
-> If you only want SQL preview / SQL generation (no --execute), requirements/base.txt is sufficient.
+For existing installations, follow the package migration notes in [Source Backends](source_backends.md) and [Target Backends](target_backends.md) when replacing legacy BigQuery or Databricks dialects. Do not retain both old and new SQLAlchemy dialect registrations.
+
+Verify dependency consistency after all selected installations:
+
+```bash
+python -m pip check
+```
+
+For containerized scheduler execution, use the [Airflow example](https://github.com/elevata-labs/elevata/blob/main/examples/airflow/README.md), which documents its independently managed Python environments, image rebuild and security constraints.
+
+> For SQL preview / SQL generation alone (with existing metadata and no physical database access), base requirements are sufficient when using SQLite as the metadata database.
 
 > *RAW ingestion is optional; elevata also supports federated or pre-existing staging layers.*
 

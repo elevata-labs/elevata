@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
-from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
@@ -33,6 +33,7 @@ from sqlalchemy.engine import Engine
 from django.conf import settings
 
 from .ref_builder import build_secret_ref
+from .extraction import SourceExtractionMode, validate_source_extraction_mode, require_native_relational_full_extraction
 from metadata.secrets.resolver import resolve_profile_secret_value
 
 
@@ -230,15 +231,36 @@ def _build_databricks_url(sec: DbSecret) -> str:
       "Databricks secret requires host, password (token), and extra.http_path."
     )
 
-  catalog = sec.database or "default"
-  token = quote_plus(sec.password)
-  http_path_q = quote_plus(str(http_path))
-  schema_q = f"&schema={quote_plus(sec.schema)}" if sec.schema else ""
-
+  # Official dialect expects the catalog in the query, not the URL path.
+  query = {"http_path": str(http_path)}
+  if sec.database:
+    query["catalog"] = sec.database
+  if sec.schema:
+    query["schema"] = sec.schema
   return (
-    f"{sec.dialect}://token:{token}@{sec.host}:443/{catalog}"
-    f"?http_path={http_path_q}{schema_q}"
+    f"databricks://token:{quote(sec.password, safe='')}@{sec.host}"
+    f"?{urlencode(query)}"
   )
+
+
+def _normalize_databricks_url(url: str) -> str:
+  """Keep existing secrets usable with the official SQLAlchemy dialect.
+
+  Older elevata URLs used databricks+connector and /catalog. Keep other
+  query options and encoded credentials intact; reject conflicting catalogs.
+  """
+  parts = urlsplit(url)
+  if parts.scheme not in {"databricks", "databricks+connector"}:
+    return url
+  pairs = parse_qsl(parts.query, keep_blank_values=True)
+  catalogs = [value for key, value in pairs if key == "catalog"]
+  path_catalog = unquote(parts.path.lstrip("/"))
+  if path_catalog:
+    if "/" in path_catalog or (catalogs and any(value != path_catalog for value in catalogs)):
+      raise ValueError("Conflicting Databricks catalog in connection URL.")
+    if not catalogs:
+      pairs.append(("catalog", path_catalog))
+  return urlunsplit(("databricks", parts.netloc, "", urlencode(pairs), parts.fragment))
 
 
 def _coerce_secret_to_url(sec: DbSecret) -> str:
@@ -247,7 +269,7 @@ def _coerce_secret_to_url(sec: DbSecret) -> str:
   """
   # Full URL already provided?
   if sec.url:
-    return sec.url
+    return _normalize_databricks_url(sec.url)
 
   # pyodbc MSSQL?
   if sec.dialect and sec.dialect.startswith("mssql+pyodbc"):
@@ -338,6 +360,11 @@ def engine_from_secret_ref(ref: str) -> Engine:
   """
   sec = _resolve_db_secret(ref)
   url = _coerce_secret_to_url(sec)
+  # The PostgreSQL dialect uses psycopg2. SQLAlchemy 2.1 changed the
+  # implicit PostgreSQL driver to psycopg (v3); keep our default explicit.
+  # Preserve intentionally specified drivers and the original secret.
+  if url.startswith("postgresql://"):
+    url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
   return create_engine(url, future=True, pool_pre_ping=True)
 
 
@@ -406,12 +433,19 @@ def ingest_raw_for_source_dataset(
   batch_run_id: str,
   load_run_id: str,
   meta_schema: str = "meta",
+  extraction_mode: SourceExtractionMode = "configured",
   **kwargs,
 ):
   """
   Dispatch RAW ingestion based on source system type.
   Keeps routing logic in one place.
   """
+  mode = validate_source_extraction_mode(extraction_mode)
+  if mode == "full":
+    # Do not silently route a full-source request through a file/API adapter
+    # with independent pagination, size limits or coverage semantics.
+    require_native_relational_full_extraction(source_dataset=source_dataset, target_dataset=td)
+
   # IMPORTANT:
   # Keep imports local to avoid circular deps (native_raw imports engine_for_target).
   from metadata.ingestion.rest import ingest_raw_rest
@@ -462,5 +496,6 @@ def ingest_raw_for_source_dataset(
     batch_run_id=batch_run_id,
     load_run_id=load_run_id,
     meta_schema=meta_schema,
+    **({"extraction_mode": mode} if mode == "full" else {}),
     **kwargs,
   )

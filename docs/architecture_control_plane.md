@@ -187,6 +187,8 @@ A first scoped deployment requires its usual approval and a fresh managed target
 
 Existing managed targets without a recorded state require recovery of the original baseline or full-scope reconciliation. Full-scope initial deployment retains its existing verified-empty-target approval exemption. Physical discovery requires sufficient target catalog visibility.
 
+The Baseline Safety indicator **verified empty managed target** refers to runtime discovery of the managed dataset scope, not to an empty database or catalog as a whole. It is not inferred from a client navigation tree, the existence of schema containers, or the absence of a local baseline file. Do not drop unrelated schemas or data to obtain this status. It also does not replace the ordinary scope, coverage and execution checks.
+
 An interrupted full-scope initial scheduler deployment without a Planned Architecture State snapshot can establish a missing baseline only through the explicit guarded recovery workflow.
 
 A successful local or scheduler-managed scoped load advances the recorded Architecture State only for datasets covered by successful execution outcomes. Other datasets retain their previous baseline entries, so unapplied additions, modifications and retirements remain visible.
@@ -304,6 +306,15 @@ A changed stored expression on an existing dataset, or an identity role change o
 A RAW or STAGE role-only update does not itself require an ALTER COLUMN. Known physical type dimension changes continue through normal migration planning and dialect-specific materialization preflight.
 
 Reconciliation is not approval for an unperformed migration: restore the applied definition or independently migrate and verify the data, history and every affected dependency before attesting the new contract.
+
+For recorded-baseline column-reconciliation policy blocks, **Review identity changes** in the Architecture Review Briefing displays the affected identity roots, downstream consumers, incompatible history contracts and remaining policy blockers. For supported identity changes, the review offers an explicit, scope-bound **Identity Rebuild** that reconstructs affected datasets using complete inputs, with an individually confirmed DROP/CREATE reset of every affected history. 
+
+The existing selected control scope is an upper bound: only affected datasets and their required prerequisites (including mandatory history companions) are executed. The review lists the entire repair execution; unrelated datasets are not loaded, even within the All datasets scope. Unrelated or unsupported policy blocks remain in force. Non-Calendar semantic changes do not prevent an otherwise eligible physical identity repair: the recorded semantic contract is preserved and the pending semantic changes remain available for normal review and approval after the rebuild. 
+
+The review and all runtime evidence are checked again before execution; applied dataset contracts advance only for successful, verified outcomes. Downstream business-key meaning and model validity remain the operator's responsibility. External migration and reconciliation is the alternative when existing history must be preserved.
+
+Administrators can open **Reconcile migrated datasets…** to select blocked dataset contracts, verify visible relation structure, inspect the complete before/after contracts, and explicitly attest a previously completed physical migration. The confirmation is bound to the reviewed runtime, previous and current states, selected datasets and structure evidence; it requires an operator reason. This is the same scoped reconciliation mechanism as the command-line operation, not a load or target mutation. The normal policy gate remains in force for all unresolved contracts. Pause loads and metadata changes and verify backups, physical data, history and every affected dependency before confirming.
+
 
 The identity and stored-expression contract gate is evaluated for direct loads as well as controlled and scheduler runs when the architecture comparison is available.
 
@@ -649,6 +660,16 @@ Dependency execution includes lineage inputs and runtime execution dependencies.
 Target-only execution is available only for TargetDataset scopes. It is intended for focused iteration when upstream data is already available. Target-only execution skips upstream execution dependencies, including controlled reference parent readiness dependencies.
 
 Controlled execution produces an Architecture Execution Record.
+
+### 🧩 On-demand Initial Load
+
+When the current execution scope contains eligible incremental datasets and the execution gate is ready, **Initial Load…** opens a read-only selection and review. Select incremental source datasets, incremental Bizcore datasets, or (with the All datasets scope) all incremental datasets. The selected Architecture Control scope and Target-only Execution setting still determine execution membership; the request never adds tasks to that scope.
+
+For selected sources, the review proposes full acquisition without the increment filter (the static source filter remains effective) and full rebuilds of eligible incremental Rawcore tables in scope. Selected incremental Bizcore datasets are rebuilt in full without changing the configured behavior of upstream datasets. Other steps remain configured. The review qualifies source and retained-input coverage; unresolved requirements block the operation. Native CSV reads of local files and HTTP(S) downloads can provide complete configured input for an Identity Rebuild. Review qualifies the configured adapter without accessing the source; execution checks the successful RAW landing before destructive dependent actions.
+
+History is preserved by default. To reset affected history tables, explicitly select and review the reset, then confirm the exact tables before execution. Resetting history drops and recreates the selected history table and discards its existing versions. It does not change the usual historization algorithm.
+
+Initial Load is a one-time operational request, not a metadata setting or an architecture approval. On submission, the server revalidates the ordinary execution preview, the exact reviewed request and the reset confirmation. Runtime coverage and execution guards remain mandatory. The Architecture Execution Record captures the confirmed review separately from actual dataset outcomes. Subsequent controlled loads use configured load policies.
 
 When modeled rawcore references explicitly enable controlled member behavior, controlled load execution can also apply Controlled Reference Member handling. This remains part of the load runner path: Reference Integrity Review is diagnostic only, while default member creation, inferred member creation and Default Member Fallback happen during execution.
 

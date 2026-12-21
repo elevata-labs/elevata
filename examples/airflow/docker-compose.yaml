@@ -134,7 +134,7 @@ services:
       - --port
       - "8080"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "bash", "-lc", "python - << 'PY'\nimport requests\nr=requests.get('http://localhost:8080/api/v2/monitor/health', timeout=3)\nprint(r.status_code)\nraise SystemExit(0 if r.status_code==200 else 1)\nPY"]
       interval: 5s

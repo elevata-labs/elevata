@@ -108,7 +108,6 @@ class ArchitectureStateStore:
       if base_path is not None
       else resolve_architecture_state_dir(context=context)
     )
-    self.base_path.mkdir(parents=True, exist_ok=True)
 
   def state_file_path(self) -> Path:
     """

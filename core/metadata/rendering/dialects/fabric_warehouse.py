@@ -157,6 +157,7 @@ class FabricWarehouseDialect(SqlDialect):
   # 1. Class meta / capabilities
   # ---------------------------------------------------------------------------
   DIALECT_NAME = "fabric_warehouse"
+  RAW_COVERAGE_COUNT_FUNCTION = "COUNT_BIG"
 
   @classmethod
   def tmdl_binding(cls):

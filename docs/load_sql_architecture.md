@@ -225,6 +225,8 @@ Delete detection requires a certified complete authoritative projection. Serving
 
 The Dataset Editor MERGE preview shows the canonical source projection and dialect-specific target DML, without runtime snapshot setup or validation SQL. It is a design view, not an executable load script. Controlled execution output presents the snapshot, validation checks and target DML; BigQuery uses the executable transaction script, while other dialects use a runtime-managed sequence. MSSQL, PostgreSQL, DuckDB and Fabric use transactional execution with platform-specific coordination. Databricks and Snowflake use native atomic target DML with a stable snapshot, but validation and DML do not share a transaction. External concurrent writers remain subject to platform-specific isolation limits.
 
+On BigQuery, the populated temporary merge snapshot remains available until the transaction commits. Snapshot cleanup runs after COMMIT as a separate best-effort operation. Validation, MERGE and COMMIT failures remain execution failures; a cleanup diagnostic after a successful commit is reported separately rather than turning a committed merge into a failed load.
+
 ---
 
 ### 🧩 Generated Calendar tables
@@ -239,13 +241,13 @@ Execution semantics are defined by target layer:
 
 | Layer     | Behaviour |
 |----------|-----------|
-| `raw`    | Replace when loaded or seeded |
-| `stage`  | Always replace (truncate before insert) |
+| `raw`    | Native acquisition replaces extracted landing contents; external landing population remains external |
+| `stage`  | Table materialization replaces contents; views follow the modeled view contract |
 | `rawcore`| Replace only when `mode = full`; incremental runs never truncate |
 | `bizcore`| Full refresh or full-source merge; authorized rebuilds remain explicit |
-| `*_hist` | Never truncate; versioned updates only |
+| `*_hist` | Versioned updates in ordinary loads; destructive history resets require explicit authorization |
 
-Execution always runs **inside the target system**.
+Modeled SQL transformations run **inside the target system**. Native RAW acquisition extracts and transfers data from the configured sources; generated Calendars use their dedicated runtime. An approved rebuild or reviewed [on-demand Initial Load](architecture_control_plane.md#on-demand-initial-load) is distinct from ordinary configured execution.
 
 ---
 
@@ -312,6 +314,24 @@ For RAW ingestion, source connection details and behavior are defined via `Sourc
 - For non-relational sources (Files / REST), `ingestion_config` contains connector-specific parameters (e.g. `uri` or `url`).
 
 Native RAW ingestion uses full replacement of the extracted landing contents. External RAW ingestion does not replace or truncate landing data. The separate [external landing schema evolution contract](schema_evolution.md) limits any controlled changes to supported non-destructive operations.
+
+#### 🔎 Native RAW transport contract
+
+Native RAW ingestion transfers bounded batches with the modeled column ordering through the target dialect. Qualified DuckDB batches use Arrow, PostgreSQL batches use COPY, and SQL Server batches use Microsoft ODBC parameter arrays. The SQL Server writer transports exact DECIMAL values as bounded Unicode parameters so the database retains ownership of numeric conversion, rounding and overflow; unqualified inputs or drivers retain the established parameter path. A failed native batch is not retried through another writer, and batch transactions do not imply atomic replacement of an entire RAW landing.
+
+The relational landing is normally dropped and recreated, or emptied where the dialect uses a truncate/delete fallback, before extraction and writing. Transport selection before inserting data therefore does not mean the pre-load landing is preserved. If acquisition or a later write fails, the landing may be empty or incomplete. Inspect the failed outcome and verify the landing before permitting dependent processing. Recover through a reviewed rerun of the appropriate acquisition scope rather than appending individual files or replaying an uncertain write.
+
+#### 🔎 BigQuery native RAW ingestion
+
+BigQuery relational RAW ingestion selects one transport per load before the first insertion into the landing. Smaller loads keep the existing streaming insert path. A bounded lookahead selects Parquet at 50,000 prepared rows or an estimated 32 MiB of Python scalar buffers (plus at most one extraction chunk). These are conservative implementation defaults, not a universal performance crossover. Qualified flat scalar targets use an explicit Arrow schema derived from the physical BigQuery schema, including exact decimal precision and scale, microsecond timestamps, and binary values. Unqualified schemas or unavailable PyArrow retain streaming before writing; conversion and load-job errors never trigger a transport switch. Extraction pages remain bounded and are written as Parquet row groups into a single temporary file at a time. Files rotate at 1,000,000 rows or approximately 512 MiB (soft file size target, checked after each row group). Each file is appended with a distinct job ID, CREATE_NEVER, and a verified output row count. The local temporary file is removed on ordinary completion or failure; provision sufficient local temporary disk space. Multiple completed jobs are not a whole-landing transaction. File/API JSON landing retains its existing writer.
+
+#### 🔎 Databricks native RAW ingestion
+
+Databricks uses native positional parameters with the official SQL connector (4.x) and SQLAlchemy dialect (2.x). The RAW writer inspects the actual flat scalar target schema to preserve numeric precision, binary values, and UTC microseconds. For qualified flat scalar contracts, small relational loads and file/API landing batches use bounded, natively bound JSON with explicit physical casts and strict ANSI semantics. Unqualified physical contracts retain native DB-API binding; generic parameterized statements execute individually instead of expanding a batch into a single statement with excessive parameter markers. The JSON batch target is 256 KiB (a single row may use up to 512 KiB); oversized rows fail explicitly instead of bypassing native binding.
+
+Relational loads with a complete flat target contract and an explicitly configured Unity Catalog select Parquet at 10,000 rows, an estimated 32 MiB of lookahead buffers (plus at most one extraction page), or when a large scalar row suggests a risk of exceeding JSON request limits (estimated scalar memory of at least 128 KiB per row). This is an initial conservative threshold, not a universal crossover. A uniquely named managed volume is created for the load in the target schema. The connector permits local staging access only within its private temporary directory. Typed Arrow row groups are written to one file at a time; files rotate at 1,000,000 rows or approximately 512 MiB. Each immutable file is uploaded once under a unique name and loaded using COPY INTO with an explicit file filter, schema evolution disabled and force disabled. Successful COPY operations are checked against the target cardinality. Only the volume created by that load is eligible for cleanup.
+
+If Parquet is not eligible, PyArrow is unavailable, or managed-volume creation is explicitly rejected as unsupported or denied before inserting landing data, the qualified JSON transport is selected. Unknown DDL outcomes, conversion errors, upload errors and COPY errors do not trigger replay or fallback. A cleanup error is logged separately. As with other bounded RAW transports, multiple writes do not constitute a whole-landing transaction.
 
 ### 🧩 11.3 Auto‑Provisioning
 
