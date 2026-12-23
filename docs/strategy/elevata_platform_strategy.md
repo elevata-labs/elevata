@@ -15,6 +15,8 @@ elevata treats metadata as the primary control plane for data architecture. Stru
 
 The goal is not to replace every specialized tool. It is to give the architecture an authoritative, operational definition independent of its implementation artifacts.
 
+The same principle applies to AI-assisted architecture design and evolution. Explicit, machine-readable metadata can provide the structural, business and analytical context for AI-assisted analysis and change proposals without requiring established architecture to be reconstructed for each task. The Architecture Runtime remains responsible for deriving deterministic plans and controlling execution from declared contracts, regardless of how those contracts were developed. AI-assisted proposals do not replace architectural validation, review or approval where required.
+
 ## 🔧 2. Architecture Runtime
 
 An Architecture Runtime turns declared architecture into deterministic plans, reviewable decisions, controlled execution and auditable outcomes. SQL remains an inspectable artifact, owned by the active dialect rather than authored as the architectural source of truth.

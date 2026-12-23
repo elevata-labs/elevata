@@ -2,7 +2,7 @@
 ## From implicit pipelines to metadata-defined, executable architecture
 
 > **First published:** 2026-06-06  
-> **Revised edition:** 2026-12-15  
+> **Revised edition:** 2026-12-23  
 > **Author:** Ilona Tag  
 > **Publication series:** Architecture Runtime  
 > **Reference implementation:** elevata  
@@ -288,25 +288,21 @@ Documentation explains what should be true.
 
 Operational metadata makes the truth executable.
 
-### Determinism comes before intelligence
+### Artificial intelligence and determinism have complementary responsibilities
 
-Architecture must be explicit, reproducible, and governed by verifiable contracts.
+AI can support data architecture design and evolution by exploring requirements, proposing transformations, and analyzing the impact of changes.
 
-AI can be useful for explanation, assistance, summarization, exploration, and developer productivity.
+But it needs architectural context.
 
-But the structural backbone of a platform should not be inferred probabilistically.
+What does a dataset represent? What is its grain? Which business rules apply, how are metrics defined, and which architectural changes are allowed?
 
-AI is based on probability and mathematical statistics, not certainty.
+When this knowledge is expressed as structured, machine-readable metadata, established decisions can be reused rather than inferred anew from SQL, pipeline code, documentation, or conversation history.
 
-That distinction matters.
+An Architecture Runtime also provides reusable implementation mechanisms. AI-assisted design does not have to reinvent established mechanisms such as deterministic key generation, historization, schema evolution, or controlled execution for each new task.
 
-AI is useful where probability is acceptable.
+The responsibilities are complementary: AI can support the exploration and formulation of architectural decisions; an Architecture Runtime makes declared decisions reproducible, reviewable, controllable, and executable. Proposals remain subject to validation and approval where required, and determinism alone does not establish business correctness.
 
-Architecture is not such a place.
-
-If every AI-generated result still needs to be validated, debugged, constrained, and corrected, then the practical question becomes unavoidable:
-
-Is that more efficient than maintaining a small amount of explicit metadata and generating architecture reproducibly from it?
+**AI does not eliminate the need for explicit architecture. It makes explicit architecture even more valuable.**
 
 For architecture, determinism is a fundamental trust requirement.
 

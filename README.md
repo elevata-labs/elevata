@@ -71,6 +71,8 @@ elevata makes architecture explicit.
 
 The result is governed, explainable, portable, and executable data architecture.
 
+AI can assist in designing architecture. Explicit, machine-readable metadata gives people and AI systems a shared architectural foundation. **AI does not eliminate the need for explicit architecture. It makes explicit architecture even more valuable.**
+
 ---
 
 > *Modern data platforms often fail not because of missing tools, but because*  

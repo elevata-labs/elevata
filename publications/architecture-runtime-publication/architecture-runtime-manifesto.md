@@ -1,7 +1,7 @@
 # Architecture Runtime Manifesto
 
 > **First published:** 2026-06-05  
-> **Revised edition:** 2026-12-15
+> **Revised edition:** 2026-12-23  
 > **Author:** Ilona Tag  
 > **Reference implementation:** elevata  
 
@@ -367,19 +367,17 @@ For an Architecture Runtime, determinism is more fundamental.
 
 It is a trust requirement.
 
-This is also why the structural backbone of a platform should not be defined probabilistically.
+Artificial intelligence can support the design and evolution of data architectures.
 
-AI can be useful in many places.
+It can help explore requirements, propose models and transformations, and analyze changes.
 
-It can explain, summarize, assist, suggest, and accelerate.
+When architectural decisions are confirmed and captured as explicit, machine-readable metadata, an Architecture Runtime makes them operational. Established architectural intent, lineage, contracts, and business meaning become a reusable foundation for people and AI systems instead of having to be reconstructed from scattered implementation details.
 
-But architecture needs to be explicit, reproducible, and governed by verifiable contracts.
+Architectural decisions should remain explicit, controllable, reproducible, and executable - regardless of how they were made.
 
-AI is based on probability, not certainty.
+**AI does not eliminate the need for explicit architecture. It makes explicit architecture even more valuable.**
 
-If every AI-generated result still needs to be validated, debugged, constrained, and corrected, the practical question becomes unavoidable:
-
-Is that really more efficient than maintaining a small amount of explicit metadata and generating architecture reproducibly from it?
+Determinism does not guarantee that a business decision is correct. It makes the implementation of confirmed decisions reproducible and subject to review.
 
 The same metadata should produce the same logical plan.  
 The same logical plan should produce semantically equivalent SQL for the selected dialect.  
