@@ -252,6 +252,30 @@ class DuckDbExecutionEngine(BaseExecutionEngine):
       finally:
         conn.close()
 
+  def consumer_key_target_binding(self):
+    """Fingerprint the existing file target without exposing its path.
+
+    A missing file must not be created by duckdb.connect() on this path.
+    In-memory or remote connection configurations are not persistent targets.
+    """
+    import hashlib
+    import os
+    if self._database == ":memory:":
+      raise ValueError("Consumer Key allocation requires an existing persistent DuckDB file.")
+    path = Path(self._database).resolve()
+    if not path.is_file():
+      raise ValueError("The configured DuckDB target file does not exist. Allocate only against an existing warehouse.")
+    return hashlib.sha256(os.path.normcase(str(path)).encode("utf-8")).hexdigest()
+
+  @contextmanager
+  def consumer_key_allocation_transaction(self):
+    # All Consumer Key writes in this file share one coordinator, including
+    # schema provisioning and multiple demanded tables. Native transaction
+    # conflicts/file locks still protect against conflicting external writers.
+    self.consumer_key_target_binding()
+    with self.atomic_merge_transaction(target_sql="__elevata_consumer_key_allocation__") as conn:
+      yield conn
+
   def _get_conn(self):
     # Reuse one connection per engine instance to avoid DuckDB "different configuration"
     # errors when multiple connects happen against the same database file in one run.
@@ -399,6 +423,11 @@ class DuckDBDialect(SqlDialect):
   DIALECT_NAME = "duckdb"
   RESERVED_KEYWORDS = DUCKDB_RESERVED_KEYWORDS
 
+  @classmethod
+  def tmdl_binding(cls):
+    from metadata.services.semantic_tmdl_binding import DuckDBODBCTMDLBinding
+    return DuckDBODBCTMDLBinding()
+
   @property
   def supports_merge(self) -> bool:
     """DuckDB supports a native MERGE statement."""
@@ -415,6 +444,10 @@ class DuckDBDialect(SqlDialect):
 
   def get_execution_engine(self, system):
     return self._bind_execution_engine(DuckDbExecutionEngine(system))
+
+  def get_consumer_key_allocator(self, connection):
+    from .duckdb_consumer_keys import DuckDBConsumerKeyAllocator
+    return DuckDBConsumerKeyAllocator(self, connection)
 
   # ---------------------------------------------------------------------------
   # 2. Identifier & quoting
@@ -503,6 +536,10 @@ class DuckDBDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 4. DDL helpers
   # ---------------------------------------------------------------------------
+  def render_consumer_key_mapping_table_preview(self, *, schema, table, columns):
+    return self._render_standard_consumer_key_mapping_table_preview(
+      schema=schema, table=table, columns=columns)
+
   def render_create_schema_if_not_exists(self, schema: str) -> str:
     """
     DuckDB supports CREATE SCHEMA IF NOT EXISTS.

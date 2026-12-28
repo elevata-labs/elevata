@@ -509,7 +509,7 @@ def _validate_semantic_transport_graph(
   tracked_names = {
     obj.model_name for obj in objects
     if obj.model_name.startswith("Semantic")
-    or obj.model_name in {"DatasetGrain", "DatasetGrainComponent", "CalendarDefinition"}
+    or obj.model_name in {"DatasetGrain", "DatasetGrainComponent", "CalendarDefinition", "ConsumerKeyMapping"}
   }
   for obj in objects:
     if obj.model_name not in tracked_names:
@@ -547,8 +547,38 @@ def _validate_semantic_transport_graph(
           f"{role} requires a NOT NULL Serving field. Repair the declared key contract in DEV.")
 
   bound_dimension_datasets = set()
+  mapping_owners = set()
+  layer_seen = False
   for obj in objects:
-    if obj.model_name == "SemanticModel":
+    if obj.model_name == "SemanticLayer":
+      if layer_seen or obj.fields.get("scope") != "global":
+        issue(
+          "semantic_layer_scope_invalid", obj, "scope",
+          "Only one global Semantic Layer configuration is supported.",
+        )
+      layer_seen = True
+      if not isinstance(obj.fields.get("use_consumer_keys"), bool):
+        issue(
+          "semantic_layer_setting_invalid", obj, "use_consumer_keys",
+          "Use Consumer Keys must be a Boolean setting.",
+        )
+    elif obj.model_name == "ConsumerKeyMapping":
+      owner_key = obj.fields.get("owner_column")
+      owner = resolve(obj, "owner_column", "TargetColumn")
+      if owner_key:
+        if owner_key in mapping_owners:
+          issue("consumer_key_mapping_duplicate_owner", obj, "owner_column",
+            "A Bizcore field may own only one Consumer Key Mapping definition.")
+        mapping_owners.add(owner_key)
+      if owner is not None:
+        dataset = resolve(owner, "target_dataset", "TargetDataset")
+        schema = resolve(dataset, "target_schema", "TargetSchema") if dataset is not None else None
+        if schema is not None and schema.fields.get("short_name") != "bizcore":
+          issue("consumer_key_mapping_requires_bizcore", obj, "owner_column",
+            "A Consumer Key Mapping must belong to a Bizcore field.")
+      # An unused, retired or detached mapping (and one whose hash contract
+      # has since changed) is intentional retained metadata, not current demand.
+    elif obj.model_name == "SemanticModel":
       require_serving(obj, "fact_dataset")
     elif obj.model_name == "SemanticDimension":
       require_serving(obj, "source_dataset")

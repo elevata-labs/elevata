@@ -207,7 +207,8 @@ def _prepare_current(*, proposal, graph, current_state):
   target_states_by_key = {}
   if required:
     context = ArchitectureArtifactContext(proposal.plan.profile_name, proposal.plan.target_system_short)
-    recorded = ArchitectureStateStore(context=context).load()
+    state_store = ArchitectureStateStore(context=context)
+    recorded = state_store.load()
     pairs = [key.split(".", 1) for key in sorted(required)]
     targets = tuple(
       target for target in TargetDataset.objects.filter(
@@ -225,6 +226,7 @@ def _prepare_current(*, proposal, graph, current_state):
     if len(targets_by_key) != len(targets):
       raise RetainedCoverageError("Ambiguous retained target dataset metadata.")
     service = ArchitectureStateService()
+    service.state_store = state_store
     target_states_by_key = {
       key: service.build_dataset_state(target) for key, target in targets_by_key.items()
     }
@@ -345,7 +347,14 @@ def verify_retained_rebuild_coverage(
   from .physical_state import verify_reconciliation_structure
   from .service import ArchitectureStateService
 
-  current_state = ArchitectureStateService().build_current_state()
+  from .paths import ArchitectureArtifactContext
+  from .store import ArchitectureStateStore
+  from functools import partial
+  state_store = ArchitectureStateStore(context=ArchitectureArtifactContext(
+    profile.name, target_system.short_name))
+  service = ArchitectureStateService()
+  service.state_store = state_store
+  current_state = service.build_current_state()
   graph = build_controlled_rebuild_graph(current_state=current_state)
   current_preparation, targets = _prepare_current(
     proposal=proposal, graph=graph, current_state=current_state,
@@ -354,5 +363,5 @@ def verify_retained_rebuild_coverage(
     proposal=proposal, preparation=preparation, current_preparation=current_preparation,
     targets_by_key=targets, profile=profile, target_system=target_system,
     engine=engine, batch_run_id=batch_run_id, dialect=get_active_dialect(target_system.type),
-    verify_structure=verify_reconciliation_structure,
+    verify_structure=partial(verify_reconciliation_structure, state_store=state_store),
   )

@@ -58,12 +58,80 @@ def _field_mapping(field):
   raise TMDLCompatibilityError(f"Field {field['name']!r}: unsupported datatype {datatype} or precision/scale.")
 
 
+def _project_dataset(dataset, required, visible):
+  """Preserve native field order and copy only the fields used by the adapter."""
+  fields = [
+    {**field, "_tmdl_hidden": field["key"] not in visible}
+    for field in dataset["fields"] if field["key"] in required
+  ]
+  if required - {field["key"] for field in fields}:
+    raise TMDLCompatibilityError(
+      f"Dataset {dataset['name']!r}: required semantic field is missing from its active Serving fields."
+    )
+  if len({field["key"] for field in fields}) != len(fields):
+    raise TMDLCompatibilityError(f"Dataset {dataset['name']!r}: duplicate semantic field identity.")
+  return {**dataset, "fields": fields}
+
+
+def _project_tmdl_datasets(contract):
+  """Derive the Import scope without modifying the canonical consumer contract.
+
+  Facts contribute only Metric inputs and Relationship sources. Dimensions
+  contribute explicit attributes, labels, member keys and hierarchy fields.
+  A fact with only constant Metrics and no Relationships needs a physical
+  row carrier; its confirmed Grain fields are used in that special case.
+  The original Serving field inventory remains available to other consumers.
+  """
+  if contract.get("contract_version") != "1":
+    raise TMDLCompatibilityError("Unsupported semantic contract version.")
+  datasets = {dataset["key"]: dataset for dataset in contract["datasets"]}
+  fact = datasets.get(contract["model"]["fact_dataset"])
+  if fact is None or fact["layer"] != "serving":
+    raise TMDLCompatibilityError("Expected a Serving Fact Dataset.")
+
+  fact_keys = {
+    metric["source_field"] for metric in contract["metrics"]
+    if metric.get("type") == "base" and metric.get("source_field") is not None
+  }
+  for role in contract["relationships"]:
+    fact_keys.update(
+      component["source_field"] for component in role.get("components", [])
+      if component.get("source_field") is not None
+    )
+  if not fact_keys:
+    grain = fact.get("grain") or {}
+    if grain.get("status") == "confirmed":
+      fact_keys.update(grain.get("components", []))
+  if not fact_keys:
+    raise TMDLCompatibilityError("Expected at least one Fact field required by a Metric, Relationship or confirmed Grain.")
+
+  projected = {fact["key"]: _project_dataset(fact, fact_keys, set())}
+  for dimension in contract["dimensions"]:
+    dataset = datasets.get(dimension.get("dataset"))
+    if dataset is None or dataset["layer"] != "serving" or dataset["key"] in projected:
+      raise TMDLCompatibilityError("Expected a separate Serving Dimension Dataset for each Dimension.")
+    visible = set(dimension.get("attributes", []))
+    if dimension.get("label_field") is not None:
+      visible.add(dimension["label_field"])
+    for hierarchy in dimension.get("hierarchies", []):
+      for level in hierarchy.get("levels", []):
+        visible.update(level.get("key_fields", []))
+        if level.get("label_field") is not None:
+          visible.add(level["label_field"])
+    required = visible | set(dimension.get("key_fields", []))
+    projected[dataset["key"]] = _project_dataset(dataset, required, visible)
+  if set(projected) != set(datasets):
+    raise TMDLCompatibilityError("Unbound Dataset in consumer contract.")
+  return projected
+
+
 def semantic_tmdl_type_limitations(contract):
-  """Return declared-range limitations, not a physical data-readiness assessment."""
+  """Return declared-range limitations of imported fields only."""
+  projected = _project_tmdl_datasets(contract)
   return tuple(
     limitation
     for dataset in contract["datasets"]
-    for field in dataset["fields"]
+    for field in projected[dataset["key"]]["fields"]
     for _, _, limitation in [_field_mapping(field)]
     if limitation is not None
   )
@@ -148,11 +216,16 @@ def _render_table(dataset, table_name, *, binding, values, measures=(), hierarch
       raise TMDLCompatibilityError(f"Duplicate Tabular column name: {name}.")
     names.add(name.casefold())
     datatype, m_type, _ = _field_mapping(field)
-    columns.extend([f"\t\tcolumn {column}", f"\t\t\tdataType: {datatype}",
-                    "\t\t\tsummarizeBy: none", f"\t\t\tsourceColumn: {name}", ""])
-    m_types.append("{" + _m(name) + ", " + m_type + "}")
+    columns.extend([f"\t\tcolumn {column}", f"\t\t\tdataType: {datatype}"])
+    if field.get("_tmdl_hidden"):
+      columns.append("\t\t\tisHidden")
+    source_name = field.get("_tmdl_source_column", name)
+    # Model name and physical source column are deliberately independent.
+    _name(source_name)
+    columns.extend(["\t\t\tsummarizeBy: none", f"\t\t\tsourceColumn: {source_name}", ""])
+    m_types.append("{" + _m(source_name) + ", " + m_type + "}")
   # Select only declared fields; missing columns fail rather than being synthesized.
-  selected = ", ".join(_m(f["name"]) for f in dataset["fields"])
+  selected = ", ".join(_m(f.get("_tmdl_source_column", f["name"])) for f in dataset["fields"])
   lines = [f"\ttable {table}", *measures, *columns, *hierarchies,
            f"\t\tpartition {table} = m", "\t\t\tmode: import", "\t\t\tsource =", "\t\t\t\tlet",
            *("\t\t\t\t\t" + step for step in binding.source_steps(dataset, values)),
@@ -594,9 +667,7 @@ def render_semantic_tmdl(contract, *, server=None, database=None, binding=None, 
       raise TMDLCompatibilityError("Use either explicit SQL Server or target binding parameters.")
     values = binding.normalize_values(binding_values or {})
     binding.validate(values)
-  if contract.get("contract_version") != "1":
-    raise TMDLCompatibilityError("Unsupported semantic contract version.")
-  datasets = {d["key"]: d for d in contract["datasets"]}
+  datasets = _project_tmdl_datasets(contract)
   dimensions = {d.get("key"): d for d in contract["dimensions"]}
   fact = datasets.get(contract["model"]["fact_dataset"])
   if fact is None or fact["layer"] != "serving":

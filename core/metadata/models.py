@@ -2689,6 +2689,88 @@ class CalendarDefinition(AuditFields):
 
 
 # -------------------------------------------------------------------
+# SemanticLayer
+# -------------------------------------------------------------------
+class SemanticLayer(AuditFields):
+  """One portable configuration for the entire Semantic Layer."""
+
+  GLOBAL_SCOPE = "global"
+  scope = models.CharField(max_length=16, default=GLOBAL_SCOPE, unique=True, editable=False)
+  use_consumer_keys = models.BooleanField(default=False,
+    help_text="Request integer Consumer Keys for eligible Semantic Layer relationships.",
+  )
+
+  class Meta:
+    db_table = "semantic_layer"
+    verbose_name = "Semantic Layer"
+    verbose_name_plural = "Semantic Layers"
+    default_permissions = ("view", "change")
+    constraints = [
+      models.CheckConstraint(condition=Q(scope="global"), name="semantic_layer_global_scope"),
+    ]
+
+  def __str__(self):
+    return "Semantic Layer"
+
+  @classmethod
+  def current(cls):
+    # A missing row (e.g. following an older portable snapshot) is disabled.
+    # This accessor is deliberately read-only.
+    return cls.objects.filter(scope=cls.GLOBAL_SCOPE).first() or cls()
+
+
+# -------------------------------------------------------------------
+# ConsumerKeyMapping
+# -------------------------------------------------------------------
+class ConsumerKeyMapping(AuditFields):
+  """Durable identity of a Bizcore-owned Consumer Key mapping.
+
+  The row is a portable architecture definition, not an allocation ledger.
+  Demand and warehouse readiness are deliberately not persisted here.
+  """
+  logical_key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False,
+    help_text="Stable portable identity of this Consumer Key Mapping.")
+  owner_column = models.OneToOneField(
+    TargetColumn, on_delete=models.SET_NULL, null=True, blank=True,
+    related_name="consumer_key_mapping", editable=False,
+    help_text="Owning Bizcore Surrogate Key. A detached mapping is retained and never reassigned by the planner.",
+  )
+  active = models.BooleanField(default=True,
+    help_text="Architecture lifecycle flag, independent of current Semantic Layer demand.")
+  retired_at = models.DateTimeField(blank=True, null=True,
+    help_text="Time when this mapping definition was retired by the architecture lifecycle.")
+
+  class Meta:
+    db_table = "consumer_key_mapping"
+    verbose_name = "Consumer Key Mapping"
+    verbose_name_plural = "Consumer Key Mappings"
+    default_permissions = ("view",)
+    ordering = ["logical_key"]
+
+  def __str__(self):
+    return str(self.logical_key)
+
+  def clean(self):
+    super().clean()
+    if self.owner_column_id and self.owner_column.target_dataset.target_schema.short_name != "bizcore":
+      raise ValidationError({"owner_column": "A Consumer Key Mapping must belong to a Bizcore field."})
+
+  def save(self, *args, **kwargs):
+    if self.pk:
+      previous = type(self).objects.filter(pk=self.pk).values("logical_key", "owner_column_id").first()
+      if previous:
+        if previous["logical_key"] != self.logical_key:
+          raise ValidationError("A Consumer Key Mapping identity is immutable.")
+        if self.owner_column_id is not None and previous["owner_column_id"] != self.owner_column_id:
+          raise ValidationError("A Consumer Key Mapping cannot be assigned to a different owner.")
+    if not self.active and self.retired_at is None:
+      self.retired_at = timezone.now()
+    elif self.active:
+      self.retired_at = None
+    super().save(*args, **kwargs)
+
+
+# -------------------------------------------------------------------
 # SemanticDomain
 # -------------------------------------------------------------------
 class SemanticDomain(AuditFields):

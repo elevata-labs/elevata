@@ -187,6 +187,11 @@ def build_execution_run_plan_step_outcome(
     for field in _OUTCOME_FIELDS
   }
 
+  if isinstance(result.get("consumer_key_refresh"), Mapping):
+    outcome["consumer_key_refresh"] = {
+      key: _json_value(value) for key, value in result["consumer_key_refresh"].items()
+    }
+
   _required_text(
     outcome.get("status"),
     label="Execution Run Plan step status",

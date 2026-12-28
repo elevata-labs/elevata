@@ -378,6 +378,10 @@ class PostgresDialect(SqlDialect):
   # ---------------------------------------------------------------------------
   # 4. DDL helpers
   # ---------------------------------------------------------------------------
+  def render_consumer_key_mapping_table_preview(self, *, schema, table, columns):
+    return self._render_standard_consumer_key_mapping_table_preview(
+      schema=schema, table=table, columns=columns)
+
   def render_create_schema_if_not_exists(self, schema: str) -> str:
     q = self.render_identifier
     return f"CREATE SCHEMA IF NOT EXISTS {q(schema)};"

@@ -286,11 +286,15 @@ def build_architecture_control_report_with_baseline(
   runtime_context = artifact_context or resolve_architecture_artifact_context()
   store = state_store or ArchitectureStateStore(context=runtime_context)
 
-  resolved_current_state = (
-    current_state
-    if current_state is not None
-    else ArchitectureStateService().build_current_state()
-  )
+  if current_state is None:
+    service = ArchitectureStateService()
+    service.state_store = store
+    try:
+      resolved_current_state = service.build_current_state()
+    except ValueError as exc:
+      raise ArchitectureControlError(str(exc)) from exc
+  else:
+    resolved_current_state = current_state
 
   try:
     if review_execution_only and not execution_dataset_keys:
@@ -407,7 +411,12 @@ def build_architecture_control_context(
         if execution_scope_resolution is not None else ()
       )
   with _measure_control_phase("state snapshot"):
-    current_state = ArchitectureStateService().build_current_state()
+    service = ArchitectureStateService()
+    service.state_store = state_store
+    try:
+      current_state = service.build_current_state()
+    except ValueError as exc:
+      raise ArchitectureControlError(str(exc)) from exc
   with _measure_control_phase("baseline and report"):
     report, baseline_resolution = build_architecture_control_report_with_baseline(
       scope,

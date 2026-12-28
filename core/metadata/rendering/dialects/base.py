@@ -398,6 +398,64 @@ class SqlDialect(ABC):
       f"{self.__class__.__name__} does not implement render_create_schema_if_not_exists()"
     )
   
+  def render_consumer_key_mapping_table_preview(
+    self, *, schema: str, table: str, columns: list[dict[str, object]],
+  ) -> tuple[str, tuple[str, ...]]:
+    """Render the structural Consumer Key DDL preview for this dialect.
+
+    The default deliberately claims no native uniqueness/range enforcement.
+    A physical executor must establish the logical one-to-one invariant and
+    safe serialized allocation before using any of these previews.
+    """
+    return self.render_create_table_if_not_exists_from_columns(
+      schema=schema, table=table, columns=columns), ()
+
+  def _render_standard_consumer_key_mapping_table_preview(
+    self, *, schema: str, table: str, columns: list[dict[str, object]],
+  ) -> tuple[str, tuple[str, ...]]:
+    """Standard constrained table DDL, explicitly selected by a dialect."""
+    q = self.render_identifier
+    definitions = [
+      f"{q(str(column['name']))} {column['type']} NOT NULL" for column in columns
+    ]
+    hash_key, consumer_key = (q(str(column["name"])) for column in columns)
+    definitions.extend((
+      f"PRIMARY KEY ({hash_key})",
+      f"UNIQUE ({consumer_key})",
+      f"CHECK ({consumer_key} > 0)",
+    ))
+    ddl = ",\n  ".join(definitions)
+    return (
+      f"CREATE TABLE IF NOT EXISTS {self.render_table_identifier(schema, table)} (\n  {ddl}\n)",
+      ("hash_key_unique", "consumer_key_unique", "consumer_key_positive"),
+    )
+
+  def render_consumer_key_serving_projection(self, *, select_sql: str, bindings) -> str:
+    """Append technical lookup fields outside the complete logical SELECT.
+
+    The caller must establish the mapping identity and source field contract.
+    Physical uniqueness and coverage are separate runtime preconditions.
+    """
+    if not bindings:
+      return select_sql
+    q = self.quote_ident
+    source = q("ck_source")
+    projections = [f"{source}.*"]
+    joins = []
+    for index, binding in enumerate(bindings, start=1):
+      mapping = q(f"ck_map_{index}")
+      table = self.render_table_identifier(binding["mapping_schema"], binding["mapping_table"])
+      field = q(binding["source_field"]["column_name"])
+      projections.append(f"{mapping}.{q('consumer_key')} AS {q(binding['proposed_field'])}")
+      joins.append(f"LEFT JOIN {table} AS {mapping} ON {mapping}.{q('hash_key')} = {source}.{field}")
+    base = select_sql.strip().removesuffix(";").rstrip()
+    if not base:
+      raise ValueError("Consumer Key projection requires a base SELECT.")
+    return (
+      "SELECT\n  " + ",\n  ".join(projections)
+      + f"\nFROM (\n{base}\n) AS {source}\n" + "\n".join(joins)
+    )
+
   def render_create_table_if_not_exists(self, td) -> str:
     """
     Default implementation: TargetDataset/TargetColumn -> column list

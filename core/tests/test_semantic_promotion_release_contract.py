@@ -166,3 +166,29 @@ def test_release_rejects_nullable_semantic_keys_but_not_attributes():
   assert [(issue.code, issue.object_key) for issue in _validate_semantic_transport_graph(bundle)] == [
     ('semantic_key_nullable', 'key'),
   ]
+
+
+
+def test_semantic_release_accepts_global_consumer_key_configuration():
+  for enabled in (False, True):
+    bundle = _bundle(_item("SemanticLayer", "global", scope="global", use_consumer_keys=enabled))
+    assert _validate_semantic_transport_graph(bundle) == []
+
+
+def test_semantic_release_rejects_non_global_or_duplicate_configuration():
+  bundle = _bundle(
+    _item("SemanticLayer", "global", scope="global", use_consumer_keys=False),
+    _item("SemanticLayer", "other", scope="other", use_consumer_keys=True),
+  )
+  errors = _validate_semantic_transport_graph(bundle)
+  assert [item.code for item in errors] == ["semantic_layer_scope_invalid"]
+  duplicate = _bundle(
+    _item("SemanticLayer", "global", scope="global", use_consumer_keys=False),
+    _item("SemanticLayer", "duplicate", scope="global", use_consumer_keys=True),
+  )
+  assert [item.code for item in _validate_semantic_transport_graph(duplicate)] == ["semantic_layer_scope_invalid"]
+
+
+def test_semantic_release_rejects_non_boolean_consumer_key_setting():
+  bundle = _bundle(_item("SemanticLayer", "global", scope="global", use_consumer_keys="true"))
+  assert [item.code for item in _validate_semantic_transport_graph(bundle)] == ["semantic_layer_setting_invalid"]

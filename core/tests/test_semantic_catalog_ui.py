@@ -119,7 +119,7 @@ class SemanticTMDLExportUITests(TestCase):
       source_column=cls.field, base_aggregation="sum", format="integer")
     for short, platform, active, is_target in [
       ("msdwh", "mssql", True, True), ("other", "mssql", True, True),
-      ("fabric", "fabric_warehouse", True, True), ("dbx", "databricks", True, True),
+      ("fabric", "fabric_warehouse", True, True), ("dbx", "databricks", True, True), ("duck", "duckdb", True, True),
       ("pg", "postgres", True, True), ("retired", "mssql", False, True),
       ("source", "mssql", True, False),
     ]:
@@ -201,6 +201,51 @@ class SemanticTMDLExportUITests(TestCase):
       "review_fingerprint": review.context["review_fingerprint"]})
     self.assertIn('formatString: "#,##0.00"" EUR"""', response.content.decode("utf-8"))
     self.assertTrue(response.has_header("Content-Disposition"))
+
+  def test_dimension_attribute_selection_controls_export_and_review(self):
+    from metadata.models import TargetDataset, TargetColumn
+    from metadata.services.semantic_dimensions import initialize_semantic_dimension, set_dimension_attributes
+    from metadata.services.semantic_relationships import create_semantic_relationship
+    from metadata.services.semantic_consumer_contract import build_semantic_consumer_contract
+
+    fact = self.model.fact_dataset
+    fk = TargetColumn.objects.create(target_dataset=fact, target_column_name="Customer ID",
+      datatype="INTEGER", nullable=False, ordinal_position=2)
+    unused_fact = TargetColumn.objects.create(target_dataset=fact, target_column_name="Internal Fact Payload",
+      datatype="BINARY", ordinal_position=3)
+    customer = TargetDataset.objects.create(target_schema=fact.target_schema, target_dataset_name="Customers")
+    key = TargetColumn.objects.create(target_dataset=customer, target_column_name="Customer ID",
+      datatype="INTEGER", nullable=False, ordinal_position=1)
+    label = TargetColumn.objects.create(target_dataset=customer, target_column_name="Customer Name",
+      datatype="STRING", ordinal_position=2)
+    unused_attr = TargetColumn.objects.create(target_dataset=customer, target_column_name="Internal Customer Note",
+      datatype="STRING", ordinal_position=3)
+    dimension = initialize_semantic_dimension(name="Customer", source_dataset=customer,
+      key_column_ids=[key.pk], attribute_column_ids=[label.pk])
+    create_semantic_relationship(semantic_model=self.model, dimension=dimension, role="",
+      cardinality="n_to_1", column_pairs=[(fk.pk, key.pk)])
+
+    contract = build_semantic_consumer_contract(self.model)
+    all_fields = {field["name"] for dataset in contract["datasets"] for field in dataset["fields"]}
+    self.assertIn(unused_fact.target_column_name, all_fields)
+    self.assertIn(unused_attr.target_column_name, all_fields)
+
+    review = self.review()
+    self.assertContains(review, "Download TMDL")
+    original = self.client.post(self.url, {**self.binding, "action": "download",
+      "review_fingerprint": review.context["review_fingerprint"]})
+    self.assertContains(original, "column 'Customer Name'")
+    self.assertNotContains(original, "Internal Customer Note")
+    self.assertNotContains(original, "Internal Fact Payload")
+
+    set_dimension_attributes(dimension, attribute_column_ids=[label.pk, unused_attr.pk])
+    changed = self.client.post(self.url, {**self.binding, "action": "download",
+      "review_fingerprint": review.context["review_fingerprint"]})
+    self.assertContains(changed, "Review the current result")
+    self.assertFalse(changed.has_header("Content-Disposition"))
+    download = self.client.post(self.url, {**self.binding, "action": "download",
+      "review_fingerprint": changed.context["review_fingerprint"]})
+    self.assertContains(download, "column 'Internal Customer Note'")
 
   def test_unit_drift_requires_new_review(self):
     review = self.review()
@@ -306,15 +351,30 @@ class SemanticTMDLExportUITests(TestCase):
     self.assertFalse(response.has_header("Content-Disposition"))
 
 
+  def test_duckdb_preview_explicit_dsn_review_and_download(self):
+    response = self.client.get(self.url, {"target_system": "duck"})
+    self.assertContains(response, "DuckDB ODBC DSN")
+    self.assertContains(response, "Preview.")
+    self.assertContains(response, "cannot verify the DSN configuration")
+    data = {"target_system": "duck", "dsn": "elevata_duckdb", "action": "review"}
+    review = self.client.post(self.url, data)
+    self.assertContains(review, "Download TMDL")
+    invalid = self.client.post(self.url, {**data, "dsn": "driver=x;pwd=secret"})
+    self.assertNotContains(invalid, "Download TMDL")
+    download = self.client.post(self.url, {**data, "action": "download",
+      "review_fingerprint": review.context["review_fingerprint"]})
+    self.assertContains(download, 'Odbc.Query("dsn=elevata_duckdb;access_mode=read_only"')
+    self.assertContains(download, 'SELECT ""Quantity"" FROM ""serving"".""Export Sales""')
+
   def test_dialect_binding_capabilities(self):
     from metadata.rendering.dialects.dialect_factory import get_active_dialect
     from metadata.services.semantic_tmdl_binding import (
-      SqlServerTMDLBinding, FabricWarehouseTMDLBinding, DatabricksTMDLBinding,
+      SqlServerTMDLBinding, FabricWarehouseTMDLBinding, DatabricksTMDLBinding, DuckDBODBCTMDLBinding,
     )
     for name, binding_type in [("mssql", SqlServerTMDLBinding), ("fabric_warehouse", FabricWarehouseTMDLBinding),
-                               ("databricks", DatabricksTMDLBinding)]:
+                               ("databricks", DatabricksTMDLBinding), ("duckdb", DuckDBODBCTMDLBinding)]:
       with self.subTest(dialect=name):
         self.assertIs(type(get_active_dialect(name).tmdl_binding()), binding_type)
-    for name in ("postgres", "snowflake", "bigquery", "duckdb"):
+    for name in ("postgres", "snowflake", "bigquery"):
       with self.subTest(dialect=name):
         self.assertIsNone(get_active_dialect(name).tmdl_binding())

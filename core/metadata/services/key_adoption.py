@@ -105,6 +105,46 @@ def _shape(column):
   return (column.datatype, column.max_length, column.decimal_precision, column.decimal_scale)
 
 
+def trace_adopted_surrogate_key(column):
+  """Re-prove an already declared key's unchanged, identity-preserving input.
+
+  Unlike the authoring suggestion, this is valid after adoption. It never
+  adopts/replaces keys, and uses the same preserved-input and query-output
+  rules as the existing Key Adoption service.
+  """
+  dataset = column.target_dataset
+  if (not dataset.active or dataset.is_hist or dataset.target_schema.short_name not in {"bizcore", "serving"}
+      or not column.active or column.system_role != "surrogate_key"
+      or column.is_system_managed or column.portable_expression is not None
+      or column.surrogate_expression or column.nullable):
+    return None
+  if dataset.target_columns.filter(active=True, system_role="surrogate_key").count() != 1:
+    return None
+  if (dataset.combination_mode == "union"
+      or dataset.query_nodes.filter(node_type__in=("aggregate", "union")).exists()):
+    return None
+  source = _preserved_input(dataset)
+  if source is None or not source.active or source.is_hist:
+    return None
+  keys = list(source.target_columns.filter(active=True, system_role="surrogate_key"))
+  if len(keys) != 1:
+    return None
+  key = keys[0]
+  if key.nullable or _shape(column) != _shape(key):
+    return None
+  links = list(column.input_links.filter(active=True))
+  if (len(links) != 1 or links[0].upstream_target_column_id != key.pk
+      or links[0].portable_expression is not None):
+    return None
+  try:
+    plan = build_logical_select_for_target(dataset)
+  except (ValueError, TypeError, ValidationError, ObjectDoesNotExist):
+    return None
+  if _direct_output_origin(plan, column.target_column_name, source) != key.target_column_name:
+    return None
+  return key
+
+
 def suggest_dataset_keys(dataset):
   """Read-only suggestions based on declared cardinalities and direct output lineage.
 

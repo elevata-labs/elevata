@@ -95,12 +95,13 @@ def reconciliation_payload(*, context, previous, current, scope, verified_metada
   return {**payload, "reconciliation_fingerprint": _stable_json_hash(payload)}
 
 
-def verify_reconciliation_scope(*, current, scope, dialect, target_system, missing_baseline=False):
+def verify_reconciliation_scope(*, current, scope, dialect, target_system, missing_baseline=False, state_store=None):
   """Read target catalog evidence using one engine; perform no target writes."""
   engine = dialect.get_execution_engine(target_system)
   evidence = {}
   try:
     service = ArchitectureStateService()
+    service.state_store = state_store
     if missing_baseline:
       # Establishing the first recorded baseline must not leave already
       # materialized managed relations unrecorded as if they were new.
@@ -119,7 +120,8 @@ def verify_reconciliation_scope(*, current, scope, dialect, target_system, missi
       td = _target_dataset_for_state(expected)
       if td is None or service.build_dataset_state(td) != expected:
         raise ValueError(f"Declared contract changed for {key}; create a fresh reconciliation review.")
-      verify_reconciliation_structure(target_dataset=td, dialect=dialect, exec_engine=engine)
+      verify_reconciliation_structure(target_dataset=td, dialect=dialect, exec_engine=engine,
+        **({"state_store": state_store} if state_store is not None else {}))
       evidence[key] = {
         "materialization": td.effective_materialization_type,
         "schema_name": td.target_schema.schema_name,
@@ -150,7 +152,9 @@ def commit_reconciliation(*, store, previous, current, scope, review, reason):
     nonlocal receipt
     if recorded != previous:
       raise ArchitectureStateConflict("Recorded Architecture State changed. Create a fresh reconciliation review.")
-    if ArchitectureStateService().build_current_state() != current:
+    service = ArchitectureStateService()
+    service.state_store = store
+    if service.build_current_state() != current:
       raise ArchitectureStateConflict("Declared Architecture State changed. Create a fresh reconciliation review.")
     if result == recorded:
       return None

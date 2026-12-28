@@ -223,7 +223,8 @@ class ControlledRebuildBatchTests(unittest.TestCase):
       f.guard.require_complete()
 
 
-def _exercise_command_batch(monkeypatch, *, controlled=True, fail_raw=False, fail_completion=False):
+def _exercise_command_batch(monkeypatch, tmp_path, *, controlled=True, fail_raw=False,
+                            fail_completion=False, pending_publication=False):
   """Exercise the actual command + ordinary executor, without warehouse I/O."""
   from metadata.management.commands import elevata_load as mod
   from metadata.architecture import controlled_rebuild_batch as batch
@@ -260,7 +261,17 @@ def _exercise_command_batch(monkeypatch, *, controlled=True, fail_raw=False, fai
            zip(execution_order, keys, ((), (RAW,), (STAGE,), (BASE,)))],
   ))
   monkeypatch.setattr(mod, "resolve_architecture_artifact_context", lambda **kwargs: object())
-  monkeypatch.setattr(mod, "ArchitectureStateStore", lambda **kwargs: object())
+  # The execution guard now reads both the applied projection and the durable
+  # publication marker. Use a real isolated store, not an opaque sentinel,
+  # so these checks remain active in the actual command under test.
+  from metadata.architecture.store import ArchitectureStateStore
+  from metadata.architecture.consumer_key_serving import publication_pending_path
+  state_store = ArchitectureStateStore(base_path=tmp_path / "architecture")
+  state_store.save(f.f.f.previous)
+  pending_path = publication_pending_path(state_store)
+  if pending_publication:
+    pending_path.write_text('{"status": "pending"}', encoding="utf-8")
+  monkeypatch.setattr(mod, "ArchitectureStateStore", lambda **kwargs: state_store)
   monkeypatch.setattr(mod, "ArchitectureStateService", lambda: SimpleNamespace(
     build_current_state=lambda: f.f.f.current,
   ))
@@ -342,6 +353,18 @@ def _exercise_command_batch(monkeypatch, *, controlled=True, fail_raw=False, fai
   if controlled:
     options["controlled_rebuild_request"] = request_for(f)
 
+  if pending_publication:
+    with unittest.TestCase().assertRaisesRegex(mod.CommandError, "publication is pending recovery"):
+      cmd.handle(**options)
+    assert not invoked
+    persist.assert_not_called()
+    snapshot.assert_not_called()
+    graph_builder.assert_not_called()
+    factory.assert_not_called()
+    assert state_store.load().fingerprint == f.f.f.previous.fingerprint
+    assert pending_path.exists()
+    return
+
   if fail_raw or fail_completion:
     with unittest.TestCase().assertRaises(mod.CommandError):
       cmd.handle(**options)
@@ -376,20 +399,28 @@ def _exercise_command_batch(monkeypatch, *, controlled=True, fail_raw=False, fai
     assert all("controlled_rebuild_action" not in row for row in collector)
 
 
-def test_controlled_batch_runs_existing_executor_and_persists_only_after_complete_coverage(monkeypatch):
-  _exercise_command_batch(monkeypatch)
+def test_controlled_batch_runs_existing_executor_and_persists_only_after_complete_coverage(monkeypatch, tmp_path):
+  _exercise_command_batch(monkeypatch, tmp_path)
 
 
-def test_controlled_batch_uses_existing_dependency_failure_semantics(monkeypatch):
-  _exercise_command_batch(monkeypatch, fail_raw=True)
+def test_controlled_batch_uses_existing_dependency_failure_semantics(monkeypatch, tmp_path):
+  _exercise_command_batch(monkeypatch, tmp_path, fail_raw=True)
 
 
-def test_controlled_batch_cannot_advance_state_after_incomplete_coverage(monkeypatch):
-  _exercise_command_batch(monkeypatch, fail_completion=True)
+def test_controlled_batch_cannot_advance_state_after_incomplete_coverage(monkeypatch, tmp_path):
+  _exercise_command_batch(monkeypatch, tmp_path, fail_completion=True)
 
 
-def test_ordinary_batch_does_not_construct_rebuild_runtime_or_change_impact(monkeypatch):
-  _exercise_command_batch(monkeypatch, controlled=False)
+def test_ordinary_batch_does_not_construct_rebuild_runtime_or_change_impact(monkeypatch, tmp_path):
+  _exercise_command_batch(monkeypatch, tmp_path, controlled=False)
+
+
+def test_pending_consumer_key_publication_blocks_controlled_rebuild(monkeypatch, tmp_path):
+  _exercise_command_batch(monkeypatch, tmp_path, pending_publication=True)
+
+
+def test_pending_consumer_key_publication_blocks_ordinary_batch(monkeypatch, tmp_path):
+  _exercise_command_batch(monkeypatch, tmp_path, controlled=False, pending_publication=True)
 
 
 def test_controlled_rebuild_request_is_internal_and_must_use_guarded_execution(monkeypatch):

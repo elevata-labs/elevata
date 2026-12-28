@@ -116,8 +116,8 @@ class Command(BaseCommand):
       raise CommandError("Specify a target dataset or use --all.")
 
     service = ArchitectureStateService()
-    current_state = service.build_current_state()
     if previous_state_path:
+      current_state = service.build_current_state()
       previous_state = ArchitectureStateStore.load_file(previous_state_path)
       if previous_state is None:
         raise CommandError(
@@ -126,6 +126,8 @@ class Command(BaseCommand):
     else:
       artifact_context = resolve_architecture_artifact_context()
       state_store = ArchitectureStateStore(context=artifact_context)
+      service.state_store = state_store
+      current_state = service.build_current_state()
       baseline_resolution = resolve_architecture_baseline(
         current_state=current_state,
         artifact_context=artifact_context,

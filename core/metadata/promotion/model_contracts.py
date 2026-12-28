@@ -437,6 +437,20 @@ MODEL_CONTRACTS = {
     fields=("grain", "target_column"),
     phase=Phase.TARGET_GRAIN_COMPONENT,
   ),
+  "ConsumerKeyMapping": _contract(
+    "ConsumerKeyMapping",
+    identity=_identity("logical_key"),
+    fields=("logical_key", "owner_column", "active"),
+    excluded=("retired_at",),
+    phase=Phase.SEMANTIC_DOMAIN,
+    lifecycle=Lifecycle.RETIRE,
+  ),
+  "SemanticLayer": _contract(
+    "SemanticLayer",
+    identity=_identity("scope"),
+    fields=("scope", "use_consumer_keys"),
+    phase=Phase.SEMANTIC_DOMAIN,
+  ),
   "SemanticDomain": _contract(
     "SemanticDomain",
     identity=_identity("logical_key"),

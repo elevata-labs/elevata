@@ -115,6 +115,8 @@ def build_execution_snapshot(
         "attempt_no": r.get("attempt_no"),
         "status_reason": r.get("status_reason"),
         **({"external_contract_verified": True} if r.get("external_contract_verified") is True else {}),
+        **({"consumer_key_refresh": dict(r["consumer_key_refresh"])}
+           if isinstance(r.get("consumer_key_refresh"), dict) else {}),
         "blocked_by": r.get("blocked_by"),
         "message": r.get("message"),
         # Optional perf/observability fields if present

@@ -1,0 +1,51 @@
+<!--elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+"""-->
+
+{% extends "base.html" %}
+{% block title %}Semantic Layer Settings · elevata{% endblock %}
+{% block content %}
+<div class="mb-3">
+  <a class="small" href="{% url 'semantic_catalog' %}">Back to Semantic Catalog</a>
+  <h1 class="h4 mt-2 mb-1">Semantic Layer Settings</h1>
+  <p class="text-muted small">Global configuration shared by all Semantic Models.</p>
+</div>
+<div class="card">
+  <div class="card-body">
+    <form method="post">
+      {% csrf_token %}
+      {{ form.non_field_errors }}
+      <div class="form-check form-switch mb-2">
+        {{ form.use_consumer_keys }}
+        <label class="form-check-label" for="{{ form.use_consumer_keys.id_for_label }}">{{ form.use_consumer_keys.label }}</label>
+      </div>
+      {{ form.use_consumer_keys.errors }}
+      <p class="form-text mb-3">Request integer relationship keys for eligible hash-based identities. Warehouse Surrogate Keys are preserved.</p>
+      <div class="alert alert-info small">Saving this setting does not change physical objects or existing reports. Review newly required mappings and Serving fields in Consumer Key Provisioning (DuckDB development path). New supported exports use verified published Consumer Keys when enabled. Previously published fields are preserved until controlled retirement.</div>
+      {% if can_edit %}
+        <button class="btn btn-primary" type="submit">Save</button>
+        <a class="btn btn-outline-secondary" href="{% url 'semantic_catalog' %}">Cancel</a>
+      {% else %}
+        <a class="btn btn-outline-secondary" href="{% url 'semantic_catalog' %}">Back</a>
+      {% endif %}
+    </form>
+  </div>
+</div>
+{% endblock %}

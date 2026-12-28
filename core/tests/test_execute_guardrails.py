@@ -46,3 +46,12 @@ def test_guardrail_blocks_non_target_schema_in_from_join():
   """
 
   assert _looks_like_cross_system_sql(sql, target_schema="rawcore") is True
+
+
+def test_guardrail_permits_only_exact_applied_mapping_relations():
+  mapping = 'SELECT * FROM bizcore.sales LEFT JOIN "keymap"."ck_123" m ON true'
+  assert _looks_like_cross_system_sql(mapping, "serving")
+  assert not _looks_like_cross_system_sql(mapping, "serving",
+    applied_mapping_relations=[("keymap", "ck_123")])
+  assert _looks_like_cross_system_sql(mapping.replace("ck_123", "ck_456"), "serving",
+    applied_mapping_relations=[("keymap", "ck_123")])

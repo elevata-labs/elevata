@@ -87,15 +87,16 @@ def _load_execution_run_plan(
 def _resolve_post_plan_architecture_drift(
   *,
   planned_state: ArchitectureState,
+  plan: ExecutionRunPlan,
 ) -> ExecutionRunPlanArchitectureDrift:
   """
   Compare current metadata with the planned state without blocking finalization.
   """
   try:
-    current_state = (
-      ArchitectureStateService()
-      .build_current_state()
-    )
+    service = ArchitectureStateService()
+    service.state_store = ArchitectureStateStore(context=resolve_architecture_artifact_context(
+      profile_name=plan.profile_name, target_system_short=plan.target_system_short))
+    current_state = service.build_current_state()
     return build_execution_run_plan_architecture_drift(
       planned_state=planned_state,
       current_state=current_state,
@@ -192,10 +193,9 @@ def _resolve_recovery_architecture(
   Resolve current metadata and verify its complete physical target state.
   """
   try:
-    current_state = (
-      ArchitectureStateService()
-      .build_current_state()
-    )
+    service = ArchitectureStateService()
+    service.state_store = state_store
+    current_state = service.build_current_state()
   except Exception as exc:
     raise CommandError(
       "Current Architecture State could not be built for interrupted "
@@ -530,7 +530,7 @@ def finalize_execution_run_plan(
       planned_state=planned_state,
     )
     post_plan_drift = _resolve_post_plan_architecture_drift(
-      planned_state=planned_state,
+      planned_state=planned_state, plan=plan,
     )
     return (
       plan,
@@ -586,7 +586,7 @@ def finalize_execution_run_plan(
     )
 
   post_plan_drift = _resolve_post_plan_architecture_drift(
-    planned_state=planned_state,
+    planned_state=planned_state, plan=plan,
   )
 
   return (

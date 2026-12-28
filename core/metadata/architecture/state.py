@@ -89,6 +89,11 @@ class ColumnState:
   decimal_scale: int | None = None
   surrogate_expression: str | None = None
   unknown_contract_fields: tuple[str, ...] = ()
+  # For generated Consumer Key fields only: the preimage of the existing
+  # deterministic field alias. Validated against that alias before use.
+  # Optional for compatibility with already published development states.
+  consumer_key_mapping_key: str | None = None
+  consumer_key_source_column_key: str | None = None
 
   def extended_contract_payload(self) -> dict[str, Any]:
     """Preserve missing legacy evidence without promoting it to an explicit null."""

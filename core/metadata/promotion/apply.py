@@ -179,6 +179,7 @@ class EnvironmentPromotionExecutor:
     for action in verify_actions:
       self._consume_verify(action)
     self._stage_semantic_hierarchy_level_positions()
+    self._stage_consumer_key_mapping_detachments(positive_object_actions)
     for action in positive_object_actions:
       self._consume_positive_object(action)
     self._consume_deferred_fields()
@@ -205,6 +206,28 @@ class EnvironmentPromotionExecutor:
         + (": " + "; ".join(details) if details else ".")
       )
     return tuple(self._results)
+
+  def _stage_consumer_key_mapping_detachments(self, actions) -> None:
+    """Stage only explicit, approved detachments before a replacement CREATE.
+
+    A target may match a recreated curated field by name. Releasing the
+    one-to-one binding first preserves the former mapping UUID as a
+    tombstone and prevents a transient constraint violation. The ordinary
+    UPDATE still consumes the action; this runs in the apply transaction.
+    """
+    for action in actions:
+      if action.action_type != EnvironmentPromotionActionType.UPDATE or "owner_column" not in action.changed_fields:
+        continue
+      desired = _require_action_object(action.desired, "desired")
+      if desired.model_name != "ConsumerKeyMapping" or desired.fields.get("owner_column") is not None:
+        continue
+      current = _require_action_object(action.current, "current")
+      instance = self._require_instance(current.object_key, expected_model="ConsumerKeyMapping", action=action)
+      instance.owner_column_id = None
+      try:
+        Model.save(instance, update_fields=["owner_column"])
+      except Exception as exc:
+        raise EnvironmentPromotionActionApplyError("Cannot detach the previous Consumer Key Mapping owner.") from exc
 
   def _stage_semantic_hierarchy_level_positions(self) -> None:
     """
@@ -324,6 +347,12 @@ class EnvironmentPromotionExecutor:
     )
 
     if action.action_type == EnvironmentPromotionActionType.UPDATE:
+      if desired.model_name == "ConsumerKeyMapping" and "owner_column" in action.changed_fields:
+        owner_key = desired.fields.get("owner_column")
+        if owner_key is not None:
+          owner = self._require_instance(owner_key, expected_model="TargetColumn", action=action)
+          if instance.owner_column_id != owner.pk:
+            raise EnvironmentPromotionActionApplyError("A Consumer Key Mapping cannot be assigned to a different or detached owner.")
       immediate_fields = tuple(
         field_name
         for field_name in action.changed_fields
@@ -462,6 +491,8 @@ class EnvironmentPromotionExecutor:
       return
 
     if action.action_type == EnvironmentPromotionActionType.DELETE:
+      if current.model_name == "ConsumerKeyMapping":
+        raise EnvironmentPromotionActionApplyError("Consumer Key Mapping definitions must be retained, not deleted.")
       model = type(instance)
       pk = instance.pk
       model._default_manager.filter(pk=pk).delete()

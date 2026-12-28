@@ -527,6 +527,15 @@ def _format_execution_summary_lines(result: dict[str, object]) -> list[str]:
       line += f" – {msg}"
 
   lines = [line]
+  refresh = result.get("consumer_key_refresh")
+  if isinstance(refresh, dict):
+    lines.append(
+      f"     Consumer Key refresh: {refresh['status']}; "
+      f"mappings={refresh.get('mapping_count', 0)}, "
+      f"allocated={refresh.get('allocated_count', 0)}, "
+      f"initialization_required={refresh.get('deferred_count', 0)}"
+      f", published={refresh.get('published_mapping_count', 0)}"
+    )
 
   if status_lc == "blocked" and kind_lc == "preflight":
     if msg and "UNSAFE_TYPE_DRIFT" in str(msg):
@@ -1226,10 +1235,11 @@ def _resolve_execution_run_plan_step_decisions(
   )
 
   try:
-    current_dataset_state = (
-      ArchitectureStateService()
-      .build_dataset_state(execution_order[0])
-    )
+    service = ArchitectureStateService()
+    if execution_order[0].target_schema.short_name == "serving":
+      service.state_store = ArchitectureStateStore(context=resolve_architecture_artifact_context(
+        profile_name=profile_name, target_system_short=target_system_short))
+    current_dataset_state = service.build_dataset_state(execution_order[0])
     validate_execution_run_plan_dataset_state(
       plan=plan,
       planned_state=planned_architecture_state,
@@ -1761,7 +1771,7 @@ def recreate_managed_table_for_full_refresh(
     exec_engine.execute(trunc_sql)
 
 
-def _looks_like_cross_system_sql(sql: str, target_schema: str) -> bool:
+def _looks_like_cross_system_sql(sql: str, target_schema: str, *, applied_mapping_relations=()) -> bool:
   """
   Heuristic: detect SQL that likely references non-target objects.
 
@@ -1807,9 +1817,11 @@ def _looks_like_cross_system_sql(sql: str, target_schema: str) -> bool:
     re.IGNORECASE | re.VERBOSE,
   )
 
+  allowed_mappings = {(schema.casefold(), table.casefold()) for schema, table in applied_mapping_relations}
   for m in from_join_pattern.finditer(sql):
     schema = (m.group("s1") or m.group("s2") or m.group("s3") or "").strip().lower()
-    if schema and schema not in allowed_schemas:
+    table = (m.group("t1") or m.group("t2") or m.group("t3") or "").strip().lower()
+    if schema and schema not in allowed_schemas and (schema, table) not in allowed_mappings:
       return True
 
   return False
@@ -2093,6 +2105,7 @@ def run_single_target_dataset(
   materialization_schema_ensure_sql_state: set[str] | None = None,
   controlled_rebuild_raw_execution=None,
   controlled_rebuild_dataset_execution=None,
+  expected_serving_state=None,
 ) -> dict[str, object]:
   """
   Execute or render exactly one dataset.
@@ -2112,6 +2125,39 @@ def run_single_target_dataset(
 
   dataset_key = f"{td.target_schema.short_name}.{td.target_dataset_name}"
   mat = getattr(td, "materialization_type", None) or getattr(td.target_schema, "default_materialization_type", None) or "table"
+  serving_bindings = None
+  if td.target_schema.short_name == "serving":
+    # Bind exactly the selected target's published fields, regardless of
+    # current Semantic Layer demand. Re-read after earlier owner loads.
+    from metadata.architecture.physical_state import verify_applied_consumer_key_view
+    from metadata.services.consumer_key_serving_preview import resolve_applied_serving_dataset
+    from metadata.services.consumer_key_allocation import verify_duckdb_applied_consumer_keys
+    context = resolve_architecture_artifact_context(profile_name=profile.name,
+      target_system_short=target_system.short_name)
+    store = ArchitectureStateStore(context=context)
+    try:
+      operational, serving_bindings = resolve_applied_serving_dataset(
+        dataset=td, dialect=dialect, state_store=store)
+      if expected_serving_state is not None and operational.fingerprint != expected_serving_state.fingerprint:
+        raise ValueError("Applied Serving contract changed after planning. Refresh Architecture Control.")
+      if serving_bindings and mat != "view":
+        raise ValueError("Published Consumer Keys require a managed view.")
+      if execute and mat == "view":
+        verify_applied_consumer_key_view(target_dataset=td, dialect=dialect,
+          exec_engine=target_system_engine, operational=operational)
+      if execute and serving_bindings:
+        try:
+          evidence = verify_duckdb_applied_consumer_keys(dialect=dialect, engine=target_system_engine,
+            target_system_short=target_system.short_name, profile_name=profile.name,
+            mapping_keys={item["mapping_key"] for item in serving_bindings})
+        except Exception as exc:
+          raise ValueError(f"Applied Consumer Key mapping verification stopped ({type(exc).__name__}).") from None
+        if evidence["status"] != "no_changes":
+          raise ValueError("Applied Consumer Key mappings must be verified and current before re-rendering.")
+    except ValueError as exc:
+      raise CommandError(str(exc)) from exc
+    except Exception as exc:
+      raise CommandError(f"Applied Consumer Key Serving verification stopped ({type(exc).__name__}).") from None
   calendar_definition = calendar_for_dataset(td)
   if initialize_calendar and calendar_definition is None:
     raise CommandError('--initialize-calendar requires a generated Bizcore Calendar dataset.')
@@ -2718,9 +2764,11 @@ def run_single_target_dataset(
       td,
       dialect,
       load_plan_override=load_plan,
+      **({"consumer_key_bindings": serving_bindings} if serving_bindings is not None else {}),
     )
   else:
-    sql = render_load_sql_for_target(td, dialect)
+    sql = render_load_sql_for_target(td, dialect,
+      **({"consumer_key_bindings": serving_bindings} if serving_bindings is not None else {}))
   render_ms = (time.perf_counter() - render_start_ts) * 1000.0
   render_finished_at = now()
   sql_length = len(sql or "")
@@ -2820,7 +2868,11 @@ def run_single_target_dataset(
   # Guardrail: warn for stage that is fed directly from sources (no RAW)
   warn_if_stage_exec_without_raw(td)
 
-  if _looks_like_cross_system_sql(atomic_source_sql if atomic_merge_plan is not None else sql, td.target_schema.schema_name):
+  if _looks_like_cross_system_sql(
+    atomic_source_sql if atomic_merge_plan is not None else sql, td.target_schema.schema_name,
+    **({"applied_mapping_relations": tuple((item["mapping_schema"], item["mapping_table"])
+        for item in serving_bindings)} if serving_bindings else {}),
+  ):
     raise CommandError(
       "Execute mode currently supports target-only SQL. "
       "This dataset SQL appears to reference objects outside the allowed target schemas. "
@@ -2850,6 +2902,7 @@ def run_single_target_dataset(
   rows_affected: int | None = None
   load_status = "success"
   error_message: str | None = None
+  consumer_key_refresh = None
 
   try:
     exec_ts = now()
@@ -2950,6 +3003,44 @@ def run_single_target_dataset(
         )
         target_system_engine.execute(controlled_sql_exec)
 
+    # Views may be reused by an Impact Plan, so the refresh belongs to the
+    # successful Bizcore owner load, not to Serving view creation.
+    # This is intentionally after native owner SQL and before success logging.
+    if (schema_short == "bizcore" and calendar_definition is None
+        and getattr(dialect, "DIALECT_NAME", None) == "duckdb"
+        and str(getattr(target_system, "type", "")).lower() == "duckdb"):
+      from metadata.services.consumer_key_allocation import refresh_duckdb_consumer_keys_for_owner
+      refresh_start = time.perf_counter()
+      try:
+        allocation = refresh_duckdb_consumer_keys_for_owner(
+          dialect=dialect, engine=target_system_engine,
+          target_system_short=target_system.short_name,
+          owner_dataset_id=td.pk, profile_name=profile.name,
+        )
+        if allocation is not None:
+          consumer_key_refresh = {
+            "status": allocation["status"],
+            "mapping_count": allocation["mapping_count"],
+            "allocated_count": allocation.get("allocated_count", 0),
+            "deferred_count": len(allocation.get("deferred_initializations", ())),
+            "published_mapping_count": len(allocation.get("published_mapping_keys", ())),
+            "fingerprint": allocation["fingerprint"],
+          }
+          if allocation["status"] not in {"applied", "no_changes", "initialization_required"}:
+            reasons = "; ".join(issue["reason"] for issue in allocation["issues"])
+            raise ValueError(reasons or f"Refresh status: {allocation['status']}")
+      except Exception as exc:
+        if consumer_key_refresh is None:
+          consumer_key_refresh = {"status": "error"}
+        raise RuntimeError(
+          "Consumer Key refresh stopped after owner SQL completed. "
+          "The Bizcore data may already be committed; review mapping evidence before retrying: "
+          f"{exc}"
+        ) from exc
+      finally:
+        if consumer_key_refresh is not None:
+          consumer_key_refresh["duration_ms"] = (time.perf_counter() - refresh_start) * 1000.0
+
   except Exception as exc:
     load_status = "error"
     error_message = str(exc)
@@ -3029,6 +3120,7 @@ def run_single_target_dataset(
       "run_started_at": run_started_at,
       "run_finished_at": run_finished_at,
       "execution_ms": execution_ms,
+      **({"consumer_key_refresh": consumer_key_refresh} if consumer_key_refresh is not None else {}),
     }
 
   return {
@@ -3048,6 +3140,7 @@ def run_single_target_dataset(
     "run_started_at": run_started_at,
     "run_finished_at": run_finished_at,
     "execution_ms": execution_ms,
+    **({"consumer_key_refresh": consumer_key_refresh} if consumer_key_refresh is not None else {}),
   }
 
 def _ensure_external_raw_landing(
@@ -3955,7 +4048,10 @@ class Command(BaseCommand):
           dependency_mode="target_only" if no_deps else "with_dependencies",
         )
         try:
-          graph = build_controlled_rebuild_graph(current_state=ArchitectureStateService().build_current_state())
+          service = ArchitectureStateService()
+          service.state_store = ArchitectureStateStore(context=resolve_architecture_artifact_context(
+            profile_name=profile.name, target_system_short=system.short_name))
+          graph = build_controlled_rebuild_graph(current_state=service.build_current_state())
           narrowed = narrow_identity_execution_scope(
             graph=graph, selected_resolution=selected_resolution,
             changed_dataset_keys=controlled_rebuild_request.review.proposal.scope.root_dataset_keys,
@@ -4264,6 +4360,8 @@ class Command(BaseCommand):
           materialization_schema_ensure_sql_state=runtime_state.materialization_schema_ensure_sql_state,
           **({"controlled_rebuild_dataset_execution": controlled_rebuild_runtime}
              if controlled_rebuild_runtime is not None else {}),
+          **({"expected_serving_state": current_state.datasets_by_key.get(_dataset_key_for_target_dataset(target_dataset))}
+             if current_state is not None and target_dataset.target_schema.short_name == "serving" else {}),
         )
         if execute:
           result = _apply_external_landing_evidence(
@@ -4302,13 +4400,30 @@ class Command(BaseCommand):
         )
         state_store = ArchitectureStateStore(context=artifact_context)
         arch_state_store = state_store
-        current_state = arch_service.build_current_state()
+        from metadata.architecture.consumer_key_serving import (
+          publication_pending_path, require_matching_published_projection,
+          ConsumerKeyServingContractError,
+        )
+        if execute and publication_pending_path(state_store).exists():
+          raise CommandError("A Consumer Key Serving publication is pending recovery. Review its evidence before loading.")
+        arch_service.state_store = state_store
+        try:
+          current_state = arch_service.build_current_state()
+        except ConsumerKeyServingContractError as exc:
+          raise CommandError(str(exc)) from exc
 
         relevant_dataset_keys = dataset_keys_from_execution_items(
           execution_order,
           architecture_state=current_state,
           include_related_hist=True,
         )
+
+        if execute:
+          try:
+            require_matching_published_projection(current=current_state, recorded=state_store.load(),
+              dataset_keys=relevant_dataset_keys)
+          except ConsumerKeyServingContractError as exc:
+            raise CommandError(str(exc)) from exc
 
         baseline_resolution = resolve_architecture_baseline(
           current_state=current_state,
@@ -4886,7 +5001,7 @@ class Command(BaseCommand):
         logger=logger,
         impact_decisions=impact_decisions,
         verify_reuse_fn=lambda td: probe_managed_view(
-          target_dataset=td, dialect=dialect, exec_engine=engine,
+          target_dataset=td, dialect=dialect, exec_engine=engine, state_store=arch_state_store,
         ),
       )
 

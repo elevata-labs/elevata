@@ -1,0 +1,271 @@
+<!--
+elevata - Metadata-driven Data Platform Framework
+Copyright © 2025-2026 Ilona Tag
+
+This file is part of elevata.
+
+elevata is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version.
+
+elevata is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with elevata. If not, see <https://www.gnu.org/licenses/>.
+
+Contact: <https://github.com/elevata-labs/elevata>.
+-->
+
+{% extends "base.html" %}
+{% block title %}Consumer Key Provisioning · elevata{% endblock %}
+{% block content %}
+<div class="d-flex align-items-start justify-content-between gap-3 mb-3">
+  <div>
+    <h1 class="h4 mb-1">Consumer Key Provisioning</h1>
+    <div class="text-muted small">Global Semantic Layer demand, on the selected runtime target.</div>
+    {% if review %}
+      <div class="text-muted small">Profile: <code>{{ review.profile }}</code> · Target: <code>{{ review.target_system }}</code> · {{ review.dialect }}</div>
+    {% endif %}
+  </div>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ back_url }}"><i class="bi bi-arrow-left"></i> {{ back_label }}</a>
+</div>
+
+{% if record %}
+  <div class="alert {% if record.status == 'success' %}alert-success{% else %}alert-danger{% endif %}">
+    {{ record.message }}
+    <a class="alert-link ms-2" href="{% url 'architecture_execution_record_detail' record.execution_id %}">Execution Record</a>
+  </div>
+  {% if record.status != "success" %}
+    {% for line in record.error_lines %}<div class="alert alert-warning small">{{ line }}</div>{% endfor %}
+    <a href="{{ review_url }}" class="btn btn-sm btn-outline-primary mb-3">Review again</a>
+  {% endif %}
+{% endif %}
+{% if error_message %}
+  <div class="alert alert-warning">{{ error_message }}</div>
+  <a href="{{ review_url }}" class="btn btn-sm btn-outline-primary">Review again</a>
+{% elif review %}
+  <div class="card mb-3">
+    <div class="card-body">
+      <div class="d-flex align-items-center gap-2 mb-2">
+        <h2 class="h6 mb-0">Demand</h2>
+        {% if review.status == "ready" %}
+          <span class="badge text-bg-primary">Ready to provision</span>
+        {% elif review.status == "no_changes" %}
+          <span class="badge text-bg-success">Verified · No changes</span>
+        {% elif review.status == "registration_required" %}
+          <span class="badge text-bg-warning">Registration required</span>
+        {% else %}
+          <span class="badge text-bg-secondary">{{ review.status }}</span>
+        {% endif %}
+      </div>
+      <p class="small text-muted mb-2">
+        {{ review.semantic_plan.mapping_count }} demanded mapping(s) · {{ review.semantic_plan.planned_relationship_count }} eligible relationship(s) · {{ review.semantic_plan.retained_mapping_count }} retained mapping(s)
+      </p>
+      {% if review.semantic_plan.mappings %}
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-0">
+            <thead><tr><th>Bizcore dataset</th><th>Surrogate Key</th><th>Relationships</th><th>Mapping identity</th></tr></thead>
+            <tbody>
+              {% for item in demand_rows %}
+                <tr>
+                  <td><code>{{ item.owner.dataset_name }}</code></td>
+                  <td><code>{{ item.owner.column_name }}</code></td>
+                  <td>{{ item.relationship_keys|length }}</td>
+                  <td>{% if item.mapping_key %}<code>{{ item.mapping_key }}</code>{% else %}<span class="text-muted">Not registered</span>{% endif %}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+  {% for issue in review.issues %}
+    <div class="alert alert-warning small">{{ issue.reason }}</div>
+  {% endfor %}
+
+  {% if review.allocation %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <h2 class="h6">Physical preflight</h2>
+        <p class="small text-muted">Existing mapping evidence verified against the actual warehouse. {{ review.allocation.new_hash_count }} new key(s) to allocate.</p>
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-0">
+            <thead><tr><th>Bizcore dataset</th><th>Action</th><th>Existing keys</th><th>New keys</th><th>Mapping table</th></tr></thead>
+            <tbody>
+              {% for item in physical_rows %}
+                <tr><td><code>{{ item.owner }}</code></td><td>{{ item.action }}</td>
+                  <td>{{ item.before.row_count }}</td><td>{{ item.new_hash_count }}</td><td><code>{{ item.logical_name }}</code></td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  {% endif %}
+
+  {% if review.serving_publication %}
+    {% with publication=review.serving_publication %}
+    <div class="card mb-3">
+      <div class="card-body">
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <h2 class="h6 mb-0">Serving publication</h2>
+          {% if publication.status == "ready" %}<span class="badge text-bg-primary">Ready to publish</span>
+          {% elif publication.status == "published" %}<span class="badge text-bg-success">Published · Verified</span>
+          {% else %}<span class="badge text-bg-warning">Blocked</span>{% endif %}
+        </div>
+        <p class="small text-muted">{% if publication.status == "published" %}Consumer Keys are published and available for automatic relationship substitution in supported semantic exports.
+        {% else %}Add newly required integer relationship fields. Published fields and their assigned values are preserved.{% endif %}</p>
+        {% if publication.views %}
+          <div class="table-responsive">
+            <table class="table table-sm align-middle">
+              <thead><tr><th>Managed view</th><th>Generated fields</th><th>New fields</th><th>Retained fields</th><th>Candidate rows</th></tr></thead>
+              <tbody>
+                {% for view in publication.views %}
+                  <tr><td><code>{{ view.schema_name }}.{{ view.dataset_name }}</code></td>
+                  <td>{{ view.generated_field_count|default_if_none:"—" }}</td>
+                  <td>{{ view.new_field_count|default_if_none:"—" }}</td><td>{{ view.retained_field_count|default_if_none:"—" }}</td>
+                  <td>{{ view.candidate_row_count|default_if_none:"—" }}</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% endif %}
+        {% if publication.bindings %}
+          <details class="small mb-3">
+            <summary>Field mappings ({{ publication.bindings|length }})</summary>
+            <div class="table-responsive mt-2">
+              <table class="table table-sm align-middle mb-0">
+                <thead><tr><th>Serving dataset</th><th>Original field</th><th>Consumer Key field</th><th>Bizcore dataset</th><th>Status</th></tr></thead>
+                <tbody>{% for item in publication.bindings %}
+                  <tr><td>{{ item.dataset_name }}</td><td><code>{{ item.column_name }}</code></td>
+                  <td><code>{{ item.proposed_field }}</code></td><td><code>{{ item.owner }}</code></td>
+                  <td>{{ item.publication_state|default_if_none:"—"|capfirst }}</td></tr>
+                {% endfor %}</tbody>
+              </table>
+            </div>
+          </details>
+        {% endif %}
+        {% for issue in publication.issues %}
+          <div class="alert alert-warning small">{{ issue.reason }}</div>
+        {% endfor %}
+        {% if publication.status == "ready" %}
+          <form method="post" action="{{ review_url }}" data-ck-submit>
+            {% csrf_token %}
+            <input type="hidden" name="review_fingerprint" value="{{ review.fingerprint }}">
+            <input type="hidden" name="phase" value="publish">
+            <p class="small text-muted">{{ publication.new_field_count }} new field(s) in {{ publication.changed_view_count }} managed view(s). Views without additions are not replaced. Pause other loads and metadata edits during publication.</p>
+            <div class="form-check mb-3">
+              <input id="confirm-publication" class="form-check-input" type="checkbox" name="confirmed" value="yes" required>
+              <label class="form-check-label" for="confirm-publication">I confirm this publication on {{ review.target_context }}.</label>
+            </div>
+            <button type="submit" class="btn btn-sm btn-primary" data-ck-busy-label="Publishing Consumer Keys…">Publish Consumer Keys to Serving</button>
+          </form>
+        {% endif %}
+      </div>
+    </div>
+    {% endwith %}
+  {% endif %}
+
+  {% if review.serving_retirement %}
+    {% with retirement=review.serving_retirement %}
+      <div class="card mb-3">
+        <div class="card-body">
+          <div class="d-flex align-items-center gap-2 mb-2">
+            <h2 class="h6 mb-0">Serving retirement</h2>
+            {% if retirement.status == "ready" %}<span class="badge text-bg-secondary">{{ retirement.retired_field_count }} retained field(s)</span>
+            {% else %}<span class="badge text-bg-warning">Blocked</span>{% endif %}
+          </div>
+          <p class="small text-muted">Previously published fields with no current Semantic Layer demand remain available until explicitly retired. Their mapping tables and assigned values are preserved.</p>
+          {% if retirement.bindings %}
+            <div class="table-responsive">
+              <table class="table table-sm align-middle">
+                <thead><tr><th>Serving dataset</th><th>Original field</th><th>Consumer Key field to retire</th><th>Bizcore dataset</th></tr></thead>
+                <tbody>{% for item in retirement.bindings %}
+                  <tr><td>{{ item.dataset_name }}</td><td><code>{{ item.column_name }}</code></td>
+                  <td><code>{{ item.proposed_field }}</code></td><td><code>{{ item.owner }}</code></td></tr>
+                {% endfor %}</tbody>
+              </table>
+            </div>
+          {% endif %}
+          {% for issue in retirement.issues %}
+            <div class="alert alert-warning small">{{ issue.reason }}</div>
+          {% endfor %}
+          {% if retirement.status == "ready" %}
+            <div class="alert alert-warning small">Earlier exported models and other consumers may still use these fields. Retiring them will break those references. Verify that affected consumers have been migrated or no longer need them. Pause other loads and metadata edits during retirement.</div>
+            <form method="post" action="{{ review_url }}" data-ck-submit>
+              {% csrf_token %}
+              <input type="hidden" name="review_fingerprint" value="{{ review.fingerprint }}">
+              <input type="hidden" name="phase" value="retire">
+              <div class="form-check mb-3">
+                <input id="confirm-retirement" class="form-check-input" type="checkbox" name="confirmed" value="yes" required>
+                <label class="form-check-label" for="confirm-retirement">I confirm that no existing consumer needs the listed fields on {{ review.target_context }}.</label>
+              </div>
+              <button type="submit" class="btn btn-sm btn-outline-danger" data-ck-busy-label="Retiring Consumer Keys…">Retire listed Consumer Key fields</button>
+            </form>
+          {% endif %}
+        </div>
+      </div>
+    {% endwith %}
+  {% endif %}
+
+  {% if review.status == "registration_required" or review.status == "ready" %}
+    <form method="post" action="{{ review_url }}" class="card" data-ck-submit>
+      {% csrf_token %}
+      <div class="card-body">
+        <input type="hidden" name="review_fingerprint" value="{{ review.fingerprint }}">
+        {% if review.status == "registration_required" %}
+          <input type="hidden" name="phase" value="register">
+          <h2 class="h6">Register mapping identities</h2>
+          <p class="small text-muted">elevata will register the demanded portable mapping identities. No warehouse objects or keys are created until the subsequent physical review is confirmed.</p>
+        {% else %}
+          <input type="hidden" name="phase" value="allocate">
+          <h2 class="h6">Confirm provisioning</h2>
+          <p class="small text-muted">Only demanded mappings are created or appended. Previously assigned keys are not changed. The reviewed target and candidate set are checked again before execution.</p>
+        {% endif %}
+        {% if review.status == "ready" or can_register %}
+          <div class="form-check mb-3">
+            <input id="confirmed" class="form-check-input" type="checkbox" name="confirmed" value="yes" required>
+            <label class="form-check-label" for="confirmed">I confirm this review on {{ review.target_context }}.</label>
+          </div>
+          <button type="submit" class="btn btn-sm btn-primary" data-ck-busy-label="{% if review.status == 'registration_required' %}Registering mapping identities…{% else %}Provisioning Consumer Keys…{% endif %}">
+            {% if review.status == "registration_required" %}Register and review{% else %}Provision Consumer Keys{% endif %}
+          </button>
+        {% else %}
+          <div class="alert alert-warning small mb-0">Registration requires Semantic Layer change permission.</div>
+        {% endif %}
+      </div>
+    </form>
+  {% endif %}
+{% endif %}
+<script>
+  (() => {
+    document.querySelectorAll("form[data-ck-submit]").forEach(form => {
+      const button = form.querySelector("[data-ck-busy-label]");
+      if (!button) return;
+      const originalLabel = button.innerHTML;
+      form.addEventListener("submit", event => {
+        if (button.disabled) {
+          event.preventDefault();
+          return;
+        }
+        button.disabled = true;
+        button.setAttribute("aria-busy", "true");
+        const spinner = document.createElement("span");
+        spinner.className = "spinner-border spinner-border-sm me-1";
+        spinner.setAttribute("aria-hidden", "true");
+        button.replaceChildren(spinner, document.createTextNode(button.dataset.ckBusyLabel));
+      });
+      window.addEventListener("pageshow", () => {
+        button.innerHTML = originalLabel;
+        button.disabled = false;
+        button.removeAttribute("aria-busy");
+      });
+    });
+  })();
+</script>
+{% endblock %}

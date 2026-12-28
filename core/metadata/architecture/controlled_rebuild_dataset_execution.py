@@ -88,10 +88,17 @@ class ControlledRebuildDatasetExecution:
       profile=profile, target_system=target_system, engine=engine, batch_run_id=batch_run_id,
       execution_scope_resolution=execution_scope_resolution,
     )
+    from functools import partial
+    from .paths import ArchitectureArtifactContext
+    from .store import ArchitectureStateStore
+    state_store = ArchitectureStateStore(context=ArchitectureArtifactContext(profile.name, target_system.short_name))
+    service = ArchitectureStateService()
+    service.state_store = state_store
     return cls(
       review=review, graph=graph, current_history_preparation=current_history, raw_execution=raw,
       profile=profile, target_system=target_system, engine=engine, batch_run_id=batch_run_id,
-      state_reader=ArchitectureStateService().build_dataset_state, verify_structure=verify_reconciliation_structure,
+      state_reader=service.build_dataset_state,
+      verify_structure=partial(verify_reconciliation_structure, state_store=state_store),
     )
 
   def __init__(

@@ -233,6 +233,10 @@ class ArchitectureStateStore:
               "is_system_managed": col.is_system_managed,
               "system_role": col.system_role,
               **col.extended_contract_payload(),
+              **({"consumer_key_mapping_key": col.consumer_key_mapping_key,
+                  "consumer_key_source_column_key": col.consumer_key_source_column_key}
+                 if col.consumer_key_mapping_key is not None
+                 or col.consumer_key_source_column_key is not None else {}),
             }
             for col in ds.column_states
           ],
@@ -269,6 +273,8 @@ class ArchitectureStateStore:
           decimal_scale=col.get("decimal_scale"),
           surrogate_expression=col.get("surrogate_expression"),
           unknown_contract_fields=tuple(key for key in COLUMN_CONTRACT_FIELDS if key not in col),
+          consumer_key_mapping_key=col.get("consumer_key_mapping_key"),
+          consumer_key_source_column_key=col.get("consumer_key_source_column_key"),
         )
         for col in ds.get("columns", [])
       ]

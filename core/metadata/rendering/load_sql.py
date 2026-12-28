@@ -1799,6 +1799,7 @@ def render_load_sql_for_target(
   td: TargetDataset,
   dialect,
   load_plan_override=None,
+  consumer_key_bindings=None,
 ) -> str:
   """
   High-level entry point for load SQL generation.
@@ -1815,6 +1816,19 @@ def render_load_sql_for_target(
 
   if materialization == "view":
     select_sql = render_select_for_target(td, dialect)
+    if isinstance(td, TargetDataset) and td.target_schema.short_name == "serving":
+      # For standalone previews use the active runtime's applied contract;
+      # the normal load binds the selected target's exact projection explicitly.
+      if consumer_key_bindings is None:
+        from metadata.architecture.store import ArchitectureStateStore
+        from metadata.services.consumer_key_serving_preview import resolve_applied_serving_dataset
+        _, consumer_key_bindings = resolve_applied_serving_dataset(
+          dataset=td, dialect=dialect, state_store=ArchitectureStateStore())
+      if consumer_key_bindings:
+        if dialect.DIALECT_NAME != "duckdb":
+          raise ValueError("Published Consumer Key projection requires managed DuckDB views.")
+        select_sql = dialect.render_consumer_key_serving_projection(
+          select_sql=select_sql, bindings=consumer_key_bindings)
     return dialect.render_create_or_replace_view(
       schema=td.target_schema.schema_name,
       view=td.target_dataset_name,

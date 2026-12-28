@@ -1601,8 +1601,21 @@ def architecture_control(request):
       # Control and its execution gate must remain usable.
       logger.exception("Could not determine Initial Load availability")
 
+  from metadata.models import SemanticLayer
+  consumer_key_provisioning_available = False
+  if (getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+      and getattr(getattr(request, "user", None), "has_perm", lambda _: False)("metadata.change_targetdataset")):
+    try:
+      from metadata.architecture.consumer_key_serving import consumer_key_provisioning_needs_review
+      consumer_key_provisioning_available = (SemanticLayer.current().use_consumer_keys
+        or consumer_key_provisioning_needs_review())
+    except Exception:
+      # An optional control link must not disable the ordinary control page.
+      logger.exception("Could not determine Consumer Key provisioning availability")
+
   ctx = {
     "title": "Architecture Control",
+    "consumer_key_provisioning_available": consumer_key_provisioning_available,
     "initial_load_available": initial_load_available,
     "identity_repair_available": bool(
       scope and getattr(baseline_resolution, "is_recorded", False)

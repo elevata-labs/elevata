@@ -42,7 +42,52 @@ class ArchitectureStateService:
   It must not mutate metadata or trigger execution side effects.
   """
 
+  # Architecture State is target-specific. Callers with an explicit target
+  # bind its store before building either the full or scoped state.
+  state_store: ArchitectureStateStore | None = None
+
+  def _store(self):
+    if self.state_store is not None:
+      return self.state_store
+    # State path resolution requires only the configured target short name,
+    # never credentials or a metadata lookup of the target System.
+    from os import getenv
+    from .paths import resolve_architecture_artifact_context
+    return ArchitectureStateStore(context=resolve_architecture_artifact_context(
+      target_system_short=getenv("ELEVATA_TARGET_SYSTEM") or "default"))
+
+  def _recorded_state(self):
+    from .consumer_key_serving import read_applied_consumer_key_baseline
+    return read_applied_consumer_key_baseline(self._store())
+
   def build_current_state(self) -> ArchitectureState:
+    """Current operational contract: declared metadata plus applied projection."""
+    from .consumer_key_serving import (
+      project_applied_consumer_key_state, resolve_applied_consumer_key_bindings,
+    )
+    declared = self.build_declared_state()
+    recorded = self._recorded_state()
+    bindings = resolve_applied_consumer_key_bindings(declared=declared, recorded=recorded)
+    return project_applied_consumer_key_state(
+      declared=declared, recorded=recorded, bindings=bindings)
+
+  def build_desired_state(self) -> ArchitectureState:
+    """Prospective projection for explicit Consumer Key publication/export."""
+    state = self.build_declared_state()
+    if any(ds.schema_short_name == "serving" for ds in state.datasets):
+      from .consumer_key_serving import (
+        qualified_consumer_key_state_bindings, project_consumer_key_serving_state,
+        ConsumerKeyServingContractError,
+      )
+      try:
+        return project_consumer_key_serving_state(state=state, bindings=qualified_consumer_key_state_bindings())
+      except ConsumerKeyServingContractError:
+        # A blocked demand is not publication authority. The explicit
+        # publication review verifies the complete proposed projection.
+        pass
+    return state
+
+  def build_declared_state(self) -> ArchitectureState:
     """
     Build the current architecture state for all active target datasets.
     """
@@ -59,7 +104,7 @@ class ArchitectureStateService:
     )
 
     dataset_states = tuple(
-      self.build_dataset_state(dataset)
+      self._build_declared_dataset_state(dataset)
       for dataset in datasets
     )
     from metadata.architecture.semantic_contract_state import build_semantic_contract_state
@@ -69,6 +114,23 @@ class ArchitectureStateService:
     )
 
   def build_dataset_state(self, dataset: TargetDataset) -> DatasetState:
+    state = self._build_declared_dataset_state(dataset)
+    if state.schema_short_name != "serving":
+      return state
+    from .consumer_key_serving import (
+      project_applied_consumer_key_state, resolve_applied_consumer_key_bindings,
+      scoped_applied_consumer_key_state,
+    )
+    declared = ArchitectureState(datasets=(state,))
+    recorded = scoped_applied_consumer_key_state(self._recorded_state(), state.dataset_key)
+    bindings = resolve_applied_consumer_key_bindings(declared=declared, recorded=recorded)
+    return project_applied_consumer_key_state(
+      declared=declared, recorded=recorded, bindings=bindings).datasets[0]
+
+  def build_declared_dataset_state(self, dataset: TargetDataset) -> DatasetState:
+    return self._build_declared_dataset_state(dataset)
+
+  def _build_declared_dataset_state(self, dataset: TargetDataset) -> DatasetState:
     """
     Build semantic runtime state for a single target dataset.
     """
@@ -127,12 +189,12 @@ class ArchitectureStateService:
     """
     Load the previously persisted architecture state.
     """
-    store = ArchitectureStateStore()
+    store = self._store()
     return store.load()
 
   def persist_state(self, state: ArchitectureState) -> None:
     """
     Persist the given architecture state.
     """
-    store = ArchitectureStateStore()
+    store = self._store()
     store.save(state)

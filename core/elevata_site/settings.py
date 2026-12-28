@@ -369,6 +369,8 @@ ELEVATA_CRUD = {
       "DatasetGrain",
       "DatasetGrainComponent",
       "CalendarDefinition",
+      "SemanticLayer",
+      "ConsumerKeyMapping",
       "SemanticDomain",
       "SemanticModel",
       "SemanticDimension",

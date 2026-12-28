@@ -25,7 +25,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
 <div class="mb-3">
   <a class="small" href="{% url 'semantic_model_detail' semantic_model.pk %}">Back to Semantic Model</a>
   <h1 class="h4 mt-2">Export TMDL · {{ semantic_model.name }}</h1>
-  <p class="text-muted small">Generate a native Import model for a new Power BI Desktop report. No database connection, data load or metadata change is performed by this export.</p>
+  <p class="text-muted small">Generate a native Import model for a new Power BI Desktop report. Export is read-only. Requested Consumer Keys are verified on the selected runtime target before download.</p>
 </div>
 <div class="card mb-3"><div class="card-body">
   <form method="get" class="mb-3">
@@ -44,14 +44,14 @@ Contact: <https://github.com/elevata-labs/elevata>.
   {% if binding_error %}<div class="alert alert-warning">{{ binding_error }}</div>{% endif %}
   {% if form %}
   <div class="small mb-3">Selected target: <strong>{{ target.short_name }}</strong> · Runtime profile: <strong>{{ profile_name }}</strong> · Platform: <strong>{{ target.get_type_display }}</strong> · Storage mode: <strong>Import</strong></div>
-  {% if preview %}<div class="alert alert-warning small"><strong>Preview.</strong> The Fabric Warehouse binding is covered by automated tests; native Power BI import and refresh have not been verified.</div>{% endif %}
+  {% if preview %}<div class="alert alert-warning small"><strong>Preview.</strong> {{ preview_notice }}</div>{% endif %}
   <form method="post">
     {% csrf_token %}
     <input type="hidden" name="target_system" value="{{ target.short_name }}">
     {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
     <details class="mb-3"{% if show_overrides %} open{% endif %}>
       <summary>Connection details and optional overrides</summary>
-      <p class="small text-muted mt-2">Connection details are resolved from the selected target and active profile. Enter only endpoint names if Power BI needs a different address. Credentials remain in Power BI.</p>
+      <p class="small text-muted mt-2">Connection details are resolved from the selected target and active profile. Enter only endpoint names or the configured DuckDB DSN. Credentials remain in Power BI.</p>
       {% for field in form %}
         <div class="mb-3">
           <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
@@ -61,7 +61,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
         </div>
       {% endfor %}
     </details>
-    <p class="small text-muted">All active Serving fields are imported. Use an authorized database identity and verify that the intended audience may access the imported data. Credentials and refresh remain in Power BI. Avoid concurrent metadata editing during export.</p>
+    <p class="small text-muted">The import includes declared Dimension attributes, labels, keys and hierarchy fields, plus the Fact fields required by Metrics and Relationships. Fact source fields and solely technical Dimension keys are hidden in the report model. Use an authorized database identity and verify that the intended audience may access the imported data; hidden columns are not a security boundary. Credentials and refresh remain in Power BI. Avoid concurrent loads and metadata editing during export review and download.</p>
     {% if review_fingerprint %}
       <div class="border rounded p-3 mb-3">
         <h2 class="h6 text-success">TMDL compatible with the supported adapter capabilities</h2>
@@ -71,7 +71,13 @@ Contact: <https://github.com/elevata-labs/elevata>.
           <h3 class="h6 text-warning">Declared datatype range limitations</h3>
           <ul class="small">{% for limitation in limitations %}<li>{{ limitation }}</li>{% endfor %}</ul>
         {% endif %}
-        <p class="small mb-0">Physical data readiness, key uniqueness and numeric range safety have not been verified. In a new empty Power BI report, disable Auto date/time, apply the script in TMDL view, configure credentials and refresh.</p>
+        {% if consumer_key_evidence %}
+          <p class="small text-success"><strong>Consumer Keys verified:</strong> {{ consumer_key_evidence.relationship_count }} relationship(s) automatically use published integer keys. Calendar and other unchanged relationships keep their declared keys.</p>
+          <p class="small">Only Consumer Key publication and coverage were verified on the configured target; other physical data readiness and numeric range safety have not been verified.</p>
+        {% else %}
+          <p class="small">Physical data readiness, key uniqueness and numeric range safety have not been verified.</p>
+        {% endif %}
+        <p class="small mb-0">In a new empty Power BI report, disable Auto date/time, apply the script in TMDL view, configure credentials and refresh.</p>
       </div>
       <input type="hidden" name="review_fingerprint" value="{{ review_fingerprint }}">
       <button class="btn btn-primary" type="submit" name="action" value="download">Download TMDL</button>

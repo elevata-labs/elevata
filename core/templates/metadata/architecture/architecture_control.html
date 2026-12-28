@@ -35,6 +35,11 @@ Contact: <https://github.com/elevata-labs/elevata>.
     {% endif %}
   </span>
   <span class="d-flex gap-2">
+    {% if consumer_key_provisioning_available %}
+      <a class="btn btn-sm btn-outline-primary" href="{% url 'architecture_control_consumer_keys' %}">
+        Consumer Keys…
+      </a>
+    {% endif %}
     <button
       type="button"
       class="btn btn-sm btn-outline-secondary"

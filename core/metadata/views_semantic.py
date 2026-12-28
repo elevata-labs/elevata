@@ -39,7 +39,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
 from metadata.models import (
-  SemanticDomain, SemanticModel, SemanticDimension, SemanticHierarchy,
+  SemanticLayer, SemanticDomain, SemanticModel, SemanticDimension, SemanticHierarchy,
   SemanticHierarchyLevel, SemanticRelationship, SemanticMetric, SemanticMetricExpressionNode, TargetDataset, TargetColumn,
   SemanticMetricContextOverride, SemanticMetricTimeContext, CalendarDefinition,
   SemanticMetricRollupBehavior, System,
@@ -91,6 +91,7 @@ from metadata.services.semantic_validation import (
 )
 
 from metadata.services.semantic_consumer_contract import build_semantic_consumer_contract
+from metadata.services.semantic_tmdl_consumer_keys import prepare_tmdl_consumer_keys
 from metadata.services.semantic_tmdl import (
   TMDLCompatibilityError, render_semantic_tmdl, semantic_tmdl_type_limitations,
 )
@@ -102,8 +103,8 @@ from metadata.services.semantic_tmdl_binding import (
 )
 
 
-# The export includes all active Serving fields and semantic definitions, not only
-# the information visible on the model detail page.
+# Export authorization covers the complete canonical semantic contract.
+# The TMDL adapter then derives its own explicit field projection.
 TMDL_EXPORT_PERMISSIONS = (
   "metadata.view_semanticmodel", "metadata.view_semanticdomain",
   "metadata.view_semanticdimension", "metadata.view_semantichierarchy",
@@ -280,6 +281,14 @@ def semantic_calendar_editor(request, pk=None):
   })
 
 
+class SemanticLayerForm(forms.Form):
+  use_consumer_keys = forms.BooleanField(
+    required=False,
+    label="Use Consumer Keys",
+    widget=forms.CheckboxInput(attrs={"class": "form-check-input", "role": "switch"}),
+  )
+
+
 class SemanticDomainForm(forms.ModelForm):
   class Meta:
     model = SemanticDomain
@@ -338,14 +347,55 @@ def _field_styles(form):
 def semantic_catalog(request):
   domains = SemanticDomain.objects.all().prefetch_related("semantic_models")
   models = SemanticModel.objects.select_related("domain", "fact_dataset", "fact_dataset__target_schema")
+  semantic_layer = SemanticLayer.current() if request.user.has_perm("metadata.view_semanticlayer") else None
+  can_review = (semantic_layer is not None and request.user.has_perm("metadata.change_targetdataset")
+    and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring")
+  if can_review and not semantic_layer.use_consumer_keys:
+    from metadata.architecture.consumer_key_serving import consumer_key_provisioning_needs_review
+    can_review = consumer_key_provisioning_needs_review()
   return render(request, "metadata/semantic/catalog.html", {
     "domains": domains,
     "models": models.order_by("domain__name", "name"),
     "unassigned_models": models.filter(domain__isnull=True).order_by("name"),
+    "semantic_layer": semantic_layer,
+    "can_review_consumer_keys": can_review,
     "can_add_domain": request.user.has_perm("metadata.add_semanticdomain") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "can_add_model": request.user.has_perm("metadata.add_semanticmodel") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "can_edit_domain": request.user.has_perm("metadata.change_semanticdomain") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
     "can_delete_domain": request.user.has_perm("metadata.delete_semanticdomain") and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring",
+  })
+
+
+@login_required
+@permission_required("metadata.view_semanticlayer", raise_exception=True)
+@require_http_methods(["GET", "POST"])
+def semantic_layer_settings(request):
+  can_edit = (
+    request.user.has_perm("metadata.change_semanticlayer")
+    and getattr(settings, "ELEVATA_RUNTIME_MODE", "authoring") == "authoring"
+  )
+  if request.method == "POST":
+    _require_authoring()
+    if not can_edit:
+      raise PermissionDenied
+    form = SemanticLayerForm(request.POST)
+    if form.is_valid():
+      with transaction.atomic():
+        layer, _ = SemanticLayer.objects.select_for_update().get_or_create(
+          scope=SemanticLayer.GLOBAL_SCOPE,
+        )
+        enabled = form.cleaned_data["use_consumer_keys"]
+        if layer.use_consumer_keys != enabled:
+          layer.use_consumer_keys = enabled
+          layer.save()
+      messages.success(request, "Semantic Layer settings saved.")
+      return redirect("semantic_layer_settings")
+  else:
+    form = SemanticLayerForm(initial={"use_consumer_keys": SemanticLayer.current().use_consumer_keys})
+  if not can_edit:
+    form.fields["use_consumer_keys"].disabled = True
+  return render(request, "metadata/semantic/layer_settings.html", {
+    "form": form, "can_edit": can_edit,
   })
 
 
@@ -443,6 +493,7 @@ def semantic_model_export_tmdl(request, pk):
   form, fingerprint, limitations, changed = None, None, (), False
   binding, defaults, profile_name, error = None, {}, None, None
   reviewed_connection = ()
+  consumer_key_evidence = None
   if target is None:
     error = "Select an active Target System." if targets else "No active Target System is configured."
   else:
@@ -465,9 +516,11 @@ def semantic_model_export_tmdl(request, pk):
       values = merge_binding_values(binding, defaults, form.cleaned_data)
       with transaction.atomic():
         contract = build_semantic_consumer_contract(model)
+        contract, consumer_key_evidence = prepare_tmdl_consumer_keys(
+          contract, target=target, profile_name=profile_name)
         script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
         limitations = semantic_tmdl_type_limitations(contract)
-      evidence = json.dumps([profile_name, target.short_name, target.type, script, limitations], ensure_ascii=False)
+      evidence = json.dumps([profile_name, target.short_name, target.type, script, limitations, consumer_key_evidence], ensure_ascii=False)
       fingerprint = sha256(evidence.encode("utf-8")).hexdigest()
       reviewed_connection = tuple((field.label, values[field.name]) for field in binding.fields)
     except (ValidationError, TMDLCompatibilityError) as exc:
@@ -486,6 +539,8 @@ def semantic_model_export_tmdl(request, pk):
     "limitations": limitations, "review_changed": changed, "targets": targets,
     "target": target, "profile_name": profile_name, "preview": bool(binding and binding.preview),
     "binding_error": error, "reviewed_connection": reviewed_connection,
+    "preview_notice": getattr(binding, "preview_notice", ""),
+    "consumer_key_evidence": consumer_key_evidence,
     "show_overrides": bool(form is not None and (form.errors or any(
       request.POST.get(field.name) or not defaults.get(field.name) for field in binding.fields
     ))),
@@ -552,7 +607,7 @@ class SemanticDimensionEditorForm(forms.ModelForm):
   attribute_columns = forms.MultipleChoiceField(
     label="Published semantic attributes", required=False,
     widget=forms.CheckboxSelectMultiple,
-    help_text="Select the fields to publish as semantic attributes. No attributes are selected automatically.",
+    help_text="Select the fields to publish as semantic attributes. No attributes are selected automatically. TMDL also retains declared keys, labels and hierarchy fields.",
   )
 
   class Meta:

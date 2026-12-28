@@ -121,7 +121,43 @@ class SqlServerTMDLBinding:
 class FabricWarehouseTMDLBinding(SqlServerTMDLBinding):
   """Fabric Warehouse SQL endpoint using native Import (Preview)."""
   preview = True
+  preview_notice = "The Fabric Warehouse binding is covered by automated tests; native Power BI import and refresh have not been verified."
   fields = (BindingField("server", "SQL endpoint", 255), BindingField("database", "Warehouse", 128))
+
+
+class DuckDBODBCTMDLBinding:
+  """Explicit client-side DuckDB ODBC DSN, never infer or expose a path."""
+  preview = True
+  preview_notice = ("DuckDB ODBC/DSN binding: native Power BI import and refresh are not yet verified. "
+                    "Configure a 64-bit DuckDB ODBC DSN pointing to the same warehouse as the selected target. "
+                    "The generated connections are read-only; close read/write connections to the warehouse before refreshing. "
+                    "elevata cannot verify the DSN configuration on the Power BI client.")
+  fields = (BindingField("dsn", "DuckDB ODBC DSN", 128),)
+
+  @staticmethod
+  def defaults(connection_string):
+    return {}  # The runtime file path is not a Power BI client DSN.
+
+  @staticmethod
+  def normalize_values(values):
+    return dict(values)
+
+  def validate(self, values):
+    value = values.get("dsn")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_. -]{1,128}", value) or value != value.strip():
+      raise TMDLCompatibilityError("Specify a DuckDB ODBC DSN name, not a file path or connection string.")
+
+  def source_steps(self, dataset, values):
+    def ident(value):
+      if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+        raise TMDLCompatibilityError("Invalid DuckDB source identifier.")
+      return '"' + value.replace('"', '""') + '"'
+    names = [field.get("_tmdl_source_column", field["name"]) for field in dataset["fields"]]
+    if len(set(name.casefold() for name in names)) != len(names):
+      raise TMDLCompatibilityError("Duplicate DuckDB import source fields.")
+    query = "SELECT " + ", ".join(ident(name) for name in names)
+    query += " FROM " + ident(dataset["schema"]) + "." + ident(dataset["name"])
+    return [f"Fact = Odbc.Query({m_string('dsn=' + values['dsn'] + ';access_mode=read_only')}, {m_string(query)}),"]
 
 
 class DatabricksTMDLBinding:

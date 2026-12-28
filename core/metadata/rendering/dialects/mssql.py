@@ -472,6 +472,28 @@ class MssqlDialect(SqlDialect):
       END;
     """.strip()
 
+  def render_consumer_key_mapping_table_preview(self, *, schema, table, columns):
+    # Keep the index layout of the Consumer Key benchmark: exact hash
+    # lookup via a unique nonclustered PK, sequential consumer IDs clustered.
+    q = self.render_identifier
+    definitions = [
+      f"{q(str(column['name']))} {self._strip_nullability_from_physical_type(str(column['type']))} NOT NULL"
+      for column in columns
+    ]
+    hash_key, consumer_key = (q(str(column["name"])) for column in columns)
+    definitions.extend((
+      f"PRIMARY KEY NONCLUSTERED ({hash_key})",
+      f"UNIQUE CLUSTERED ({consumer_key})",
+      f"CHECK ({consumer_key} > 0)",
+    ))
+    ddl = ",\n  ".join(definitions)
+    full_name = f"{schema}.{table}".replace("'", "''")
+    return (
+      f"IF OBJECT_ID(N'{full_name}', N'U') IS NULL\nBEGIN\n"
+      f"  CREATE TABLE {self.render_table_identifier(schema, table)} (\n  {ddl}\n  );\nEND;",
+      ("hash_key_unique", "consumer_key_unique", "consumer_key_positive"),
+    )
+
   def render_create_table_if_not_exists_from_columns(
     self,
     *,

@@ -91,6 +91,8 @@ class EnvironmentPromotionPlanner:
       current_objects=current_objects,
       issues=issues,
     )
+    issues.extend(_consumer_key_mapping_transition_issues(
+      desired_objects=desired_objects, current_objects=current_objects, aliases=aliases))
     actions = self._build_object_actions(
       desired_objects=desired_objects,
       current_objects=current_objects,
@@ -655,6 +657,49 @@ def _is_verify_only(item, contract) -> bool:
     and bool(contract.managed_field)
     and bool(item.fields.get(contract.managed_field))
   )
+
+
+def _consumer_key_mapping_transition_issues(*, desired_objects, current_objects, aliases):
+  """Fail closed on reassignment of an already registered mapping identity.
+
+  Dataset/field renames resolved by the existing Promotion aliases retain
+  ownership. An explicit detach is allowed, but a detached identity cannot
+  be attached again by a different release without a future recovery policy.
+  """
+  desired = {key: obj for key, obj in desired_objects.items() if obj.model_name == "ConsumerKeyMapping"}
+  current = {key: obj for key, obj in current_objects.items() if obj.model_name == "ConsumerKeyMapping"}
+  occupied = {}
+  for key, item in current.items():
+    owner = _replace_aliases(item.fields.get("owner_column"), aliases)
+    if owner is not None:
+      occupied.setdefault(owner, []).append(key)
+  issues = []
+  for key, item in desired.items():
+    owner = item.fields.get("owner_column")
+    if owner is None:
+      continue
+    previous = current.get(key)
+    if previous is not None and _replace_aliases(previous.fields.get("owner_column"), aliases) != owner:
+      issues.append(EnvironmentPromotionIssue(
+        severity=EnvironmentPromotionIssueSeverity.ERROR,
+        code="consumer_key_mapping_owner_changed",
+        message="An existing Consumer Key Mapping cannot be assigned to a different or detached owner.",
+        subject_name="ConsumerKeyMapping", current_key=key, desired_key=key,
+      ))
+    for other in occupied.get(owner, ()):
+      if other == key:
+        continue
+      # The release may explicitly detach a previous mapping before
+      # registering a replacement on a recreated, name-matched field.
+      if other in desired and desired[other].fields.get("owner_column") is None:
+        continue
+      issues.append(EnvironmentPromotionIssue(
+        severity=EnvironmentPromotionIssueSeverity.ERROR,
+        code="consumer_key_mapping_owner_conflict",
+        message="The target owner already has a different Consumer Key Mapping identity. Review the release and target metadata.",
+        subject_name="ConsumerKeyMapping", current_key=other, desired_key=key,
+      ))
+  return issues
 
 
 def _changed_fields(

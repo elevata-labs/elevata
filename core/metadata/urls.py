@@ -29,6 +29,7 @@ from generic import GenericCRUDView
 # HTMX views for the import
 from . import views
 from . import views_catalog
+from . import views_consumer_key_provisioning
 from . import views_semantic
 from . import views_semantic_consumer_api
 from . import views_grain
@@ -175,6 +176,7 @@ urlpatterns += [
   path("api/semantic/v1/models/<uuid:logical_key>/", views_semantic_consumer_api.semantic_consumer_contract, name="semantic_consumer_contract"),
   path("api/semantic/v1/models/<uuid:logical_key>/validation/", views_semantic_consumer_api.semantic_consumer_validation, name="semantic_consumer_validation"),
   path("semantic-catalog/", views_semantic.semantic_catalog, name="semantic_catalog"),
+  path("semantic-catalog/settings/", views_semantic.semantic_layer_settings, name="semantic_layer_settings"),
   path("target-datasets/<int:pk>/grain/", views_grain.dataset_grain_editor, name="dataset_grain_editor"),
   path("target-datasets/<int:pk>/adopt-keys/", views_key_adoption.dataset_key_adoption, name="dataset_key_adoption"),
   path("target-datasets/<int:pk>/generate-surrogate-key/", views_surrogate_keys.generate_bizcore_sk, name="generate_bizcore_sk"),
@@ -374,6 +376,8 @@ urlpatterns += [
   path("architecture-control/reconcile/", views.architecture_control_reconcile, name="architecture_control_reconcile"),
   path("architecture-control/initial-load/", views.architecture_control_initial_load, name="architecture_control_initial_load"),
   path("architecture-control/execute/", views.architecture_control_execute, name="architecture_control_execute"),
+  path("architecture-control/consumer-keys/", views_consumer_key_provisioning.architecture_control_consumer_keys,
+       name="architecture_control_consumer_keys"),
   path(
     "architecture-control/executions/delete-old/",
     views.architecture_execution_record_delete_old,

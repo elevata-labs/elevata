@@ -112,7 +112,9 @@ class Command(BaseCommand):
       previous = store.load()
       if previous is None and store.state_file_path().exists():
         raise ValueError("Recorded Architecture State is unreadable. Restore a verified backup before reconciliation.")
-      current = ArchitectureStateService().build_current_state()
+      service = ArchitectureStateService()
+      service.state_store = store
+      current = service.build_current_state()
       scope = reconciliation_scope(
         current=current, previous=previous, dataset_keys=options.get("reconcile_dataset") or [],
         all_recorded=bool(options.get("reconcile_all_recorded")),
@@ -125,7 +127,7 @@ class Command(BaseCommand):
       dialect = get_active_dialect(system.type)
       verified_metadata_fingerprint = verify_reconciliation_scope(
         current=current, scope=scope, dialect=dialect, target_system=system,
-        missing_baseline=previous is None,
+        missing_baseline=previous is None, state_store=store,
       )
       review = reconciliation_payload(context=context, previous=previous, current=current, scope=scope,
                                       verified_metadata_fingerprint=verified_metadata_fingerprint)

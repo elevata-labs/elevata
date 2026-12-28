@@ -24,7 +24,8 @@ Contact: <https://github.com/elevata-labs/elevata>.
 {% block content %}
 <div class="d-flex justify-content-between align-items-start gap-3 mb-3">
   <div><h1 class="h4 mb-1">Semantic Catalog</h1><p class="text-muted small">Business meaning defined on published Serving datasets.</p></div>
-  <div class="d-flex gap-2">
+  <div class="d-flex flex-wrap justify-content-end gap-2">
+    {% if perms.metadata.view_semanticlayer %}<a class="btn btn-sm btn-outline-secondary" href="{% url 'semantic_layer_settings' %}">Semantic Layer Settings</a>{% endif %}
     <a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_dimension_catalog' %}">Semantic Dimensions</a>
     <a class="btn btn-sm btn-outline-primary" href="{% url 'semantic_calendar_catalog' %}">Calendar Definitions</a>
     <a class="btn btn-sm btn-outline-secondary" href="{% url 'architecture_catalog' %}">Architecture Catalog</a>
@@ -33,6 +34,15 @@ Contact: <https://github.com/elevata-labs/elevata>.
   </div>
 </div>
 <div class="alert alert-info small">A Semantic Domain groups single-fact Models. Each Model uses exactly one Serving Fact Dataset. Definitions are maintained in DEV and promoted through the existing release process.</div>
+{% if semantic_layer %}
+<div class="d-flex align-items-center gap-2 small mb-3">
+  <span class="text-muted">Consumer Keys (configured):</span>
+  {% if semantic_layer.use_consumer_keys %}<span class="badge text-bg-success">Enabled</span>{% else %}<span class="badge text-bg-secondary">Disabled</span>{% endif %}
+  {% if can_review_consumer_keys %}
+    <a class="small" href="{% url 'architecture_control_consumer_keys' %}?source=semantic_catalog">Review provisioning <i class="bi bi-arrow-up-right"></i></a>
+  {% endif %}
+</div>
+{% endif %}
 {% for domain in domains %}
 <section class="card mb-3"><div class="card-header d-flex justify-content-between align-items-center actions-cell">
   <div><div class="small text-muted">Semantic Domain</div><strong>{{ domain.name }}</strong> {% if not domain.active %}<span class="badge text-bg-secondary">Retired</span>{% endif %}<div class="small text-muted">{{ domain.description }}</div></div>

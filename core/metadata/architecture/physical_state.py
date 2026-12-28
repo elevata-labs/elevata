@@ -285,7 +285,7 @@ def verify_external_raw_landing(*, target_dataset: Any, dialect: Any, exec_engin
   )
 
 
-def verify_reconciliation_structure(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> None:
+def verify_reconciliation_structure(*, target_dataset: Any, dialect: Any, exec_engine: Any, state_store=None) -> None:
   """Verify a managed relation's visible structure, not its data or SQL semantics.
 
   Views may expose inferred string widths and nullability rather than storage
@@ -299,11 +299,12 @@ def verify_reconciliation_structure(*, target_dataset: Any, dialect: Any, exec_e
   _verify_declared_relation(
     target_dataset=target_dataset, dialect=dialect, exec_engine=exec_engine,
     label=f"Managed relation {key}", is_view=materialization == "view",
+    state_store=state_store,
   )
 
 
 def _verify_declared_relation(*, target_dataset, dialect, exec_engine, label, is_view,
-                              pending_columns=None):
+                              pending_columns=None, state_store=None, expected_dataset_state=None):
   schema_name = target_dataset.target_schema.schema_name
   name = target_dataset.target_dataset_name
   if not schema_name or not name:
@@ -329,6 +330,18 @@ def _verify_declared_relation(*, target_dataset, dialect, exec_engine, label, is
     )
   actual = physical.get("actual_cols_by_norm_name") or {}
   desired = list(dialect.get_effective_target_columns(target_dataset))
+  if is_view and isinstance(target_dataset, TargetDataset) and target_dataset.target_schema.short_name == "serving":
+    from types import SimpleNamespace
+    from metadata.architecture.service import ArchitectureStateService
+    from metadata.architecture.consumer_key_serving import CONSUMER_KEY_ROLE
+    state = expected_dataset_state
+    if state is None:
+      service = ArchitectureStateService()
+      service.state_store = state_store
+      state = service.build_dataset_state(target_dataset)
+    desired.extend(SimpleNamespace(target_column_name=col.column_name, datatype=col.datatype,
+      nullable=col.nullable) for col in state.column_states
+      if col.is_system_managed and col.system_role == CONSUMER_KEY_ROLE)
   if not desired:
     raise PhysicalArchitectureDiscoveryError(f"{label}: no active target columns.")
   errors = []
@@ -389,7 +402,47 @@ def _verify_declared_relation(*, target_dataset, dialect, exec_engine, label, is
   return pending
 
 
-def probe_managed_view(*, target_dataset: Any, dialect: Any, exec_engine: Any) -> bool | None:
+
+def _is_consumer_key_alias(name):
+  import re
+  return bool(re.fullmatch(r"ck_[0-9a-f]{32}", str(name), re.IGNORECASE))
+
+
+def verify_applied_consumer_key_view(*, target_dataset, dialect, exec_engine, operational):
+  """Prevent ordinary view replacement from erasing unrecorded publications.
+
+  Inspect only generated field evidence, not the whole base field contract:
+  approved ordinary evolution of other fields remains possible. Missing
+  physical views may be recreated using the independently verified mapping.
+  """
+  from metadata.architecture.consumer_key_serving import CONSUMER_KEY_ROLE
+  if dialect.DIALECT_NAME != "duckdb":
+    return
+  physical = dialect.introspect_external_landing(
+    schema_name=target_dataset.target_schema.schema_name,
+    table_name=target_dataset.target_dataset_name, exec_engine=exec_engine)
+  if not isinstance(physical, dict) or not isinstance(physical.get("table_exists"), bool):
+    raise PhysicalArchitectureDiscoveryError("Serving projection existence could not be verified.")
+  if physical.get("table_exists") is False:
+    return
+  actual = physical.get("actual_cols_by_norm_name") or {}
+  expected = {col.column_name.casefold(): col.column_name for col in operational.column_states
+    if col.system_role == CONSUMER_KEY_ROLE}
+  declared = {col.column_name.casefold() for col in operational.column_states
+    if col.system_role != CONSUMER_KEY_ROLE}
+  observed = {str(name).casefold(): col for name, col in actual.items()
+    if _is_consumer_key_alias(name) and str(name).casefold() not in declared}
+  if set(observed) != set(expected) or any(
+      not dialect.external_landing_types_match(expected="BIGINT", actual=_raw_physical_datatype(col))
+      for col in observed.values()):
+    raise PhysicalArchitectureDiscoveryError(
+      f"{operational.dataset_key}: physical Consumer Key projection differs from applied Architecture State. "
+      "Controlled publication reconciliation is required before replacing the view.")
+  if expected and str(physical.get("physical_object_type") or "").lower() != "view":
+    raise PhysicalArchitectureDiscoveryError("Published Consumer Key fields require a managed view.")
+
+
+def probe_managed_view(*, target_dataset: Any, dialect: Any, exec_engine: Any, state_store=None) -> bool | None:
   """Return current physical availability for one managed virtual dataset."""
   schema = getattr(target_dataset, "target_schema", None)
   materialization = getattr(target_dataset, "effective_materialization_type", None)
@@ -410,6 +463,22 @@ def probe_managed_view(*, target_dataset: Any, dialect: Any, exec_engine: Any) -
     result = probe(schema_name=schema_name, view_name=view_name, exec_engine=exec_engine)
   except Exception:
     return None
+  if result is True and isinstance(target_dataset, TargetDataset) and schema.short_name == "serving":
+    from metadata.architecture.service import ArchitectureStateService
+    from metadata.architecture.consumer_key_serving import projection_signature
+    try:
+      service = ArchitectureStateService()
+      service.state_store = state_store
+      state = service.build_dataset_state(target_dataset)
+      if projection_signature(state):
+        _verify_declared_relation(target_dataset=target_dataset, dialect=dialect,
+          exec_engine=exec_engine, label=f"{schema_name}.{view_name}", is_view=True,
+          expected_dataset_state=state)
+      elif getattr(dialect, "DIALECT_NAME", None) == "duckdb":
+        verify_applied_consumer_key_view(target_dataset=target_dataset, dialect=dialect,
+          exec_engine=exec_engine, operational=state)
+    except (PhysicalArchitectureDiscoveryError, ValueError):
+      return False
   return result if result is True or result is False else None
 
 
@@ -428,8 +497,10 @@ def resolve_managed_view_availability(
     system = get_target_system(artifact_context.target_system_short)
     dialect = get_active_dialect(system.type)
     engine = dialect.get_execution_engine(system)
+    state_store = ArchitectureStateStore(context=artifact_context)
     return {
-      key: probe_managed_view(target_dataset=td, dialect=dialect, exec_engine=engine)
+      key: probe_managed_view(target_dataset=td, dialect=dialect, exec_engine=engine,
+        state_store=state_store)
       for key, td in targets.items()
     }
   except Exception:
@@ -662,6 +733,10 @@ def _discover_column_states(
   for actual_key in sorted(set(actual_cols_by_norm_name.keys()) - used_actual_keys):
     actual_col = actual_cols_by_norm_name[actual_key]
     actual_name = _actual_column_name(actual_col, fallback=actual_key)
+    if desired_dataset.schema_short_name == "serving" and _is_consumer_key_alias(actual_name):
+      raise PhysicalArchitectureDiscoveryError(
+        f"{desired_dataset.dataset_key}: an unrecorded Consumer Key field was found. "
+        "Recover the original applied Architecture State before loading.")
     discovered.append(ColumnState(
       column_name=actual_name,
       datatype=_raw_physical_datatype(actual_col),

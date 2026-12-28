@@ -25,9 +25,11 @@ from uuid import UUID
 
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 
 from metadata.models import SemanticModel, System
 from metadata.services.semantic_consumer_contract import build_semantic_consumer_contract
+from metadata.services.semantic_tmdl_consumer_keys import prepare_tmdl_consumer_keys
 from metadata.services.semantic_tmdl import (
   TMDLCompatibilityError, render_semantic_tmdl, semantic_tmdl_type_limitations,
 )
@@ -47,26 +49,34 @@ class Command(BaseCommand):
     parser.add_argument("--database")
     parser.add_argument("--catalog")
     parser.add_argument("--http-path")
+    parser.add_argument("--dsn", help="DuckDB ODBC DSN configured on the Power BI client (Preview).")
     parser.add_argument("--output", required=True, type=Path)
 
   def handle(self, *args, **options):
     try:
       model = SemanticModel.objects.get(logical_key=options["model_key"])
-      contract = build_semantic_consumer_contract(model)
       if options["target_system"]:
         system = System.objects.get(short_name=options["target_system"], active=True, is_target=True)
         binding = target_tmdl_binding(system)
-        overrides = {key: options[key] for key in ("server", "database", "catalog", "http_path") if options[key] is not None}
+        overrides = {key: options[key] for key in ("server", "database", "catalog", "http_path", "dsn") if options.get(key) is not None}
         if set(overrides) - {field.name for field in binding.fields}:
           raise TMDLCompatibilityError("Connection override is not supported by the selected target platform.")
         values = merge_binding_values(binding, target_binding_defaults(system, binding), overrides)
-        script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
+        with transaction.atomic():
+          contract = build_semantic_consumer_contract(model)
+          contract, consumer_key_evidence = prepare_tmdl_consumer_keys(contract, target=system)
+          script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
         if binding.preview:
-          self.stderr.write(self.style.WARNING("Fabric Warehouse binding: Preview; native import and refresh not verified."))
+          self.stderr.write(self.style.WARNING(getattr(binding, "preview_notice", "Preview; native import and refresh not verified.")))
       else:
-        if not options["server"] or not options["database"] or options["catalog"] or options["http_path"]:
+        if not options["server"] or not options["database"] or options["catalog"] or options["http_path"] or options.get("dsn"):
           raise TMDLCompatibilityError("Specify --target-system or explicit SQL Server --server and --database.")
-        script = render_semantic_tmdl(contract, server=options["server"], database=options["database"])
+        with transaction.atomic():
+          contract = build_semantic_consumer_contract(model)
+          contract, consumer_key_evidence = prepare_tmdl_consumer_keys(contract)
+          script = render_semantic_tmdl(contract, server=options["server"], database=options["database"])
+      if consumer_key_evidence:
+        self.stdout.write(self.style.NOTICE(f"Verified Consumer Key substitution: {consumer_key_evidence['relationship_count']} relationship(s)."))
       for limitation in semantic_tmdl_type_limitations(contract):
         self.stderr.write(self.style.WARNING(limitation))
       with options["output"].open("x", encoding="utf-8", newline="\n") as stream:

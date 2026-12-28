@@ -151,16 +151,115 @@ class SemanticTMDLTests(TestCase):
         field.update(datatype="DECIMAL", precision=precision, scale=scale)
         self.render()
 
-  def test_count_with_additional_fixed_decimal_field(self):
+  def test_unused_fixed_decimal_is_omitted_until_required_by_a_metric(self):
     self.contract["metrics"][0]["base_aggregation"] = "count"
     self.contract["datasets"][0]["fields"].append({
       "key": "turnover", "name": "Turnover", "datatype": "DECIMAL", "precision": 19, "scale": 4,
     })
     script = self.render()
+    self.assertNotIn("Turnover", script)
+    self.assertIn("COALESCE(COUNTROWS", script)
+    self.assertEqual(semantic_tmdl_type_limitations(self.contract), ())
+    metric = deepcopy(self.contract["metrics"][0])
+    metric.update(key="turnover_metric", name="Total Turnover", source_field="turnover", base_aggregation="sum")
+    self.contract["metrics"].append(metric)
+    script = self.render()
     self.assertIn("column 'Turnover'", script)
     self.assertIn('{"Turnover", Currency.Type}', script)
     self.assertIn("COALESCE(COUNTROWS", script)
     self.assertEqual(len(semantic_tmdl_type_limitations(self.contract)), 1)
+
+  def test_fact_scope_retains_only_dependencies_without_mutating_contract(self):
+    self.add_dimension()
+    fact = self.contract["datasets"][0]
+    fact["fields"].extend([
+      {"key": "grain_id", "name": "Fact Identity", "datatype": "BIGINT"},
+      {"key": "payload", "name": "Internal Payload", "datatype": "BINARY"},
+    ])
+    fact["grain"] = {"status": "confirmed", "components": ["grain_id"]}
+    before = deepcopy(self.contract)
+    script = self.render()
+    self.assertEqual(self.contract, before)
+    self.assertIn("column 'Quantity'\n\t\t\tdataType: int64\n\t\t\tisHidden", script)
+    self.assertIn("column 'Customer ID'\n\t\t\tdataType: int64\n\t\t\tisHidden", script)
+    self.assertIn('Table.SelectColumns(Fact, {"Quantity", "Customer ID"})', script)
+    self.assertNotIn("Fact Identity", script)
+    self.assertNotIn("Internal Payload", script)
+    self.assertEqual(semantic_tmdl_type_limitations(self.contract), ())
+
+  def test_dimension_scope_keeps_explicit_attributes_and_structural_fields(self):
+    self.add_dimension()
+    dataset = self.contract["datasets"][1]
+    dataset["fields"].extend([
+      {"key": "region", "name": "Region", "datatype": "STRING"},
+      {"key": "hierarchy", "name": "Group Name", "datatype": "STRING"},
+      {"key": "unused", "name": "Internal Payload", "datatype": "BINARY"},
+      {"key": "unselected", "name": "Unselected", "datatype": "STRING"},
+    ])
+    dimension = self.contract["dimensions"][0]
+    dimension["attributes"] = ["region"]
+    dimension["hierarchies"] = [{
+      "name": "Groups", "calendar_kind": "", "levels": [{
+        "name": "Group", "position": 1, "calendar_period": "",
+        "key_fields": ["hierarchy"], "label_field": None,
+      }],
+    }]
+    script = self.render()
+    self.assertIn('Table.SelectColumns(Fact, {"Customer ID", "Customer Name", "Region", "Group Name"})', script)
+    role_table = script.split("table 'Customer'", 1)[1]
+    self.assertIn("column 'Customer ID'\n\t\t\tdataType: int64\n\t\t\tisHidden", role_table)
+    self.assertIn("column 'Customer Name'\n\t\t\tdataType: string\n\t\t\tsummarizeBy", script)
+    self.assertIn("column: 'Group Name'", script)
+    self.assertNotIn("Internal Payload", script)
+    self.assertNotIn("Unselected", script)
+    self.assertEqual(semantic_tmdl_type_limitations(self.contract), ())
+    dimension["attributes"].append("customer_id")
+    role_table = self.render().split("table 'Customer'", 1)[1]
+    self.assertNotIn("column 'Customer ID'\n\t\t\tdataType: int64\n\t\t\tisHidden", role_table)
+    dimension["attributes"].append("unused")
+    with self.assertRaisesRegex(TMDLCompatibilityError, "unsupported datatype BINARY"):
+      self.render()
+    with self.assertRaisesRegex(TMDLCompatibilityError, "unsupported datatype BINARY"):
+      semantic_tmdl_type_limitations(self.contract)
+
+  def test_unselected_dimension_column_does_not_change_export(self):
+    self.add_dimension()
+    before = self.render()
+    self.contract["datasets"][1]["fields"].append({
+      "key": "new", "name": "New Field", "datatype": "STRING",
+    })
+    self.assertEqual(self.render(), before)
+    self.contract["dimensions"][0]["attributes"].append("new")
+    self.assertIn("column 'New Field'", self.render())
+
+  def test_empty_dimension_attribute_selection_keeps_only_declared_key(self):
+    self.add_dimension()
+    self.contract["dimensions"][0].update(attributes=[], label_field=None)
+    script = self.render()
+    self.assertIn('Table.SelectColumns(Fact, {"Customer ID"})', script)
+    self.assertNotIn("Customer Name", script)
+    self.assertIn("toColumn: 'Customer'.'Customer ID'", script)
+
+  def test_missing_explicit_dimension_field_fails_closed(self):
+    self.add_dimension()
+    for field in ("attributes", "label_field"):
+      contract = deepcopy(self.contract)
+      contract["dimensions"][0][field] = ["missing"] if field == "attributes" else "missing"
+      with self.subTest(field=field), self.assertRaisesRegex(TMDLCompatibilityError, "required semantic field"):
+        self.render(contract)
+
+  def test_constant_only_fact_uses_confirmed_grain_as_hidden_row_carrier(self):
+    metric = self.add_derived([self.node("root", "literal", literal="1")])
+    self.contract["metrics"] = [metric]
+    fact = self.contract["datasets"][0]
+    fact["grain"] = {"status": "confirmed", "components": ["qty"]}
+    script = self.render()
+    self.assertIn("measure 'Derived Quantity' = 1", script)
+    self.assertIn("column 'Quantity'\n\t\t\tdataType: int64\n\t\t\tisHidden", script)
+    fact["grain"]["status"] = "undefined"
+    with self.assertRaises(TMDLCompatibilityError):
+      self.render()
+
 
 
   def add_dimension(self):
