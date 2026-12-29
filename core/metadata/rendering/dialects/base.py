@@ -430,6 +430,10 @@ class SqlDialect(ABC):
       ("hash_key_unique", "consumer_key_unique", "consumer_key_positive"),
     )
 
+  def render_consumer_key_lookup_predicate(self, *, mapping_hash: str, source_hash: str) -> str:
+    """The dialect owns the equality semantics of published hash lookups."""
+    return f"{mapping_hash} = {source_hash}"
+
   def render_consumer_key_serving_projection(self, *, select_sql: str, bindings) -> str:
     """Append technical lookup fields outside the complete logical SELECT.
 
@@ -447,7 +451,9 @@ class SqlDialect(ABC):
       table = self.render_table_identifier(binding["mapping_schema"], binding["mapping_table"])
       field = q(binding["source_field"]["column_name"])
       projections.append(f"{mapping}.{q('consumer_key')} AS {q(binding['proposed_field'])}")
-      joins.append(f"LEFT JOIN {table} AS {mapping} ON {mapping}.{q('hash_key')} = {source}.{field}")
+      predicate = self.render_consumer_key_lookup_predicate(
+        mapping_hash=f"{mapping}.{q('hash_key')}", source_hash=f"{source}.{field}")
+      joins.append(f"LEFT JOIN {table} AS {mapping} ON {predicate}")
     base = select_sql.strip().removesuffix(";").rstrip()
     if not base:
       raise ValueError("Consumer Key projection requires a base SELECT.")

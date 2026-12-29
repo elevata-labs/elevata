@@ -181,7 +181,17 @@ The Semantic Catalog defines analytical meaning over Serving datasets. Models bi
 
 Semantic metadata is validated, reference-protected and included in architecture change evidence and portable release definitions. It is distinct from physical data transformation and does not itself execute consumer queries.
 
-The canonical consumer contract is available through a versioned, read-only session-authenticated API. TMDL export translates qualified models into native analytical artifacts. Power BI Import is the first reference consumer: SQL Server and Databricks SQL bindings have been verified with native import and refresh; Fabric Warehouse is Preview (automated tests, no verified native import or refresh). Other target bindings are not currently supported for TMDL. Canonical validity, consumer compatibility, physical data readiness and actual analytical results remain separate checks.
+The canonical consumer contract is available through a versioned, read-only session-authenticated API. TMDL export translates qualified models into native analytical artifacts. Instead of importing the complete Serving field inventory, it imports only the fields required by the declared Dimensions, Relationships, hierarchies and Metrics. This avoids transferring and storing unused fields in the analytical model.
+
+Technical fields required for evaluation may remain hidden in the report model; the complete Serving field inventory remains available through the canonical metadata API.
+
+Optional **Consumer Keys** provide compact, persistent BIGINT representatives of eligible SHA-256 identities without replacing the canonical warehouse keys. On DuckDB and SQL Server, Architecture Control supports verified allocation, automatic refresh of initialized mappings, controlled Serving publication and explicit retirement. Supported exports substitute the published integer fields automatically while preserving semantic field identities and Relationship definitions.
+
+Together, selective Import and integer relationships enable lean analytical models while protecting canonical identity. Representative Power BI development measurements and their boundaries are documented in the [Changelog](https://github.com/elevata-labs/elevata/blob/main/CHANGELOG.md).
+
+Power BI Import is the first reference consumer. SQL Server and Databricks SQL bindings have been verified with native import and refresh; DuckDB uses an ODBC/DSN Preview binding, also verified with Power BI Desktop import and refresh. Fabric Warehouse remains Preview (automated rendering tests; native import and refresh not yet verified). Consumer Key substitution is supported on SQL Server and DuckDB only. Other target bindings are not currently supported for TMDL.
+
+Canonical validity, consumer compatibility, physical data readiness and actual analytical results remain separate checks. See [Semantic Layer & Catalog](https://github.com/elevata-labs/elevata/blob/main/docs/semantic_layer.md).
 
 **Define once. Deploy across platforms. Consume natively.**
 
@@ -296,7 +306,8 @@ Three approval boundaries remain distinct:
 12. Finalize structured outcomes so recorded Architecture State advances only after successful execution  
 13. Audit execution through Run Plan evidence, Architecture Execution Records, load logs, snapshots, and target-side Promotion History  
 14. Define confirmed Fact Grain, Dimensions, Relationship Roles, hierarchies and Metrics over Serving datasets  
-15. Validate the Semantic Model, retrieve its canonical contract or export a supported native model, and verify physical readiness and analytical results in the consumer
+15. Optionally review, provision and publish integer Consumer Keys on a supported runtime target  
+16. Validate the Semantic Model, retrieve its canonical contract or export a supported native model, and verify physical readiness and analytical results in the consumer
 
 ---
 
@@ -317,7 +328,7 @@ Keeping source onboarding, ingestion modes, external landing contracts and feder
 Improving dialect capabilities, physical safety and reproducible execution across supported platforms.
 
 **5. Semantic Portability & Native Consumption**  
-Extending qualified consumer bindings, validating Fabric Warehouse natively, and exploring stable consumer-oriented key mappings without weakening canonical identity contracts.
+Extending qualified consumer bindings and native Consumer Key support beyond DuckDB and SQL Server, with Databricks SQL and Fabric Warehouse as the next planned platforms.
 
 ---
 

@@ -12,6 +12,83 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Keep a C
 
 ---
 
+## [4.2.0] - 2026-12-29
+
+**High-Performance Consumption.**
+
+**Full Identity. Lean Models. Native Performance.**
+
+This release separates the canonical warehouse identity from its qualified analytical representation. Optional, persistently assigned BIGINT Consumer Keys replace eligible 64-character hash representations in analytical models, and selective native model import avoids unused Serving fields.
+
+In an isolated SQL Server / Power BI Desktop benchmark with one million Dimension rows and ten million Fact rows, the integer-key model produced a 47.3% smaller PBIX file and a 24.5% shorter average refresh than the hash-key model. The canonical warehouse identity, business logic and semantic Relationships remain authoritative.
+
+### ✨ Added
+
+#### Consumer Key lifecycle
+
+- Global, portable **Use Consumer Keys** configuration, disabled by default; demand is derived from eligible Relationships of active Semantic Models. Generated SHA-256 identities remain canonical. Native integer and Calendar DATE keys remain unchanged.  
+- Durable, owner-bound mapping UUIDs shared by all eligible Relationships consuming the same Bizcore identity, with portable registration and Environment Promotion safeguards.  
+- Dedicated target-local `keymap` namespace with append-only hash-to-BIGINT mapping tables; reviewed physical allocation verifies target identity, native table contracts, comparison semantics and content evidence. Previously assigned values are never automatically reassigned or recycled.  
+- Native, verified Consumer Key lifecycle on **DuckDB and SQL Server**: explicit first initialization, subsequent allocation, automatic refresh of initialized mappings after successful Bizcore loads, and preservation of applied generated fields in ordinary Serving loads.  
+- Global Consumer Key Provisioning review accessible from Architecture Control and Semantic Catalog: demand, physical preflight, generated field mappings, relationship coverage, additive Serving publication and explicit retirement. Operations revalidate reviewed fingerprints and record Architecture Execution Records.  
+- Transactional native publication and retirement of affected managed views, protecting original fields, row multiplicities, mapping identities and applied bindings. Retirement removes only explicitly reviewed, no-longer-demanded fields; mapping values are retained for republication.  
+- Target-scoped durable allocation and publication evidence, pending-operation safeguards and fail-closed behavior on missing, inconsistent or uncertain evidence. Metadata promotion does not transport allocated integer values or warehouse objects.  
+- Unified `elevata_consumer_key` management command for read-only demand, physical and Serving previews, registration and reviewed allocation.
+
+#### Native semantic consumption
+
+- Verified automatic Consumer Key substitution in TMDL exports for SQL Server and DuckDB. Semantic field names and Relationship definitions remain stable while eligible physical source columns are replaced by the corresponding BIGINT fields.  
+- DuckDB Power BI Import binding (Preview) using an explicit client-configured ODBC DSN and a read-only native query. Import and refresh have been verified in development.  
+- Compatibility review distinguishes semantic validity, selected-target publication and coverage, endpoint configuration and data readiness. SQL Server endpoint overrides remain available; a differing or unverifiable client endpoint produces an explicit warning. Eligible requested substitution on an unsupported or unprovisioned target is blocked rather than silently reverting to hashes.
+
+### 🔄 Improved
+
+- **Selective TMDL field projection** across all supported native bindings, independently of Consumer Keys. Dimensions import explicitly declared attributes, labels, member keys and hierarchy fields; Facts import only Metric inputs and Relationship source keys (or confirmed Grain fields when required as a row carrier). Technical fields are hidden unless explicitly exposed where supported. Unused Serving fields are neither imported nor subjected to TMDL datatype checks. The canonical read-only metadata API retains the complete Serving field inventory.  
+- Set-oriented native SQL Server mapping and candidate coverage checks, exact binary hash comparisons and signed row-multiset checks for managed view transitions. Candidate inspection provides optional phase timings without changing its deterministic JSON fingerprint.  
+- Consumer Key controls provide explicit target context, review state, action feedback and execution-record navigation.  
+- Evergreen documentation distinguishes native support, verified Power BI import and Preview bindings.
+
+### 📈 Measured performance
+
+Selected development measurements from December 24, 2026. A synthetic SQL Server star with 1,000,000 Dimension rows and 10,000,000 Fact rows was imported into two independent Power BI Desktop models with equivalent attributes, Metrics and Relationship definitions. The comparison isolates SHA-256 text keys versus BIGINT Consumer Keys obtained through a virtual lookup; both models import the same field scope.
+
+| Measured operation | SHA-256 text | BIGINT | Reduction |
+| --- | ---: | ---: | ---: |
+| Saved PBIX file size (decimal MB) | 106.83 MB | 56.25 MB | 47.3% |
+| Initial import | 40.00 s | 35.34 s | 11.7% |
+| Average of three refreshes | 49.64 s | 37.46 s | 24.5% |
+
+The isolated native allocation of 1,000,000 mapping values took 5.22 s. Representative DAX control-query results matched in the two models.
+
+These measurements describe an isolated prototype benchmark, not a general production speed guarantee or the duration of the complete verified production lifecycle. PBIX size is saved file size, not measured VertiPaq memory. DAX query performance was not benchmarked. Selective field projection provides an additional model-dependent opportunity to reduce imported data; its incremental size or time effect was not separately measured here.
+
+### 🧪 Validation and platform coverage
+
+| Target | TMDL Import | Consumer Key lifecycle |
+| --- | --- | --- |
+| SQL Server | Native import and refresh verified | Native lifecycle and TMDL substitution verified |
+| DuckDB | ODBC/DSN Preview; import and refresh verified | Native lifecycle and TMDL substitution verified |
+| Databricks SQL | Native import and refresh verified, including selective field projection | Not supported |
+| Fabric Warehouse | Preview; automated rendering tests, native import and refresh not verified | Not supported |
+| Other targets | Not supported | Not supported |
+
+- Representative DuckDB and SQL Server end-to-end workflows exercised allocation, repeated verification, publication, ordinary loads, Power BI Import/refresh and controlled retirement. SQL Server additionally verified automatic allocation of a newly arriving source identity and successful refresh of an existing report after republication.  
+- The optimized Databricks export was practically verified with original hash keys and only the declared/required model fields.  
+- The complete regression suites passed throughout feature integration. Runtime coverage and analytical results remain target- and model-specific; the feature does not imply a universal query-performance guarantee.
+
+**Next planned platforms:** Databricks SQL and Fabric Warehouse for native Consumer Key support. Fabric native Import verification is also planned.
+
+### ⬆️ Upgrade from 4.1.0
+
+1. Finish active loads and scheduler finalizations; back up the metadata database, runtime configuration, applied Architecture States and relevant warehouse data. Preserve any existing mapping tables and target-bound Consumer Key evidence together.  
+2. Upgrade the authoring and promotion target runtimes consistently. Run `python core/manage.py check`, `python core/manage.py makemigrations --check --dry-run` and `python core/manage.py migrate --plan`. One new metadata migration creates the singleton Semantic Layer configuration (disabled by default) and Consumer Key Mapping definitions. Apply it with `python core/manage.py migrate`.  
+3. No blanket warehouse rebuild is required. Existing hash identities, metrics and declared relationships remain unchanged. Enable Consumer Keys only if wanted; review and provision them on a supported target before exporting models that request substitution. Selective TMDL projection applies even with Consumer Keys disabled.  
+4. Existing Power BI reports are not modified by the upgrade. Export a fresh model to use the new projection or opt into integer substitution. Do not retire published fields while any existing consumer depends on them.
+
+See [Semantic Layer & Catalog](docs/semantic_layer.md) for the complete lifecycle, adapter support, backup and recovery boundaries.
+
+---
+
 ## [4.1.0] - 2026-12-21
 
 **Native Performance. Driven by Architecture.**

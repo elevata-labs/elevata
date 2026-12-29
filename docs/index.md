@@ -117,7 +117,7 @@ This index gives you an overview of all major topics and how they fit together.
   Bizcore implements business rules and calculations as executable dataset metadata.
 
 - [Semantic Layer & Catalog](semantic_layer.md)  
-  Analytical Models, Dimensions, Relationships, Calendars, Metrics and evaluation contexts over Serving, including the canonical Consumer Contract, read-only API and qualified TMDL export.
+  Analytical Models, Dimensions, Relationships, Calendars, Metrics and evaluation contexts over Serving, including optional Consumer Keys, the canonical Consumer Contract, read-only API and selective native TMDL export.
 
 - [Semantic Evaluation Contract](semantic_evaluation_contract.md)  
   Required consumer interpretation of Metrics, contexts, missing values and supported aggregation combinations.

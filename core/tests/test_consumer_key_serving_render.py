@@ -115,8 +115,18 @@ def test_render_and_inspect_canonical_serving_selects_without_publication(wareho
   assert architecture["affected_dataset_count"] == 2
   assert len(architecture["column_changes"]) == 2
   assert all(action["strategy"] == "CREATE_OR_REPLACE_VIEW" for action in architecture["migration_actions"])
+  phases = {}
   inspected = serving_preview.inspect_duckdb_serving_candidates(preview=preview, candidates=candidates,
-    dialect=w.dialect, engine=w.engine, target_system_short="cktest", state_path=w.state_path)
+    dialect=w.dialect, engine=w.engine, target_system_short="cktest", state_path=w.state_path,
+    report_timing=phases.__setitem__)
+  assert {"Allocation preflight", "Inspection transaction and evidence recheck", "Relationship coverage",
+    "Architecture State baseline"} <= phases.keys()
+  assert sum(name.startswith("Candidate coverage: ") for name in phases) == 2
+  assert all(seconds >= 0 for seconds in phases.values())
+  if not with_gaps and not fail_publication:
+    untimed = serving_preview.inspect_duckdb_serving_candidates(preview=preview, candidates=candidates,
+      dialect=w.dialect, engine=w.engine, target_system_short="cktest", state_path=w.state_path)
+    assert untimed == inspected  # Wall-clock timings are not part of review evidence.
   assert inspected["coverage_status"] == ("gaps_detected" if with_gaps else "checked"), inspected
   fact_view = next(view for view in inspected["views"] if view["dataset_name"] == fact.target_dataset_name)
   assert fact_view["base_row_count"] == fact_view["candidate_row_count"] == 4
@@ -169,10 +179,10 @@ def test_render_and_inspect_canonical_serving_selects_without_publication(wareho
       return prepare_tmdl_consumer_keys(contract, target=target, profile_name=context.profile_name, state_path=w.state_path)
   with pytest.raises(TMDLCompatibilityError, match="publication is not currently verified"):
     export_contract()
-  with pytest.raises(TMDLCompatibilityError, match="modeled DuckDB target"):
+  with pytest.raises(TMDLCompatibilityError, match="modeled DuckDB or SQL Server target"):
     prepare_tmdl_consumer_keys(contract)
-  with pytest.raises(TMDLCompatibilityError, match="modeled DuckDB target"):
-    prepare_tmdl_consumer_keys(contract, target=SimpleNamespace(type="mssql"))
+  with pytest.raises(TMDLCompatibilityError, match="modeled DuckDB or SQL Server target"):
+    prepare_tmdl_consumer_keys(contract, target=SimpleNamespace(type="postgres"))
   if not with_gaps:
     w.sql(f"CREATE SCHEMA {q(preview['serving_schema'])}")
     for name, candidate in candidates.items():
@@ -239,7 +249,7 @@ def test_render_and_inspect_canonical_serving_selects_without_publication(wareho
     from metadata.architecture.physical_state import (
       verify_applied_consumer_key_view, PhysicalArchitectureDiscoveryError,
     )
-    from metadata.services.consumer_key_allocation import verify_duckdb_applied_consumer_keys
+    from metadata.services.consumer_key_allocation import verify_applied_consumer_keys
     from metadata.management.commands.elevata_load import _looks_like_cross_system_sql
     service = ArchitectureStateService(state_store=store)
     assert service.build_current_state().fingerprint == desired.fingerprint
@@ -274,7 +284,7 @@ def test_render_and_inspect_canonical_serving_selects_without_publication(wareho
     with pytest.raises(PhysicalArchitectureDiscoveryError, match="differs from applied"):
       verify_applied_consumer_key_view(target_dataset=fact, dialect=w.dialect, exec_engine=w.engine,
         operational=empty_operational)
-    assert verify_duckdb_applied_consumer_keys(dialect=w.dialect, engine=w.engine,
+    assert verify_applied_consumer_keys(dialect=w.dialect, engine=w.engine,
       target_system_short="cktest", mapping_keys=[w.mapping["mapping_key"]],
       state_path=w.state_path)["status"] == "no_changes"
     # Actually replace the existing managed view while disabled.
@@ -283,11 +293,11 @@ def test_render_and_inspect_canonical_serving_selects_without_publication(wareho
       operational=disabled_state)
     # Published views are still serving existing reports. Add a new native
     # identity and fact while disabled and refresh the owner without DDL.
-    from metadata.services.consumer_key_allocation import refresh_duckdb_consumer_keys_for_owner
+    from metadata.services.consumer_key_allocation import refresh_consumer_keys_for_owner
     architecture_before_refresh = store.state_file_path().read_bytes()
     w.sql(f"INSERT INTO {w.owner_sql} VALUES (?)", ("a" * 64,))
     w.sql(f"INSERT INTO {physical_source} VALUES (?, ?)", ("a" * 64, 17))
-    refresh = refresh_duckdb_consumer_keys_for_owner(dialect=w.dialect, engine=w.engine,
+    refresh = refresh_consumer_keys_for_owner(dialect=w.dialect, engine=w.engine,
       target_system_short="cktest", owner_dataset_id=owner.target_dataset_id,
       state_path=w.state_path, architecture_state_store=store)
     assert refresh["status"] == "applied", refresh
@@ -381,7 +391,8 @@ def test_architecture_projection_is_idempotent_and_removes_only_generated_fields
   assert all(action["strategy"] == "CREATE_OR_REPLACE_VIEW" for action in retirement["migration_actions"])
 
 
-def test_relationship_probe_reuses_physical_pair_and_leaves_calendar_unchanged(monkeypatch):
+@pytest.mark.parametrize("fact_rows, expected_status", [(3, "checked"), (4, "incomplete")])
+def test_relationship_probe_reuses_physical_pair_and_leaves_calendar_unchanged(monkeypatch, fact_rows, expected_status):
   from unittest.mock import Mock
 
   fact = {"source_field": {"dataset_name": "Sales", "column_name": "hash"}, "proposed_field": "ck_fact"}
@@ -394,15 +405,18 @@ def test_relationship_probe_reuses_physical_pair_and_leaves_calendar_unchanged(m
     {**shared, "model_name": "Other Report", "relationship_name": "Ship-to"},
     calendar,
   ]}
-  probe = Mock(return_value={"fact_rows": 3, "original_hash_orphan_rows": 0, "missing_mapping_rows": 0,
+  probe = Mock(return_value={"fact_rows": fact_rows, "original_hash_orphan_rows": 0, "missing_mapping_rows": 0,
     "consumer_key_orphan_rows": 0, "changed_membership_rows": 0, "different_member_rows": 0})
   monkeypatch.setattr(serving_preview, "_inspect_candidate_relationship", probe)
   rows, issues, status = serving_preview._inspect_candidate_relationships(
     conn=Mock(), dialect=Mock(), preview=preview, candidates={"Sales": {}, "Customer": {}},
-    inspected_views=[{"dataset_name": name, "inspection_status": "checked"} for name in ("Sales", "Customer")])
+    inspected_views=[{"dataset_name": name, "inspection_status": "checked", "candidate_row_count": 3}
+      for name in ("Sales", "Customer")])
   probe.assert_called_once()
-  assert status == "checked" and not issues
-  assert rows[0]["reference_status"] == rows[1]["reference_status"] == "checked"
+  assert status == expected_status
+  assert rows[0]["reference_status"] == rows[1]["reference_status"] == expected_status
+  assert [issue["code"] for issue in issues] == (
+    ["relationship_fact_row_count_changed"] * 2 if fact_rows != 3 else [])
   assert rows[2] == calendar
 
 

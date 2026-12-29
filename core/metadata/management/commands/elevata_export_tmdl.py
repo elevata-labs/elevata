@@ -64,7 +64,7 @@ class Command(BaseCommand):
         values = merge_binding_values(binding, target_binding_defaults(system, binding), overrides)
         with transaction.atomic():
           contract = build_semantic_consumer_contract(model)
-          contract, consumer_key_evidence = prepare_tmdl_consumer_keys(contract, target=system)
+          contract, consumer_key_evidence = prepare_tmdl_consumer_keys(contract, target=system, binding_values=values)
           script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
         if binding.preview:
           self.stderr.write(self.style.WARNING(getattr(binding, "preview_notice", "Preview; native import and refresh not verified.")))
@@ -76,7 +76,11 @@ class Command(BaseCommand):
           contract, consumer_key_evidence = prepare_tmdl_consumer_keys(contract)
           script = render_semantic_tmdl(contract, server=options["server"], database=options["database"])
       if consumer_key_evidence:
-        self.stdout.write(self.style.NOTICE(f"Verified Consumer Key substitution: {consumer_key_evidence['relationship_count']} relationship(s)."))
+        self.stdout.write(self.style.NOTICE(f"Verified Consumer Key substitution on the selected runtime target: {consumer_key_evidence['relationship_count']} relationship(s)."))
+        if consumer_key_evidence.get("client_endpoint_override"):
+          self.stderr.write(self.style.WARNING(
+            "The Power BI endpoint differs from the resolved runtime connection or could not be matched to it. "
+            "Confirm that it reaches the same warehouse before importing or refreshing the model."))
       for limitation in semantic_tmdl_type_limitations(contract):
         self.stderr.write(self.style.WARNING(limitation))
       with options["output"].open("x", encoding="utf-8", newline="\n") as stream:

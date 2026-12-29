@@ -416,11 +416,16 @@ def verify_applied_consumer_key_view(*, target_dataset, dialect, exec_engine, op
   physical views may be recreated using the independently verified mapping.
   """
   from metadata.architecture.consumer_key_serving import CONSUMER_KEY_ROLE
-  if dialect.DIALECT_NAME != "duckdb":
+  if dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
     return
-  physical = dialect.introspect_external_landing(
-    schema_name=target_dataset.target_schema.schema_name,
-    table_name=target_dataset.target_dataset_name, exec_engine=exec_engine)
+  mssql = dialect.DIALECT_NAME == "mssql"
+  introspect = dialect.introspect_consumer_key_view if mssql else dialect.introspect_external_landing
+  try:
+    physical = introspect(schema_name=target_dataset.target_schema.schema_name,
+      table_name=target_dataset.target_dataset_name, exec_engine=exec_engine)
+  except Exception as exc:
+    raise PhysicalArchitectureDiscoveryError(
+      f"Serving projection catalog evidence could not be verified ({type(exc).__name__}).") from None
   if not isinstance(physical, dict) or not isinstance(physical.get("table_exists"), bool):
     raise PhysicalArchitectureDiscoveryError("Serving projection existence could not be verified.")
   if physical.get("table_exists") is False:
@@ -434,7 +439,9 @@ def verify_applied_consumer_key_view(*, target_dataset, dialect, exec_engine, op
     if _is_consumer_key_alias(name) and str(name).casefold() not in declared}
   if set(observed) != set(expected) or any(
       not dialect.external_landing_types_match(expected="BIGINT", actual=_raw_physical_datatype(col))
-      for col in observed.values()):
+      or (mssql and (col.get("name") != expected.get(alias) or col.get("nullable") is not True
+        or col.get("native_type") is not True))
+      for alias, col in observed.items()):
     raise PhysicalArchitectureDiscoveryError(
       f"{operational.dataset_key}: physical Consumer Key projection differs from applied Architecture State. "
       "Controlled publication reconciliation is required before replacing the view.")
@@ -474,7 +481,8 @@ def probe_managed_view(*, target_dataset: Any, dialect: Any, exec_engine: Any, s
         _verify_declared_relation(target_dataset=target_dataset, dialect=dialect,
           exec_engine=exec_engine, label=f"{schema_name}.{view_name}", is_view=True,
           expected_dataset_state=state)
-      elif getattr(dialect, "DIALECT_NAME", None) == "duckdb":
+      if getattr(dialect, "DIALECT_NAME", None) == "mssql" or (
+          getattr(dialect, "DIALECT_NAME", None) == "duckdb" and not projection_signature(state)):
         verify_applied_consumer_key_view(target_dataset=target_dataset, dialect=dialect,
           exec_engine=exec_engine, operational=state)
     except (PhysicalArchitectureDiscoveryError, ValueError):

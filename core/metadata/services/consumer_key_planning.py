@@ -42,6 +42,22 @@ from metadata.services.semantic_relationships import validate_semantic_relations
 PLAN_VERSION = 2
 
 
+def review_applied_identity_contracts(plan, *, current, recorded):
+  """Require loaded owner and proven hash-origin contracts to be applied."""
+  keys = sorted({f"{ref.layer}.{ref.dataset_name}" for mapping in plan.mappings
+    for ref in (mapping.owner, mapping.hash_origin)})
+  evidence, issues = [], []
+  for key in keys:
+    wanted = current.datasets_by_key.get(key)
+    applied = recorded.datasets_by_key.get(key) if recorded is not None else None
+    if wanted is None or applied is None or wanted.fingerprint != applied.fingerprint:
+      issues.append({"code": "owner_contract_not_applied",
+        "reason": f"{key}: the current identity contract is not recorded as applied. Complete its ordinary controlled load first."})
+    else:
+      evidence.append({"dataset": key, "fingerprint": wanted.fingerprint})
+  return evidence, issues
+
+
 @dataclass(frozen=True)
 class FieldReference:
   dataset_key: str

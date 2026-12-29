@@ -130,10 +130,15 @@ def test_disabled_and_non_authoring_never_inspect_warehouse(provisioning):
   assert not ConsumerKeyMapping.objects.exists()
 
 
-def test_disabled_retirement_action_requires_review_and_records_exact_fields(provisioning, graph, monkeypatch):
+@pytest.mark.parametrize("target_type", ["duckdb", "mssql"])
+def test_disabled_retirement_action_requires_review_and_records_exact_fields(provisioning, graph, monkeypatch, target_type):
   from unittest.mock import Mock
   from metadata.services import consumer_key_provisioning as service_module
   p = provisioning
+  if target_type == "mssql":
+    p.service.target.type = target_type
+    p.service.dialect = Mock(DIALECT_NAME=target_type)
+    p.service.engine = Mock()
   register_current()
   _, _, serving, _, fact, _, _, _ = graph
   for td in (serving.target_dataset, fact):
@@ -161,6 +166,37 @@ def test_disabled_retirement_action_requires_review_and_records_exact_fields(pro
   record = p.service.confirm(phase="retire", expected_fingerprint=review["fingerprint"], actor="tester")
   execute_native.assert_called_once()
   assert execute_native.call_args.kwargs["expected_fingerprint"] == "retirement-review"
+  assert execute_native.call_args.kwargs["dialect"] is p.service.dialect
+  assert review_native.call_args.kwargs["dialect"] is p.service.dialect
   assert record.status == "success" and record.command_name == "consumer_key_retire"
   assert record.execution_outcomes[0]["retired_fields"] == ["ck_test"]
   assert p.service.record_store.load_payload(record.execution_id)["status"] == "success"
+
+
+def test_mssql_provisioning_dispatches_native_review_and_confirm(provisioning, monkeypatch):
+  from unittest.mock import Mock
+  from metadata.services import consumer_key_provisioning as service_module
+  p = provisioning
+  register_current()
+  p.service.state_store.save(ArchitectureStateService().build_declared_state())
+  p.service.target.type = "mssql"
+  p.service.dialect = Mock(DIALECT_NAME="mssql")
+  p.service.engine = Mock()
+  allocate = Mock(return_value={"status": "no_changes", "issues": []})
+  view = {"schema_name": "serving", "dataset_name": "Customer", "generated_field_count": 1}
+  publication_review = Mock(return_value={"status": "ready", "fingerprint": "review", "views": [view]})
+  publish = Mock(return_value={"status": "published", "fingerprint": "published", "views": [view]})
+  retirement = Mock()
+  monkeypatch.setattr(service_module, "allocate_mssql_consumer_keys", allocate)
+  monkeypatch.setattr(service_module, "review_consumer_key_serving_publication", publication_review)
+  monkeypatch.setattr(service_module, "publish_consumer_key_serving", publish)
+  monkeypatch.setattr(p.service, "_retirement_review", retirement)
+  review = p.service.review()
+  assert review["status"] == "no_changes" and review["serving_publication"]["status"] == "ready"
+  assert review["serving_retirement"] is None
+  assert allocate.call_args.kwargs["initialize"] is True
+  record = p.service.confirm(phase="publish", expected_fingerprint=review["fingerprint"], actor="tester")
+  assert record.status == "success"
+  assert publish.call_args.kwargs["expected_fingerprint"] == "review"
+  assert publish.call_args.kwargs["dialect"] is p.service.dialect
+  retirement.assert_not_called()

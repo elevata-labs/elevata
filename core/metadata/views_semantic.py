@@ -517,7 +517,7 @@ def semantic_model_export_tmdl(request, pk):
       with transaction.atomic():
         contract = build_semantic_consumer_contract(model)
         contract, consumer_key_evidence = prepare_tmdl_consumer_keys(
-          contract, target=target, profile_name=profile_name)
+          contract, target=target, binding_values=values, profile_name=profile_name)
         script = render_semantic_tmdl(contract, binding=binding, binding_values=values)
         limitations = semantic_tmdl_type_limitations(contract)
       evidence = json.dumps([profile_name, target.short_name, target.type, script, limitations, consumer_key_evidence], ensure_ascii=False)

@@ -111,6 +111,8 @@ def test_mapping_contract_renders_across_registered_dialects(dialect_name):
   if dialect_name == "mssql":
     assert "PRIMARY KEY NONCLUSTERED" in mapping["table_creation_ddl"]
     assert "UNIQUE CLUSTERED" in mapping["table_creation_ddl"]
+    assert "COLLATE Latin1_General_100_BIN2" in mapping["table_creation_ddl"]
+    assert mapping["table_creation_ddl"].startswith("CREATE TABLE ")
   if dialect_name == "bigquery":
     assert mapping["physical_columns"][1]["type"] == "INT64"
 

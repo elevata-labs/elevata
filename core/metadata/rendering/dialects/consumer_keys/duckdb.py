@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 
-from metadata.services.consumer_key_physical import MAX_CONSUMER_KEY
+from .base import NativeConsumerKeyAllocator, NativeConsumerKeyAllocationError
 
 
 # Chunk exact, deterministic SHA-256 proofs on the backend; never transfer
@@ -33,16 +33,18 @@ _DIGEST_CHUNK = 8192
 _HEX_PATTERN = "[0-9A-Fa-f]{64}"
 
 
-class DuckDBConsumerKeyAllocationError(ValueError):
+class DuckDBConsumerKeyAllocationError(NativeConsumerKeyAllocationError):
   """Physical precondition or allocation invariant failed."""
 
 
-class DuckDBConsumerKeyAllocator:
+class DuckDBConsumerKeyAllocator(NativeConsumerKeyAllocator):
   """DuckDB-owned SQL. Caller holds the transaction and runtime state lock.
 
   No MERGE, UPDATE, DELETE, TRUNCATE or automatic recovery of persisted
   mappings is performed. The source is always the qualified Bizcore owner.
   """
+
+  error_class = DuckDBConsumerKeyAllocationError
 
   def __init__(self, dialect, connection):
     self.dialect = dialect
@@ -193,68 +195,22 @@ class DuckDBConsumerKeyAllocator:
     """, params)
     return {"new_hash_count": int(total), "new_hash_fingerprint": str(digest)}
 
-  def preview_mapping(self, mapping, *, recorded, allow_initialize):
-    exists = self.mapping_exists(mapping)
-    if recorded is None and exists:
-      raise DuckDBConsumerKeyAllocationError("An existing mapping has no matching allocation evidence. Do not initialize or adopt it automatically.")
-    if recorded is not None and not exists:
-      raise DuckDBConsumerKeyAllocationError("A previously allocated mapping is missing. Recover the original mapping; do not reallocate.")
-    if recorded is None and not allow_initialize:
-      raise DuckDBConsumerKeyAllocationError("The new mapping requires explicit first-initialization authorization.")
-    if recorded is not None:
-      self.validate_mapping_shape(mapping)
-      previous = self.mapping_evidence(mapping)
-      if previous != recorded["evidence"]:
-        raise DuckDBConsumerKeyAllocationError("The mapping content differs from its last recorded allocation evidence. Recovery is required.")
-    else:
-      previous = {"row_count": 0, "max_consumer_key": "0", "content_fingerprint": self._one("SELECT sha256('')")[0]}
-    source_count = self.validate_owner(mapping)
-    new = self._hash_set_evidence(self._candidates_sql(mapping, table_exists=exists))
-    if new["new_hash_count"] > MAX_CONSUMER_KEY - int(previous["max_consumer_key"]):
-      raise DuckDBConsumerKeyAllocationError("Allocating the new hashes would overflow BIGINT Consumer Keys.")
-    return {
-      "mapping_key": mapping["mapping_key"],
-      "logical_name": mapping["logical_name"],
-      "owner": mapping["owner"]["dataset_name"],
-      "action": "initialize" if not exists else "append" if new["new_hash_count"] else "unchanged",
-      "source_row_count": source_count,
-      "before": previous,
-      **new,
-    }
+  def empty_mapping_evidence(self):
+    return {"row_count": 0, "max_consumer_key": "0", "content_fingerprint": self._one("SELECT sha256('')")[0]}
 
-  def apply_mapping(self, mapping, operation, *, schema_creation_ddl):
-    """Apply exactly one reviewed operation inside the caller-owned transaction."""
-    previous = operation["before"]
-    old_max = int(previous["max_consumer_key"])
-    if operation["action"] == "initialize":
-      if self.mapping_exists(mapping):
-        raise DuckDBConsumerKeyAllocationError("A new mapping name became occupied during initialization.")
-      self.conn.execute(schema_creation_ddl)
-      self.conn.execute(mapping["table_creation_ddl"])
-      self.validate_mapping_shape(mapping)
-      if self.mapping_evidence(mapping) != previous:
-        raise DuckDBConsumerKeyAllocationError("The newly initialized mapping is not empty.")
-    if operation["action"] == "unchanged":
-      return previous
+  def create_mapping(self, mapping, *, schema_creation_ddl):
+    self.conn.execute(schema_creation_ddl)
+    self.conn.execute(mapping["table_creation_ddl"])
+
+  def append_missing(self, mapping, *, old_max):
     table = self._table(mapping["schema_name"], mapping["table_name"])
     source = self._candidates_sql(mapping, table_exists=True)
-    if operation["new_hash_count"]:
-      self.conn.execute(f"""
-        INSERT INTO {table} (hash_key, consumer_key)
-        SELECT hash_key, CAST(? + row_number() OVER (ORDER BY hash_key) AS BIGINT)
-        FROM ({source}) AS new_hashes
-      """, [old_max])
-    self.validate_mapping_shape(mapping)
-    after = self.mapping_evidence(mapping)
-    if (after["row_count"] != previous["row_count"] + operation["new_hash_count"]
-        or int(after["max_consumer_key"]) != old_max + operation["new_hash_count"]):
-      raise DuckDBConsumerKeyAllocationError("The allocated row count or high-water value differs from the reviewed plan.")
-    if old_max and self.mapping_evidence(mapping, through_key=old_max) != previous:
-      raise DuckDBConsumerKeyAllocationError("A previously allocated mapping row changed during allocation.")
-    appended = self._hash_set_evidence(f"SELECT hash_key FROM {table} WHERE consumer_key > ?", (old_max,))
-    if appended != {key: operation[key] for key in ("new_hash_count", "new_hash_fingerprint")}:
-      raise DuckDBConsumerKeyAllocationError("The appended hashes differ from the reviewed allocation set.")
-    remaining = self._hash_set_evidence(self._candidates_sql(mapping, table_exists=True))
-    if remaining["new_hash_count"]:
-      raise DuckDBConsumerKeyAllocationError("The mapping does not cover the current Bizcore identity.")
-    return after
+    self.conn.execute(f"""
+      INSERT INTO {table} (hash_key, consumer_key)
+      SELECT hash_key, CAST(? + row_number() OVER (ORDER BY hash_key) AS BIGINT)
+      FROM ({source}) AS new_hashes
+    """, [old_max])
+
+  def appended_hash_evidence(self, mapping, *, old_max):
+    table = self._table(mapping["schema_name"], mapping["table_name"])
+    return self._hash_set_evidence(f"SELECT hash_key FROM {table} WHERE consumer_key > ?", (old_max,))

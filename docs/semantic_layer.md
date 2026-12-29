@@ -173,9 +173,13 @@ python core/manage.py elevata_consumer_key physical-plan --dialect duckdb --outp
 
 Omit `--dialect` for the active profile and `--output` to print the JSON. The output is fingerprinted and marked `preview_only` and `execution_ready: false`. Disabled, unused, blocked and not-yet-registered demand yields no schema or table DDL. Retained but undemanded mappings are excluded from a creation preview.
 
-DuckDB, PostgreSQL and SQL Server previews include primary, unique and positive-value constraints. SQL Server uses a nonclustered hash PK and clustered unique Consumer Key layout, with native logical type rendering. Other dialects preview the structural table DDL without claiming native enforcement of uniqueness or range.
+DuckDB, PostgreSQL and SQL Server previews include primary, unique and positive-value constraints. SQL Server uses a nonclustered hash PK with binary collation and a clustered unique Consumer Key index. Other dialects preview structural table DDL without claiming native enforcement of uniqueness or range.
 
-Native physical allocation, Serving publication and retirement are currently supported on DuckDB. DDL previews for other platforms do not imply execution support. Each target requires native validation, comparison semantics, namespace ownership, safe append-only allocation and appropriate recovery and concurrency safeguards.
+The native Consumer Key lifecycle is supported on DuckDB and SQL Server. Integrated provisioning includes registration, reviewed allocation, automatic refresh of initialized mappings, controlled additive Serving publication and controlled retirement. Regular Serving loads preserve applied Consumer Key fields.
+
+Consumer Key substitution in semantic exports is supported on both platforms. Platform-specific practical verification is described in the respective lifecycle sections.
+
+DDL previews for other platforms do not imply execution support. Each target requires native validation, comparison semantics, namespace ownership, safe append-only allocation and appropriate recovery and concurrency safeguards.
 
 ### 🧩 6.4 Consumer Key Provisioning in Architecture Control
 
@@ -193,15 +197,15 @@ Physical provisioning requires the current Bizcore identity and hash-origin data
 
 Each confirmed action rechecks the reviewed fingerprint and records a target-scoped Architecture Execution Record with its actor and review/result fingerprints. Blocked or unsupported reviews cannot be confirmed. Existing assigned keys are preserved and unrelated data models are not rebuilt.
 
-Controlled provisioning currently requires the authoring runtime and an active DuckDB target. Registration requires Semantic Layer change permission; review and provisioning require TargetDataset change permission. The review also remains reachable for retirement of previously published fields when the configuration is disabled.
+Controlled provisioning requires the authoring runtime and an active DuckDB or SQL Server target. Registration requires Semantic Layer change permission; review and provisioning require TargetDataset change permission. The review also remains reachable for retirement of previously published fields when the configuration is disabled.
 
-### 🧩 6.5 Controlled DuckDB Consumer Key allocation
+### 🧩 6.5 Controlled Consumer Key allocation
 
 Physical allocation operates on registered demand and the declared Bizcore identities. It does not rewrite Serving objects, Fact relationships or semantic exports.
 
 The read-only preflight verifies the physical key contract, owner identity values, existing mappings and target-bound runtime evidence. A genuinely new mapping requires explicit first-init authorization. Allocation appends missing distinct hashes in deterministic hash order, starting at one or after the greatest previously assigned key. Existing assignments are unchanged, including entries whose source members have disappeared.
 
-The Provisioning page is the regular control boundary. The following local management command is available for diagnostics and reviewed allocation (PowerShell):
+The Provisioning page is the regular control boundary on DuckDB and SQL Server. The following local management command is available for diagnostics and reviewed allocation (PowerShell):
 
 ```powershell
 cd core
@@ -211,11 +215,19 @@ python manage.py elevata_consumer_key allocate --initialize --execute --expected
 python manage.py elevata_consumer_key allocate --output ../keymap_allocation_repeat_plan.json
 ```
 
-Run from the same working directory as the normal elevata runtime if the connection string contains a relative DuckDB file path (typically `core`). Execute only after reviewing a `ready` preflight; resolve any `blocked` issues first.
+The command uses the selected active target. Use `--target-system` to select it explicitly. Run from the same working directory as the normal elevata runtime if the connection string contains a relative DuckDB file path (typically `core`).
+
+Execute only after reviewing a `ready` preflight; resolve any `blocked` issues first. The command allocates registered mappings against existing, materialized Bizcore owners; it is not authorization to provision Serving fields.
 
 Subsequent allocations follow the same review and execution process, without `--initialize` for already initialized mappings. A repeat without new identities should report `no_changes`.
 
-**Allocation evidence and recovery.** The execution fingerprint binds the reviewed demand, target, existing mappings and candidate set. All writes for that allocation occur in one native DuckDB transaction. Complete key-set and content-fingerprint checks protect existing assignments, not just row counts or the maximum key.
+**Allocation evidence and recovery.** The execution fingerprint binds the reviewed demand, target, existing mappings and candidate set. All writes for an allocation occur in one native transaction. Complete key-set and content-fingerprint checks protect existing assignments, not just row counts or the maximum key.
+
+On SQL Server, allocation requires native ordered `STRING_AGG` support (SQL Server 2017 or later, database compatibility level 110 or higher). The runtime verifies the exact hexadecimal domain, binary comparison semantics, physical index and constraint contract, and connected server/database identity. Its evidence records a dialect-specific digest version.
+
+A database-scoped, transaction-owned application lock coordinates Consumer Key writers. Held native table locks protect the inspected owner and mapping rows during the transaction. Concurrent conflicting operations may wait or stop rather than commit an unverified allocation.
+
+Native allocation and repeat preflight have been practically verified on DuckDB and SQL Server against materialized Bizcore identities.
 
 The separate, target-scoped `consumer_key_allocation_state.json` artifact in the architecture state directory records the mapping evidence and an in-flight allocation marker. Preserve it together with the mapping tables across backups, restores and rebuilds.
 
@@ -241,13 +253,21 @@ python manage.py elevata_consumer_key serving-plan --render --output ../consumer
 python manage.py elevata_consumer_key serving-plan --render --inspect --output ../consumer_key_serving_candidate_inspection.json
 ```
 
-Without flags, `serving-plan` evaluates metadata only. `--inspect` verifies allocation evidence and inspects existing Serving objects for null, unmapped, duplicate and distinct identity values. `--render` alone renders prospective view definitions without opening the warehouse.
+Without flags, `serving-plan` evaluates metadata only. On DuckDB, `--inspect` verifies allocation evidence and inspects existing Serving objects for null, unmapped, duplicate and distinct identity values.
+
+On DuckDB and SQL Server, `--render` alone renders prospective view definitions without opening the warehouse; `--render --inspect` inspects the prospective projection and its relationship coverage.
+
+For performance diagnostics, add `--timings` to `--render --inspect`. Phase durations are written to the diagnostic console (stderr), separately from the JSON report and its deterministic fingerprint.
 
 With both flags, the diagnostic uses the selected target's applied baseline and inspects the generated candidate SELECTs against applied upstream objects. It compares the original projected schema and row counts, checks generated BIGINT fields and measures null, unmapped and distinct values. SQL containing a resolved runtime pepper is withheld from the artifact; native queries remain internal. Runtime-dependent placeholders cannot be invented for inspection.
 
+On SQL Server, the result-set contract includes native type arguments, nullability and collation. The lookup uses binary hash comparison with an exact-length guard. Inspection also checks valid hexadecimal values and verifies that native and binary comparison semantics do not collapse distinct identities. All checks use native scalar counts and mapping evidence; no warehouse rows are transferred for comparison.
+
 **Relationship coverage.** The candidate inspection compares original-hash and prospective Consumer Key membership for each planned semantic Relationship. Reused physical field pairs are inspected once. Calendar and other unchanged Relationships are not substituted or inspected by this diagnostic.
 
-The coverage checks distinguish missing mappings from mapped but absent current Dimension members, detect duplicate or null Dimension identities and detect changed relationship membership or a match to a different member. An existing orphan is reported rather than silently repaired.
+The coverage checks distinguish missing mappings from mapped but absent current Dimension members, detect duplicate or null Dimension identities and detect changed relationship membership or a match to a different member. They also verify that the relationship probe accounts for the complete candidate Fact row count.
+
+An existing orphan is reported rather than silently repaired.
 
 **Architecture State preflight.** The prospective state represents generated fields as system-managed, nullable Consumer Key column contracts; no editable TargetColumn metadata is created. The ordinary Architecture Diff and Migration Planner must produce only the eligible managed view replacement actions. Missing or stale recorded declared dataset contracts block the review.
 
@@ -257,9 +277,21 @@ The diagnostic output includes `relationship_coverage_status`, `architecture_pre
 
 The diagnostic creates no view, changes no mapping values and does not advance recorded Architecture State. Its verification is not a deployment approval or a guarantee against concurrent data and metadata changes. The controlled publication additionally verifies the actual applied view contracts before permitting native DDL.
 
+Native candidate inspection has been practically verified on DuckDB and SQL Server.
+
 ### 🧩 6.8 Controlled additive Serving publication
 
-After all demanded mappings are verified, Consumer Key Provisioning offers a separate **Serving publication** review. A managed view must already exist, match its recorded declared dataset contract and agree with the canonical currently applied SELECT (including existing Consumer Keys) in native schema and observed row multiset. The complete candidate relationship coverage must pass.
+After all demanded mappings are verified, Consumer Key Provisioning on DuckDB and SQL Server offers a separate **Serving publication** review. A managed view must already exist, match its recorded declared dataset contract and agree with the canonical currently applied SELECT (including existing Consumer Keys) in native schema and observed row multiset. The complete candidate relationship coverage must pass.
+
+On DuckDB and SQL Server, the same read-only publication review is available through the management command:
+
+```powershell
+python manage.py elevata_consumer_key serving-plan --publication-review --output ../consumer_key_publication_review.json
+```
+
+The SQL Server review revalidates mapping evidence on the bound target and compares the existing view's native result-set contract and complete row multiset. It uses signed row multiplicities rather than distinct-only set differences, including exact byte values and lengths for character and binary fields. Unsupported comparison types or unavailable evidence block the review. The SQL Server catalog must identify an ordinary managed view with readable definition evidence and compatible creation options. Indexed views, schema-bound views, views with triggers and views with special options such as a check option are not eligible.
+
+The read-only review does not authorize view replacement. Execution requires explicit confirmation of the reviewed fingerprint.
 
 The review distinguishes three field counts:
 
@@ -271,7 +303,9 @@ An unchanged applied projection is reviewed as **Published · Verified**. New Re
 
 For additional demand, the candidate preserves the exact order and identities of previously applied generated fields, then appends missing fields. Previously published but currently undemanded fields in an affected view are retained and their mappings verified. Views entirely outside current demand are left untouched.
 
-**Publish Consumer Keys to Serving** confirms the reviewed fingerprint and active target. Only views requiring additions are replaced, together in one native DuckDB transaction, after repeating the physical and coverage checks. Original fields, rows, SHA-256 identities, assigned key values and unchanged Calendar Relationships are preserved.
+**Publish Consumer Keys to Serving** confirms the reviewed fingerprint and active target. Only views requiring additions are replaced, together in one native warehouse transaction, after repeating the physical and coverage checks on the bound target. SQL Server uses `ALTER VIEW` and verifies that the native view identity remains unchanged. Original fields, rows, SHA-256 identities, assigned key values and unchanged Calendar Relationships are preserved.
+
+Publication review and controlled additive publication have been practically verified on DuckDB and SQL Server.
 
 Only the affected managed view dataset contracts advance in the recorded Architecture State; unrelated applied datasets and the previously recorded semantic contract are not adopted or amended. The Architecture Execution Record lists only views actually replaced.
 
@@ -281,15 +315,15 @@ A durable `consumer_key_serving_publication_pending.json` recovery marker is wri
 
 New demand is not automatically published by regular loads or exports. An enabled export with eligible Consumer Key demand requires verified publication of the current global demand. Existing reports retain their published bindings. Controlled retirement is a separate operation.
 
-### 🧩 6.9 Automatic DuckDB Bizcore refresh and applied projection
+### 🧩 6.9 Automatic Bizcore refresh and applied projection
 
-Successful execution of a Bizcore dataset automatically refreshes its already initialized Consumer Key mappings in the normal load path, including controlled loads and scheduler-managed dataset execution. The refresh takes place after owner SQL has completed and before the dataset reports success. It does not require downstream Serving view re-creation.
+On DuckDB and SQL Server, successful execution of a Bizcore dataset automatically refreshes its already initialized Consumer Key mappings in the normal load path, including controlled loads and scheduler-managed dataset execution. The refresh takes place after owner SQL has completed and before the dataset reports success. It does not require downstream Serving view re-creation.
 
 The refresh considers only mappings owned by that dataset and needed by either current registered semantic demand or **published demand** on the active runtime target. Published demand comes from system-managed fields in the recorded applied Architecture State, not the global setting.
 
 Removing semantic demand or disabling Consumer Keys therefore does not stop maintenance of an already published mapping. A retained registration with neither current nor published demand is not refreshed.
 
-**Applied vs. desired projection.** Regular Serving loads use the applied projection on the selected runtime target, not current semantic demand. They verify the existing mapping evidence and physical generated-field contract; reuse checks the projected structure. Only exact required mapping relations are admitted by the SQL guard. New fields require controlled publication; removal requires controlled retirement.
+**Applied vs. desired projection.** On DuckDB and SQL Server, regular Serving loads use the applied projection on the selected runtime target, not current semantic demand. They verify the existing mapping evidence and physical generated-field contract; reuse checks the projected structure. Only exact required mapping relations are admitted by the SQL guard. New fields require controlled publication; removal requires controlled retirement.
 
 Use the metadata-only diagnostic to resolve the already published fields independently of the global configuration:
 
@@ -301,11 +335,15 @@ Projected fields record the Mapping UUID and original portable column identity. 
 
 Ambiguous, missing or detached bindings, incompatible changes to an applied source field, conflicting physical projections and unrecorded generated aliases require controlled reconciliation rather than an implicit rebind, removal or adoption.
 
-**First initialization and failure handling.** A new absent mapping without allocation evidence is deferred as `initialization_required`. Use the controlled provisioning review for first initialization; a normal load is not authorization to create a mapping. A published mapping always requires existing allocation evidence and cannot be deferred as a new initialization.
+**First initialization and failure handling.** A new absent mapping without allocation evidence is deferred as `initialization_required`. Use the controlled provisioning review or the reviewed allocation command for first initialization; a normal load is not authorization to create a mapping. A published mapping always requires existing allocation evidence and cannot be deferred as a new initialization.
 
 A missing previously allocated mapping, an existing table without matching evidence, invalid identities or inconsistent allocation evidence stop the owner load outcome and block dependent execution. The owner SQL and mapping allocation use separate native transactions: a failed mapping refresh does not imply the owner SQL was rolled back. Review the evidence and target before retrying.
 
 Execution summaries and snapshots record refresh status, allocated count, deferred initialization count, timing and proof fingerprint where available. The load summary also reports the number of published mappings. A repeat owner load without new identities should report `no_changes` and zero allocations.
+
+Automatic refresh and applied projection have been practically verified on DuckDB and SQL Server through regular Bizcore and Serving loads. SQL Server has also been verified with an additional source identity arriving through the regular load. The subsequent read-only preflight confirms that the new key belongs to the existing namespace and no further allocation is required.
+
+Maintenance of retained published mappings has also been practically verified on DuckDB while the global option is disabled.
 
 ### 🧩 6.10 Controlled Serving retirement
 
@@ -317,11 +355,21 @@ Consumer Key Provisioning reviews all retained fields, including those in views 
 
 Previously exported models or other consumers may still reference those fields. elevata cannot prove their external usage has ended. Confirm only after migrating or retiring all affected consumers. Pause other loads and metadata edits during the operation.
 
-The retirement plan verifies applied dataset contracts and mapping evidence. It proves that the candidate removes only the listed generated columns, preserving all other columns and the complete row multiset. Affected managed views are replaced in one native DuckDB transaction.
+The retirement plan verifies applied dataset contracts and mapping evidence. It proves that the candidate removes only the listed generated columns, preserving all other columns and the complete row multiset. On DuckDB and SQL Server, affected managed views are replaced in one native warehouse transaction. SQL Server verifies exact remaining native result-set contracts, compares signed row multiplicities and uses `ALTER VIEW` with the same native view identity checks as additive publication. The operation never recreates a missing view.
+
+The read-only retirement review is also available through the management command:
+
+```powershell
+python manage.py elevata_consumer_key serving-plan --retirement-review --output ../consumer_key_retirement_review.json
+```
+
+A `ready` result lists exactly the fields eligible for retirement. It does not remove any fields or authorize a later execution without renewed verification.
 
 The same durable publication recovery marker and Architecture State writer lock protect the cross-store transition. A distinct Architecture Execution Record identifies the removed aliases. A stale review or uncertain state blocks execution.
 
 Mapping definitions, tables and previously assigned values are never deleted or recycled by retirement. If demand later returns, the existing mapping is reused and its original generated field identity is published again through the ordinary controlled publication flow.
+
+Controlled retirement has been practically verified on DuckDB and SQL Server, including preservation of mapping identities and assigned values. On SQL Server, republication after retirement has also been practically verified: an existing Power BI report refreshed successfully without reimporting TMDL and retained its representative analytical results.
 
 ## 🔧 7. Consumer metadata contract
 
@@ -371,12 +419,14 @@ When requested Consumer Keys are eligible for the model, the export performs rea
 
 ### 🧩 8.2 Target platform capabilities
 
-The common TMDL adapter renders the semantic model independently of the platform. Each supported target dialect provides its own native Power Query source binding.
+The common TMDL adapter renders the semantic model and derives its Import field scope independently of the platform. Each supported target dialect provides its own native Power Query source binding.
+
+Selective field projection applies to every supported TMDL binding, independently of Consumer Key support.
 
 | Target platform | Power BI Import binding | Validation | Consumer Key substitution |
 | --- | --- | --- | --- |
-| SQL Server | SQL Server connector | Native import and refresh verified | Not supported |
-| Databricks SQL | Databricks connector | Native import and refresh verified | Not supported |
+| SQL Server | SQL Server connector | Native import and refresh verified, including Consumer Keys and representative analytical results in Power BI Desktop | Supported |
+| Databricks SQL | Databricks connector | Native import and refresh verified, including selective field projection | Not supported |
 | Fabric Warehouse | SQL endpoint (Preview) | Automated rendering tests; native import and refresh not verified | Not supported |
 | DuckDB | Explicit ODBC DSN (Preview) | Power BI Desktop import and refresh verified in development | Supported (Preview adapter) |
 | Other target platforms | Not supported | — | Not supported |
@@ -403,7 +453,7 @@ The equivalent local command `elevata_export_tmdl` requires a trusted local oper
 python core/manage.py elevata_export_tmdl --model-key <uuid> --target-system <target> --output model.tmdl
 ```
 
-Optional endpoint overrides use `--server` and `--database` for SQL Server and Fabric, or `--server`, `--http-path` and `--catalog` for Databricks. DuckDB requires `--dsn <client-dsn>` and a modeled target. An explicit SQL Server binding without a modeled target remains supported for models without requested Consumer Key substitution.
+Optional endpoint overrides use `--server` and `--database` for SQL Server and Fabric, or `--server`, `--http-path` and `--catalog` for Databricks. DuckDB requires `--dsn <client-dsn>` and a modeled target. An explicit SQL Server binding without a modeled target remains supported for models without requested Consumer Key substitution. Client connection overrides do not change the runtime target used for Consumer Key verification.
 
 ```powershell
 python core/manage.py elevata_export_tmdl --model-key <uuid> --server <server> --database <database> --output model.tmdl
@@ -425,7 +475,9 @@ Label and attribute classifications are not separate native presentation propert
 
 The canonical Semantic Model and its original Relationship field identities remain unchanged. With **Use Consumer Keys** enabled, an export with eligible hash Relationships verifies the published Serving projection on the selected runtime target. Review and download both recheck that evidence. Pause concurrent loads and metadata editing during export review and download.
 
-Unprovisioned, stale, unsupported or blocked eligible demand prevents export. A model requesting substitution requires verified publication of the current global demand, including any newly required fields. The exporter does not silently revert to hashes. Models without eligible demand keep their ordinary export path.
+Unprovisioned, stale, unsupported or blocked eligible demand prevents export. A model requesting substitution requires verified publication of the current global demand, including any newly required fields. The exporter does not silently revert to hashes.
+
+Models without eligible demand keep their ordinary export path. To export a model with eligible hash Relationships on a target without native Consumer Key support, deliberately disable the global **Use Consumer Keys** configuration. This requests the original key representation in new exports; it does not remove existing published fields on other targets.
 
 For each eligible Relationship the adapter selects the published generated BIGINT source field on both sides. With one unambiguous mapping, the **original semantic field identity and name** are preserved in the exported model; the physical `sourceColumn` points to the generated technical field.
 
@@ -435,7 +487,11 @@ Consumer Keys are identities, not numeric amounts. Arithmetic or order-dependent
 
 Calendar DATE Relationships, other unchanged keys and the canonical Consumer API contract remain unchanged. The original warehouse hash remains available in the Serving view; if it is needed as a separate consumer attribute, define it explicitly in another field without that relationship role.
 
-Consumer Key substitution currently supports the DuckDB ODBC Preview adapter. Publication and export remain separate actions: successful publication makes generated integer fields available for automatic substitution in a subsequent verified export. Disabling the feature changes the requested representation in new exports, but does not remove published fields used by existing reports.
+Consumer Key substitution supports the native SQL Server connector and the DuckDB ODBC Preview adapter. Client connection parameters and runtime target verification are separate: an endpoint override or DSN may address the same warehouse differently from the runtime connection. The export verifies the published keys only on the selected runtime target; it never verifies the client-side connection or forwards runtime credentials to an overridden endpoint.
+
+For SQL Server, the export warns when the client endpoint differs from, or cannot be matched to, the resolved runtime endpoint. Confirm that the endpoint configured for Power BI reaches the same warehouse before importing or refreshing the model. Credentials and client-side network resolution remain the responsibility of the consuming application.
+
+Publication and export remain separate actions: successful publication makes generated integer fields available for automatic substitution in a subsequent verified export. Disabling the feature changes the requested representation in new exports, but does not remove published fields used by existing reports.
 
 ### 🧩 8.6 Metrics and evaluation contexts
 

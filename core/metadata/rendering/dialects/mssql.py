@@ -26,6 +26,9 @@ from contextlib import contextmanager, suppress
 
 import pyodbc
 
+import hashlib
+import json
+
 import re
 import datetime
 import logging
@@ -48,6 +51,7 @@ _FAST_TYPES = frozenset((STRING, INTEGER, BIGINT, DECIMAL, FLOAT, BOOLEAN,
                          DATE, TIME, TIMESTAMP, BINARY, UUID, JSON))
 _FAST_INT_MIN = -(2 ** 63)
 _FAST_INT_MAX = 2 ** 63 - 1
+CONSUMER_KEY_HASH_COLLATION = "Latin1_General_100_BIN2"
 
 
 def _supports_fast_batch(conn) -> bool:
@@ -173,6 +177,66 @@ class MssqlExecutionEngine(BaseExecutionEngine):
       with suppress(Exception):
         conn.close()
 
+  @staticmethod
+  def _consumer_key_binding(cursor):
+    row = cursor.execute("""
+      SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ServerName')), name, database_id
+      FROM sys.databases WHERE database_id = DB_ID()
+    """).fetchone()
+    if not row or not all(value is not None and str(value) for value in row):
+      raise ValueError("SQL Server did not identify the concrete Consumer Key warehouse.")
+    # Use the connected server/database rather than a connection string or
+    # profile alias. Do not expose credentials or connection properties.
+    identity = json.dumps(["mssql", str(row[0]), str(row[1]), int(row[2])],
+      ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+  def consumer_key_target_binding(self):
+    conn = pyodbc.connect(self.conn_str, autocommit=True)
+    cursor = None
+    try:
+      cursor = conn.cursor()
+      return self._consumer_key_binding(cursor)
+    finally:
+      if cursor is not None:
+        with suppress(Exception):
+          cursor.close()
+      with suppress(Exception):
+        conn.close()
+
+  @contextmanager
+  def consumer_key_allocation_transaction(self, *, expected_target_binding=None):
+    # ODBC manual commit owns the transaction. Do not mix explicit T-SQL
+    # BEGIN/COMMIT with SQLEndTran. The database-scoped, transaction-owned
+    # application lock coordinates all elevata Consumer Key writers, including
+    # schema creation. SERIALIZABLE and held native table locks protect the
+    # reviewed owner/mapping rows against conflicting ordinary DML.
+    with self.atomic_merge_transaction() as cursor:
+      cursor.execute("""
+        SET NOCOUNT ON;
+        SET LOCK_TIMEOUT 30000;
+        SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+      """)
+      binding = self._consumer_key_binding(cursor)
+      if expected_target_binding is not None and binding != expected_target_binding:
+        raise ValueError("The SQL Server warehouse changed between target binding and allocation.")
+      # SQL Server's ODBC manual-commit mode starts the native transaction.
+      # A negative return code (including timeout or deadlock) is not success.
+      row = cursor.execute("""
+        DECLARE @result int;
+        EXEC @result = sys.sp_getapplock
+          @Resource = N'elevata.consumer_keys.v1', @LockMode = 'Exclusive',
+          @LockOwner = 'Transaction', @LockTimeout = 30000, @DbPrincipal = 'public';
+        SELECT @result, XACT_STATE(), @@TRANCOUNT;
+      """).fetchone()
+      if not row or row[0] not in (0, 1) or row[1] != 1 or row[2] < 1:
+        raise ValueError("SQL Server Consumer Key writer lock could not be acquired in a committable transaction.")
+      yield cursor
+      # Do not let an externally aborted or doomed transaction appear applied.
+      row = cursor.execute("SELECT XACT_STATE(), @@TRANCOUNT").fetchone()
+      if not row or row[0] != 1 or row[1] < 1:
+        raise ValueError("The SQL Server Consumer Key transaction is no longer committable.")
+
   def __init__(self, system):
     conn_str = None
     if system.security:
@@ -184,6 +248,9 @@ class MssqlExecutionEngine(BaseExecutionEngine):
       )
 
     self.conn_str = conn_str
+
+  def close(self) -> None:
+    """SQL Server connections are scoped to individual engine operations."""
 
   def execute(self, sql: str) -> int | None:
     conn = pyodbc.connect(self.conn_str, autocommit=False)
@@ -476,10 +543,12 @@ class MssqlDialect(SqlDialect):
     # Keep the index layout of the Consumer Key benchmark: exact hash
     # lookup via a unique nonclustered PK, sequential consumer IDs clustered.
     q = self.render_identifier
-    definitions = [
-      f"{q(str(column['name']))} {self._strip_nullability_from_physical_type(str(column['type']))} NOT NULL"
-      for column in columns
-    ]
+    definitions = []
+    for column in columns:
+      name = str(column["name"])
+      physical_type = self._strip_nullability_from_physical_type(str(column["type"]))
+      collation = f" COLLATE {CONSUMER_KEY_HASH_COLLATION}" if name == "hash_key" else ""
+      definitions.append(f"{q(name)} {physical_type}{collation} NOT NULL")
     hash_key, consumer_key = (q(str(column["name"])) for column in columns)
     definitions.extend((
       f"PRIMARY KEY NONCLUSTERED ({hash_key})",
@@ -487,12 +556,26 @@ class MssqlDialect(SqlDialect):
       f"CHECK ({consumer_key} > 0)",
     ))
     ddl = ",\n  ".join(definitions)
-    full_name = f"{schema}.{table}".replace("'", "''")
+    # First initialization is explicitly reviewed; an occupied name must
+    # raise rather than silently adopt an externally created empty table.
     return (
-      f"IF OBJECT_ID(N'{full_name}', N'U') IS NULL\nBEGIN\n"
-      f"  CREATE TABLE {self.render_table_identifier(schema, table)} (\n  {ddl}\n  );\nEND;",
+      f"CREATE TABLE {self.render_table_identifier(schema, table)} (\n  {ddl}\n);",
       ("hash_key_unique", "consumer_key_unique", "consumer_key_positive"),
     )
+
+  def render_consumer_key_lookup_predicate(self, *, mapping_hash: str, source_hash: str) -> str:
+    # Compare only the exact 64-character representation. SQL Server pads
+    # string comparisons, even under BIN2, so guard byte length explicitly.
+    return (f"{mapping_hash} = CONVERT(nvarchar(64), {source_hash}) COLLATE {CONSUMER_KEY_HASH_COLLATION}"
+      f" AND DATALENGTH(CONVERT(nvarchar(max), {source_hash})) = 128")
+
+  def get_consumer_key_serving_inspector(self, connection):
+    from .consumer_keys.mssql import MssqlConsumerKeyServingInspector
+    return MssqlConsumerKeyServingInspector(self, connection)
+
+  def get_consumer_key_allocator(self, connection):
+    from .consumer_keys.mssql import MssqlConsumerKeyAllocator
+    return MssqlConsumerKeyAllocator(self, connection)
 
   def render_create_table_if_not_exists_from_columns(
     self,
@@ -1256,6 +1339,30 @@ class MssqlDialect(SqlDialect):
   def _external_landing_type_signature(self, physical_type):
     value = super()._external_landing_type_signature(physical_type)
     return {"FLOAT(53)": "FLOAT", "DATETIME2(7)": "DATETIME2", "TIME(7)": "TIME"}.get(value, value)
+
+  def introspect_consumer_key_view(self, *, schema_name, table_name, exec_engine):
+    """Strict physical generated-field evidence; catalog failure is not absence."""
+    rows = exec_engine.fetch_all(f"""
+      SELECT o.type, c.name, TYPE_NAME(c.system_type_id), c.is_nullable,
+        c.user_type_id, c.system_type_id
+      FROM sys.objects AS o JOIN sys.schemas AS s ON s.schema_id = o.schema_id
+      LEFT JOIN sys.columns AS c ON c.object_id = o.object_id
+      WHERE s.name = {self._string_literal(schema_name)} AND o.name = {self._string_literal(table_name)}
+    """)
+    if rows is None:
+      raise ValueError("SQL Server Serving projection catalog evidence is unavailable.")
+    if not rows:
+      return {"table_exists": False}
+    kinds = {str(row[0]).strip() for row in rows}
+    if kinds != {"V"}:
+      raise ValueError("The SQL Server Serving relation is not an ordinary view.")
+    columns = {}
+    for _, name, datatype, nullable, user_type_id, system_type_id in rows:
+      if not name or not datatype or nullable is None or name.casefold() in columns:
+        raise ValueError("SQL Server Serving projection column evidence is incomplete or ambiguous.")
+      columns[name.casefold()] = {"name": name, "type": datatype, "nullable": bool(nullable),
+        "native_type": user_type_id == system_type_id}
+    return {"table_exists": True, "physical_object_type": "view", "actual_cols_by_norm_name": columns}
 
 
   def introspect_table(

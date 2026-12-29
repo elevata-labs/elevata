@@ -35,10 +35,11 @@ from metadata.services.consumer_key_allocation_state import (
 from metadata.services.consumer_key_physical import (
   build_consumer_key_physical_preview, build_consumer_key_owner_physical_preview,
 )
-from metadata.rendering.dialects.duckdb_consumer_keys import DuckDBConsumerKeyAllocationError
+from metadata.rendering.dialects.consumer_keys.base import NativeConsumerKeyAllocationError
 
 
 ALLOCATION_PLAN_VERSION = 1
+NATIVE_ALLOCATION_DIALECTS = frozenset({"duckdb", "mssql"})
 
 
 class ConsumerKeyAllocationError(ValueError):
@@ -94,7 +95,7 @@ def _plan(*, physical, context_label, target_binding, initialize, state, allocat
       # An ordinary owner load is not authorization to create a mapping.
       # An unknown existing table must still be rejected by the allocator.
       if owner_refresh and key in physical.get("published_mapping_keys", ()) and recorded is None:
-        raise DuckDBConsumerKeyAllocationError(
+        raise NativeConsumerKeyAllocationError(
           "A published Consumer Key mapping requires existing allocation evidence. Controlled recovery is required.")
       if owner_refresh and recorded is None and not allocator.mapping_exists(mapping):
         report["deferred_initializations"].append({
@@ -103,11 +104,11 @@ def _plan(*, physical, context_label, target_binding, initialize, state, allocat
         })
         continue
       if recorded is not None and _mapping_binding(mapping) != {k: recorded[k] for k in _mapping_binding(mapping)}:
-        raise DuckDBConsumerKeyAllocationError(
+        raise NativeConsumerKeyAllocationError(
           "The registered mapping namespace or hash contract changed. Controlled relocation or hash-contract review is required.")
       operation = allocator.preview_mapping(mapping, recorded=recorded, allow_initialize=initialize)
       report["mappings"].append(operation)
-    except DuckDBConsumerKeyAllocationError as exc:
+    except NativeConsumerKeyAllocationError as exc:
       report["issues"].append({"mapping_key": key, "logical_name": mapping["logical_name"],
         "code": "mapping_precondition_failed", "reason": str(exc)})
   if report["issues"]:
@@ -129,8 +130,19 @@ def allocate_duckdb_consumer_keys(*, dialect, engine, target_system_short,
   a fresh matching fingerprint and explicit first-init authorization where
   needed. Registered but undemanded mappings are not touched.
   """
-  return _allocate_duckdb(
-    dialect=dialect, engine=engine, target_system_short=target_system_short,
+  return _allocate_native(
+    dialect_name="duckdb", dialect=dialect, engine=engine, target_system_short=target_system_short,
+    initialize=initialize, execute=execute, expected_fingerprint=expected_fingerprint,
+    state_path=state_path, profile_name=profile_name,
+    build_physical=lambda: build_consumer_key_physical_preview(dialect=dialect),
+  )
+
+
+def allocate_mssql_consumer_keys(*, dialect, engine, target_system_short,
+    initialize=False, execute=False, expected_fingerprint=None, state_path=None, profile_name=None):
+  """Reviewed SQL Server allocation; no Serving/export mutation."""
+  return _allocate_native(
+    dialect_name="mssql", dialect=dialect, engine=engine, target_system_short=target_system_short,
     initialize=initialize, execute=execute, expected_fingerprint=expected_fingerprint,
     state_path=state_path, profile_name=profile_name,
     build_physical=lambda: build_consumer_key_physical_preview(dialect=dialect),
@@ -138,7 +150,7 @@ def allocate_duckdb_consumer_keys(*, dialect, engine, target_system_short,
 
 
 
-def verify_duckdb_applied_consumer_keys(*, dialect, engine, target_system_short,
+def verify_applied_consumer_keys(*, dialect, engine, target_system_short,
     mapping_keys, profile_name=None, state_path=None):
   """Read-only preflight of the exact namespaces used by an applied view.
 
@@ -149,14 +161,14 @@ def verify_duckdb_applied_consumer_keys(*, dialect, engine, target_system_short,
   keys = frozenset(mapping_keys)
   if not keys:
     raise ConsumerKeyAllocationError("Applied mapping verification requires a nonempty namespace set.")
-  return _allocate_duckdb(
-    dialect=dialect, engine=engine, target_system_short=target_system_short,
+  return _allocate_native(
+    dialect_name=dialect.DIALECT_NAME, dialect=dialect, engine=engine, target_system_short=target_system_short,
     initialize=False, execute=False, expected_fingerprint=None, state_path=state_path,
     profile_name=profile_name,
     build_physical=lambda: build_consumer_key_applied_physical_preview(dialect=dialect, mapping_keys=keys),
   )
 
-def refresh_duckdb_consumer_keys_for_owner(*, dialect, engine, target_system_short,
+def refresh_consumer_keys_for_owner(*, dialect, engine, target_system_short,
     owner_dataset_id, profile_name=None, state_path=None, architecture_state_store=None):
   """Append only to already initialized mappings after a successful owner load.
 
@@ -176,18 +188,18 @@ def refresh_duckdb_consumer_keys_for_owner(*, dialect, engine, target_system_sho
     return build_consumer_key_owner_physical_preview(
       dialect=dialect, owner_dataset_id=owner_dataset_id, recorded=store.load())
 
-  return _allocate_duckdb(
-    dialect=dialect, engine=engine, target_system_short=target_system_short,
+  return _allocate_native(
+    dialect_name=dialect.DIALECT_NAME, dialect=dialect, engine=engine, target_system_short=target_system_short,
     initialize=False, execute=True, expected_fingerprint=None, state_path=state_path,
     profile_name=profile_name, owner_refresh=True,
     build_physical=build_physical,
   )
 
 
-def _allocate_duckdb(*, dialect, engine, target_system_short, initialize, execute,
+def _allocate_native(*, dialect_name, dialect, engine, target_system_short, initialize, execute,
     expected_fingerprint, state_path, build_physical, profile_name=None, owner_refresh=False):
-  if dialect.DIALECT_NAME != "duckdb":
-    raise ConsumerKeyAllocationError("Consumer Key allocation is currently implemented only for DuckDB.")
+  if dialect_name not in NATIVE_ALLOCATION_DIALECTS or dialect.DIALECT_NAME != dialect_name:
+    raise ConsumerKeyAllocationError("Consumer Key allocation requires the matching supported dialect.")
   if owner_refresh and (initialize or not execute):
     raise ConsumerKeyAllocationError("Owner refresh may only append to initialized mappings.")
   if execute and not owner_refresh and not expected_fingerprint:
@@ -195,13 +207,13 @@ def _allocate_duckdb(*, dialect, engine, target_system_short, initialize, execut
   physical = build_physical()
   if physical is None and owner_refresh:
     return None
-  if getattr(engine, "dialect_name", None) != "duckdb":
-    raise ConsumerKeyAllocationError("Consumer Key allocation requires a DuckDB execution engine.")
+  if getattr(engine, "dialect_name", None) != dialect_name:
+    raise ConsumerKeyAllocationError("Consumer Key allocation requires the matching native execution engine.")
   if physical["status"] != "preview":
     return _fingerprinted({
       "allocation_plan_version": ALLOCATION_PLAN_VERSION,
       "physical_plan_fingerprint": physical["fingerprint"],
-      "dialect": "duckdb", "status": physical["status"], "issues": physical["issues"],
+      "dialect": dialect_name, "status": physical["status"], "issues": physical["issues"],
       "mappings": [], "mapping_count": 0, "new_hash_count": 0,
       "warehouse_inspected": False, "serving_ready": False,
     })
@@ -217,7 +229,8 @@ def _allocate_duckdb(*, dialect, engine, target_system_short, initialize, execut
     # The same transaction covers preflight, all mapping DDL, data writes,
     # and post-write validation. State is durable before mutations and is
     # finalized only after successful native commit.
-    with engine.consumer_key_allocation_transaction() as connection:
+    transaction_kwargs = ({"expected_target_binding": target_binding} if dialect_name == "mssql" else {})
+    with engine.consumer_key_allocation_transaction(**transaction_kwargs) as connection:
       allocator = dialect.get_consumer_key_allocator(connection)
       report = _plan(physical=physical, context_label=context.label, target_binding=target_binding,
         initialize=initialize, state=state, allocator=allocator, owner_refresh=owner_refresh)
@@ -254,7 +267,7 @@ def _allocate_duckdb(*, dialect, engine, target_system_short, initialize, execut
         "allocation_plan_version": ALLOCATION_PLAN_VERSION,
         "reviewed_allocation_fingerprint": report["fingerprint"],
         "physical_plan_fingerprint": physical["fingerprint"],
-        "target_context": context.label, "target_binding": target_binding, "dialect": "duckdb",
+        "target_context": context.label, "target_binding": target_binding, "dialect": dialect_name,
         "status": "applied", "mappings": changes,
         **({"execution_mode": "owner_refresh",
             "deferred_initializations": report["deferred_initializations"],

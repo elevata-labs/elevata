@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from time import perf_counter
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -36,10 +37,13 @@ from metadata.services.consumer_key_planning import (
   build_consumer_key_plan, register_consumer_key_mappings,
 )
 from metadata.services.consumer_key_physical import build_consumer_key_physical_preview
-from metadata.services.consumer_key_allocation import allocate_duckdb_consumer_keys
+from metadata.services.consumer_key_allocation import allocate_duckdb_consumer_keys, allocate_mssql_consumer_keys
 from metadata.services.consumer_key_serving_preview import (
   build_consumer_key_serving_preview, inspect_duckdb_serving_coverage,
-  build_consumer_key_serving_render_preview, inspect_duckdb_serving_candidates,
+  build_consumer_key_serving_render_preview, inspect_duckdb_serving_candidates, inspect_mssql_serving_candidates,
+)
+from metadata.services.consumer_key_serving_publication import (
+  review_consumer_key_serving_publication, review_consumer_key_serving_retirement,
 )
 
 
@@ -64,7 +68,7 @@ class Command(BaseCommand):
     self._add_output_argument(physical)
 
     allocate = actions.add_parser("allocate",
-      help="Preflight or execute reviewed allocation on an existing DuckDB target.")
+      help="Preflight or execute reviewed allocation on an existing DuckDB or SQL Server target.")
     self._add_target_argument(allocate)
     allocate.add_argument("--initialize", action="store_true",
       help="Explicitly authorize first-time creation of demanded, previously unallocated mapping objects.")
@@ -75,14 +79,20 @@ class Command(BaseCommand):
     self._add_output_argument(allocate)
 
     serving = actions.add_parser("serving-plan",
-      help="Preview Serving field bindings and optionally inspect DuckDB coverage (read-only).")
+      help="Preview Serving field bindings and optionally inspect candidate coverage (read-only).")
     self._add_target_argument(serving)
     serving.add_argument("--inspect", action="store_true",
-      help="Read published Serving field coverage, or inspect candidate SELECTs when combined with --render (DuckDB).")
+      help="Read published DuckDB coverage, or inspect candidate SELECTs on DuckDB and SQL Server when combined with --render.")
     serving.add_argument("--render", action="store_true",
       help="Render prospective managed Serving view definitions; never execute DDL.")
+    serving.add_argument("--timings", action="store_true",
+      help="Print candidate inspection phase durations to stderr; requires --render --inspect.")
     serving.add_argument("--applied", action="store_true",
       help="Resolve already published fields from the selected target's Architecture State (metadata-only).")
+    serving.add_argument("--publication-review", action="store_true",
+      help="Read-only publication review of candidate evidence and existing managed views.")
+    serving.add_argument("--retirement-review", action="store_true",
+      help="Read-only retirement review of unused published fields and preserved view contracts.")
     self._add_output_argument(serving)
 
   @staticmethod
@@ -155,11 +165,12 @@ class Command(BaseCommand):
     engine = None
     try:
       target = get_target_system(options["target_system"])
-      if str(target.type).lower() != "duckdb" or not target.active:
-        raise CommandError("Select an active DuckDB target; other Consumer Key allocation dialects are not yet implemented.")
+      allocation = {"duckdb": allocate_duckdb_consumer_keys, "mssql": allocate_mssql_consumer_keys}.get(str(target.type).lower())
+      if allocation is None or not target.active:
+        raise CommandError("Select an active DuckDB or SQL Server target for Consumer Key allocation.")
       dialect = get_active_dialect(target.type)
       engine = dialect.get_execution_engine(target)
-      result = allocate_duckdb_consumer_keys(dialect=dialect, engine=engine,
+      result = allocation(dialect=dialect, engine=engine,
         target_system_short=target.short_name, initialize=options["initialize"],
         execute=options["execute"], expected_fingerprint=options["expected_fingerprint"])
     except CommandError:
@@ -181,9 +192,37 @@ class Command(BaseCommand):
     if output is not None and (output.exists() or not output.parent.is_dir()):
       raise CommandError("Choose a new output file in an existing directory.")
     engine = None
+    timings = options.get("timings", False)
+    publication_review = options.get("publication_review")
+    retirement_review = options.get("retirement_review")
+    if (publication_review and retirement_review) or (
+        (publication_review or retirement_review) and any(options.get(flag) for flag in ("render", "inspect", "applied", "timings"))):
+      flag = "--publication-review" if publication_review else "--retirement-review"
+      raise CommandError(f"{flag} is a separate read-only review; do not combine it with other Serving flags.")
+    if timings and not (options["render"] and options["inspect"]):
+      raise CommandError("--timings requires --render --inspect.")
+
+    def report_timing(phase, elapsed):
+      self.stderr.write(f"{phase}: {elapsed:.3f} s")
+
     try:
       target = get_target_system(options["target_system"])
       dialect = get_active_dialect(target.type)
+      if publication_review or retirement_review:
+        action = "publication" if publication_review else "retirement"
+        if not target.active or dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+          raise CommandError(f"Choose an active DuckDB or SQL Server target for Serving {action} review.")
+        from metadata.architecture.paths import resolve_architecture_artifact_context
+        from metadata.architecture.store import ArchitectureStateStore
+        profile_name = load_profile(None).name
+        context = resolve_architecture_artifact_context(
+          profile_name=profile_name, target_system_short=target.short_name)
+        engine = dialect.get_execution_engine(target)
+        review_fn = review_consumer_key_serving_publication if publication_review else review_consumer_key_serving_retirement
+        review = review_fn(dialect=dialect, engine=engine, state_store=ArchitectureStateStore(context=context),
+          target_system_short=target.short_name, profile_name=profile_name)
+        self._write_json(review, output, f"Consumer Key Serving {action} review: {review['status']}")
+        return
       if options["applied"]:
         if options["render"] or options["inspect"]:
           raise CommandError("--applied is a metadata-only review; do not combine it with --render or --inspect.")
@@ -201,6 +240,7 @@ class Command(BaseCommand):
         return
       architecture_store = None
       if options["render"]:
+        started = perf_counter()
         if options["inspect"]:
           from metadata.architecture.paths import resolve_architecture_artifact_context
           from metadata.architecture.store import ArchitectureStateStore
@@ -212,18 +252,22 @@ class Command(BaseCommand):
           preview, candidates = build_consumer_key_serving_render_preview(dialect=dialect, recorded=recorded)
         else:
           preview, candidates = build_consumer_key_serving_render_preview(dialect=dialect)
+        if timings:
+          report_timing("Serving candidate rendering", perf_counter() - started)
         inspectable = preview["render_status"] == "rendered"
       else:
         preview = build_consumer_key_serving_preview(dialect=dialect)
         inspectable = preview["status"] == "preview"
       if options["inspect"] and inspectable:
-        if str(target.type).lower() != "duckdb" or not target.active:
-          raise CommandError("Choose an active DuckDB target for physical coverage inspection.")
+        target_type = str(target.type).lower()
+        if not target.active or target_type not in ({"duckdb", "mssql"} if options["render"] else {"duckdb"}):
+          raise CommandError("Choose an active DuckDB target, or use --render --inspect with an active SQL Server target.")
         engine = dialect.get_execution_engine(target)
         if options["render"]:
-          preview = inspect_duckdb_serving_candidates(preview=preview, candidates=candidates,
+          inspect_candidates = (inspect_mssql_serving_candidates if target_type == "mssql" else inspect_duckdb_serving_candidates)
+          preview = inspect_candidates(preview=preview, candidates=candidates,
             dialect=dialect, engine=engine, target_system_short=target.short_name, profile_name=load_profile(None).name,
-            architecture_state_store=architecture_store)
+            architecture_state_store=architecture_store, **({"report_timing": report_timing} if timings else {}))
         else:
           preview = inspect_duckdb_serving_coverage(preview=preview, dialect=dialect, engine=engine,
             target_system_short=target.short_name, profile_name=load_profile(None).name)

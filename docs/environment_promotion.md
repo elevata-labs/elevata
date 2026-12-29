@@ -201,6 +201,7 @@ Portable artifacts may contain:
 - Calendar Definitions and generated dataset bindings  
 - Semantic Domains, Models, Dimensions, hierarchy paths and Relationship key mappings  
 - Base and Derived Metrics, expression trees, Aggregation Overrides and evaluation/time contexts  
+- the global Semantic Layer Consumer Key configuration and portable, owner-bound Consumer Key Mapping definitions  
 - ownership and governance metadata included by the transport contract  
 - lifecycle state defined by the portable contract  
 - symbolic runtime references such as environment-variable placeholders  
@@ -215,6 +216,7 @@ Portable artifacts do **not** contain:
 - concrete runtime connection strings  
 - concrete pepper values  
 - local absolute paths  
+- physical Consumer Key Mapping tables, assigned integer values or target-bound allocation/publication evidence  
 - Architecture Approval artifacts from another environment  
 - Generation Approval artifacts from another environment  
 - Execution Run Plans or Architecture Execution Records
@@ -223,7 +225,11 @@ The target environment supplies its own runtime profile, providers, credentials,
 
 ---
 
-Semantic transport validation checks portable reference identities and required binding structure. Incomplete authoring metadata may still be transported; activation is not a publication-readiness guarantee. Semantic publication validation remains a separate contract. See [Semantic Layer & Catalog](semantic_layer.md).
+Semantic transport validation checks portable reference identities and required binding structure. Incomplete authoring metadata may still be transported; activation is not a publication-readiness guarantee.
+
+Consumer Key Mapping UUIDs remain bound to their portable owner identity. Allocated values are local to the physical target and are not interchangeable between environments. Metadata promotion does not initialize mappings or publish generated Serving fields; provision them separately on the supported runtime target. Preserve existing mappings and evidence during target upgrades.
+
+Semantic publication validation remains a separate contract. See [Semantic Layer & Catalog](semantic_layer.md).
 
 ---
 

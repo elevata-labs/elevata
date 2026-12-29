@@ -23,7 +23,9 @@ Contact: <https://github.com/elevata-labs/elevata>.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
 import re
+from time import perf_counter
 
 from django.db import transaction
 
@@ -32,15 +34,20 @@ from metadata.architecture.consumer_key_serving import (
   project_consumer_key_serving_state, project_applied_consumer_key_state,
   resolve_applied_consumer_key_bindings,
 )
-from metadata.architecture.paths import resolve_architecture_artifact_context
+from metadata.architecture.paths import resolve_architecture_artifact_context, resolve_architecture_state_dir
 from metadata.architecture.service import ArchitectureStateService
 from metadata.architecture.store import ArchitectureStateStore
 from metadata.generation.security import get_runtime_pepper
 from metadata.models import TargetColumn, TargetDataset, TargetSchema
 from metadata.rendering.renderer import get_effective_materialization, render_select_for_target
 from metadata.promotion.canonical import canonical_sha256, canonicalize_metadata_value
-from metadata.services.consumer_key_allocation import allocate_duckdb_consumer_keys
-from metadata.services.consumer_key_physical import build_consumer_key_physical_preview
+from metadata.services.consumer_key_allocation import (
+  allocate_duckdb_consumer_keys, allocate_mssql_consumer_keys, verify_applied_consumer_keys,
+  _plan as _allocation_plan,
+)
+from metadata.services.consumer_key_allocation_state import STATE_FILENAME, ConsumerKeyAllocationStateStore
+from metadata.rendering.dialects.consumer_keys.base import NativeConsumerKeyServingError
+from metadata.services.consumer_key_physical import build_consumer_key_physical_preview, build_consumer_key_applied_physical_preview
 from metadata.services.consumer_key_planning import build_consumer_key_plan
 
 
@@ -273,10 +280,10 @@ def build_consumer_key_serving_render_preview(*, dialect, recorded=None):
   candidates = {}
   if preview["status"] != "preview":
     return _fingerprinted(body), candidates
-  if dialect.DIALECT_NAME != "duckdb":
+  if dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
     body["render_status"] = "unsupported"
     body["issues"] = list(body["issues"]) + [{"code": "serving_render_unsupported",
-      "reason": "Consumer Key Serving candidate rendering and inspection are currently limited to DuckDB."}]
+      "reason": "Consumer Key Serving candidate rendering and inspection require a DuckDB or SQL Server target."}]
     return _fingerprinted(body), candidates
 
   declared = ArchitectureStateService().build_declared_state()
@@ -381,29 +388,35 @@ def _inspect_rendered_candidate(*, conn, dialect, candidate):
   # Do not invent load-specific values for an otherwise non-executable preview.
   if re.search(r"\{\{?\s*(?:load_timestamp|load_run_id|DELTA_CUTOFF)\s*\}?\}", base, re.I):
     raise ConsumerKeyServingPreviewError("Runtime placeholders require the normal controlled load context.")
-  base_shape = _candidate_shape(conn, base)
-  candidate_shape = _candidate_shape(conn, select)
   fields = [binding["proposed_field"] for binding in bindings]
-  expected_shape = base_shape + [(name, "BIGINT") for name in fields]
-  if candidate_shape != expected_shape:
-    raise ConsumerKeyServingPreviewError("Candidate projection does not preserve the original schema and append exactly the requested BIGINT fields.")
-  base_rows = int(conn.execute(f"SELECT count(*) FROM (\n{base}\n) AS base_rows").fetchone()[0])
-  q = dialect.quote_ident
-  aggregates = ["count(*)"]
-  for binding in bindings:
-    source = f"s.{q(binding['source_field']['column_name'])}"
-    projected = f"s.{q(binding['proposed_field'])}"
-    aggregates.extend((
-      f"count(*) FILTER (WHERE {source} IS NULL)",
-      f"count(DISTINCT {source})",
-      f"count(*) FILTER (WHERE {source} IS NOT NULL AND {projected} IS NULL)",
-      f"count(DISTINCT {source}) FILTER (WHERE {projected} IS NULL)",
-      f"count(DISTINCT {projected})",
-      f"count(*) FILTER (WHERE {source} IS NULL AND {projected} IS NOT NULL)",
-    ))
-  counts = list(map(int, conn.execute(
-    "SELECT " + ", ".join(aggregates) + f" FROM (\n{select}\n) AS s",
-  ).fetchone()))
+  extras = None
+  if dialect.DIALECT_NAME == "mssql":
+    native = dialect.get_consumer_key_serving_inspector(conn)
+    base_shape, candidate_shape = native.inspect_projection_shape(base=base, select=select, bindings=bindings)
+    base_rows, counts, extras = native.candidate_counts(base=base, select=select, bindings=bindings)
+  else:
+    base_shape = _candidate_shape(conn, base)
+    candidate_shape = _candidate_shape(conn, select)
+    expected_shape = base_shape + [(name, "BIGINT") for name in fields]
+    if candidate_shape != expected_shape:
+      raise ConsumerKeyServingPreviewError("Candidate projection does not preserve the original schema and append exactly the requested BIGINT fields.")
+    base_rows = int(conn.execute(f"SELECT count(*) FROM (\n{base}\n) AS base_rows").fetchone()[0])
+    q = dialect.quote_ident
+    aggregates = ["count(*)"]
+    for binding in bindings:
+      source = f"s.{q(binding['source_field']['column_name'])}"
+      projected = f"s.{q(binding['proposed_field'])}"
+      aggregates.extend((
+        f"count(*) FILTER (WHERE {source} IS NULL)",
+        f"count(DISTINCT {source})",
+        f"count(*) FILTER (WHERE {source} IS NOT NULL AND {projected} IS NULL)",
+        f"count(DISTINCT {source}) FILTER (WHERE {projected} IS NULL)",
+        f"count(DISTINCT {projected})",
+        f"count(*) FILTER (WHERE {source} IS NULL AND {projected} IS NOT NULL)",
+      ))
+    counts = list(map(int, conn.execute(
+      "SELECT " + ", ".join(aggregates) + f" FROM (\n{select}\n) AS s",
+    ).fetchone()))
   rows = counts[0]
   coverage = {}
   issues = []
@@ -421,6 +434,15 @@ def _inspect_rendered_candidate(*, conn, dialect, candidate):
     }
     field = binding["source_field"]
     label = f"{field['dataset_name']}.{field['column_name']} → {binding['owner']}"
+    if extras is not None:
+      extra = extras[index]
+      coverage[binding["proposed_field"]].update(extra)
+      if extra["invalid_non_null_hash_rows"]:
+        issues.append({"code": "invalid_non_null_hashes",
+          "reason": f"{label}: {extra['invalid_non_null_hash_rows']} non-null source rows are not exact SHA-256 values."})
+      if extra["native_distinct_non_null_hashes"] != distinct:
+        issues.append({"code": "native_hash_equality_changed",
+          "reason": f"{label}: native and exact hash equality do not identify the same distinct values."})
     if missing:
       issues.append({"code": "unmapped_non_null_hashes",
         "reason": f"{label}: {missing} non-null rows have no Consumer Key."})
@@ -443,9 +465,16 @@ def _inspect_rendered_candidate(*, conn, dialect, candidate):
 def _inspect_candidate_relationship(*, conn, dialect, fact, dimension, fact_binding, dimension_binding):
   """Compare original and substituted relationship membership on the actual SELECTs.
 
-  EXISTS prevents accidental multiplication by a duplicate Dimension row.
+  Existence checks prevent accidental multiplication by a duplicate Dimension row.
   Mapping coverage alone does not establish current Dimension membership.
   """
+  keys = ("fact_rows", "null_hash_rows", "original_hash_orphan_rows", "missing_mapping_rows",
+    "consumer_key_orphan_rows", "changed_membership_rows", "different_member_rows",
+    "original_matched_rows", "consumer_matched_rows")
+  if dialect.DIALECT_NAME == "mssql":
+    counts = dialect.get_consumer_key_serving_inspector(conn).relationship_counts(
+      fact=fact, dimension=dimension, fact_binding=fact_binding, dimension_binding=dimension_binding)
+    return dict(zip(keys, counts, strict=True))
   q = dialect.quote_ident
   fh = f"f.{q(fact_binding['source_field']['column_name'])}"
   fk = f"f.{q(fact_binding['proposed_field'])}"
@@ -474,14 +503,11 @@ def _inspect_candidate_relationship(*, conn, dialect, fact, dimension, fact_bind
       count(*) FILTER (WHERE consumer_match)
     FROM matches
   """
-  keys = ("fact_rows", "null_hash_rows", "original_hash_orphan_rows", "missing_mapping_rows",
-    "consumer_key_orphan_rows", "changed_membership_rows", "different_member_rows",
-    "original_matched_rows", "consumer_matched_rows")
-  return dict(zip(keys, map(int, conn.execute(sql).fetchone())))
+  return dict(zip(keys, map(int, conn.execute(sql).fetchone()), strict=True))
 
 
 def _inspect_candidate_relationships(*, conn, dialect, preview, candidates, inspected_views):
-  available = {view["dataset_name"] for view in inspected_views
+  available = {view["dataset_name"]: view["candidate_row_count"] for view in inspected_views
     if view["inspection_status"] in {"checked", "gaps_detected"}}
   bindings = {(item["source_field"]["dataset_name"], item["proposed_field"]): item
     for item in preview["bindings"]}
@@ -516,6 +542,12 @@ def _inspect_candidate_relationships(*, conn, dialect, preview, candidates, insp
       entry["reference_status"] = "incomplete"
       issues.append({"code": "relationship_probe_failed",
         "reason": f"{label}: current relationship membership could not be verified."})
+    elif counts["fact_rows"] != available[fact[0]]:
+      incomplete = True
+      entry["reference_status"] = "incomplete"
+      issues.append({"code": "relationship_fact_row_count_changed",
+        "reason": f"{label}: relationship inspection counted {counts['fact_rows']} Fact rows; "
+          f"candidate inspection counted {available[fact[0]]}."})
     elif any(counts[key] for key in ("original_hash_orphan_rows", "missing_mapping_rows",
         "consumer_key_orphan_rows", "changed_membership_rows", "different_member_rows")):
       entry["reference_status"] = "gaps_detected"
@@ -535,15 +567,67 @@ def _inspect_candidate_relationships(*, conn, dialect, preview, candidates, insp
   return rows, issues, status
 
 
-def inspect_duckdb_serving_candidates(*, preview, candidates, dialect, engine,
-    target_system_short, profile_name=None, state_path=None, architecture_state_store=None):
+@contextmanager
+def _candidate_inspection_transaction(*, dialect, engine, target_system_short, profile_name, state_path,
+    allocation, retained, retained_keys):
+  if dialect.DIALECT_NAME != "mssql":
+    with engine.consumer_key_allocation_transaction() as conn:
+      yield conn
+    return
+
+  # Re-prove the same allocation evidence within the native inspection
+  # transaction. The state lock precedes the database-scoped writer lock.
+  context = resolve_architecture_artifact_context(profile_name=profile_name, target_system_short=target_system_short)
+  binding = allocation["target_binding"]
+  store = ConsumerKeyAllocationStateStore(
+    state_path if state_path is not None else resolve_architecture_state_dir(context=context) / STATE_FILENAME,
+    context_label=context.label, target_binding=binding)
+  with store.locked(), engine.consumer_key_allocation_transaction(expected_target_binding=binding) as conn:
+    state = store.load()
+    native = dialect.get_consumer_key_allocator(conn)
+    physical = build_consumer_key_physical_preview(dialect=dialect)
+    if physical["status"] != "preview":
+      raise ConsumerKeyServingPreviewError("Mapping demand changed during candidate inspection. Review again.")
+    replay = _allocation_plan(physical=physical, context_label=context.label, target_binding=binding,
+      initialize=False, state=state, allocator=native)
+    if replay["status"] != "no_changes" or replay["fingerprint"] != allocation["fingerprint"]:
+      raise ConsumerKeyServingPreviewError("Mapping allocation evidence changed during candidate inspection. Review again.")
+    if retained_keys:
+      physical = build_consumer_key_applied_physical_preview(dialect=dialect, mapping_keys=retained_keys)
+      if physical["status"] != "preview":
+        raise ConsumerKeyServingPreviewError("Retained mapping demand changed during candidate inspection. Review again.")
+      replay = _allocation_plan(physical=physical, context_label=context.label, target_binding=binding,
+        initialize=False, state=state, allocator=native)
+      if replay["status"] != "no_changes" or replay["fingerprint"] != retained["fingerprint"]:
+        raise ConsumerKeyServingPreviewError("Retained mapping evidence changed during candidate inspection. Review again.")
+    yield conn
+
+
+def inspect_duckdb_serving_candidates(**kwargs):
+  return _inspect_native_serving_candidates(dialect_name="duckdb", allocate=allocate_duckdb_consumer_keys, **kwargs)
+
+
+def inspect_mssql_serving_candidates(**kwargs):
+  return _inspect_native_serving_candidates(dialect_name="mssql", allocate=allocate_mssql_consumer_keys, **kwargs)
+
+
+def _inspect_native_serving_candidates(*, preview, candidates, dialect, engine,
+    target_system_short, profile_name=None, state_path=None, architecture_state_store=None, dialect_name, allocate,
+    report_timing=None):
   """Probe actual candidate SELECTs; never create or replace a view."""
+  def timed(phase, started):
+    # Optional operational diagnostics never enter deterministic review evidence.
+    if report_timing is not None:
+      report_timing(phase, perf_counter() - started)
+
   if preview["render_status"] != "rendered":
     return preview
-  if dialect.DIALECT_NAME != "duckdb":
-    raise ConsumerKeyServingPreviewError("Candidate coverage inspection is currently supported only for DuckDB.")
-  allocation = allocate_duckdb_consumer_keys(dialect=dialect, engine=engine,
+  if dialect.DIALECT_NAME != dialect_name:
+    raise ConsumerKeyServingPreviewError("Candidate coverage inspection requires the matching native dialect.")
+  started = perf_counter()
+  allocation = allocate(dialect=dialect, engine=engine,
     target_system_short=target_system_short, profile_name=profile_name, state_path=state_path)
+  timed("Allocation preflight", started)
   body = {key: value for key, value in preview.items() if key != "fingerprint"}
   body["allocation_preflight_fingerprint"] = allocation["fingerprint"]
   if (allocation["status"] != "no_changes"
@@ -556,11 +640,13 @@ def inspect_duckdb_serving_candidates(*, preview, candidates, dialect, engine,
     return _fingerprinted(body)
 
   retained_keys = preview.get("retained_mapping_keys", [])
+  retained = None
   if retained_keys:
-    from metadata.services.consumer_key_allocation import verify_duckdb_applied_consumer_keys
-    retained = verify_duckdb_applied_consumer_keys(dialect=dialect, engine=engine,
+    started = perf_counter()
+    retained = verify_applied_consumer_keys(dialect=dialect, engine=engine,
       target_system_short=target_system_short, profile_name=profile_name, state_path=state_path,
       mapping_keys=retained_keys)
+    timed("Retained mapping preflight", started)
     body["retained_allocation_preflight_fingerprint"] = retained["fingerprint"]
     if retained["status"] != "no_changes":
       body["coverage_status"] = "mapping_preflight_required"
@@ -575,10 +661,14 @@ def inspect_duckdb_serving_candidates(*, preview, candidates, dialect, engine,
   inspected_views = []
   # Like the allocation/coverage probes, this reads the existing target under
   # the native transaction boundary. It is not a deployment authorization.
-  with engine.consumer_key_allocation_transaction() as conn:
+  started = perf_counter()
+  with _candidate_inspection_transaction(dialect=dialect, engine=engine, target_system_short=target_system_short,
+      profile_name=profile_name, state_path=state_path, allocation=allocation, retained=retained, retained_keys=retained_keys) as conn:
+    timed("Inspection transaction and evidence recheck", started)
     for view in preview["views"]:
       dataset_name = view["dataset_name"]
       row = dict(view)
+      started = perf_counter()
       try:
         inspection, coverage, candidate_issues = _inspect_rendered_candidate(
           conn=conn, dialect=dialect, candidate=candidates[dataset_name])
@@ -589,12 +679,15 @@ def inspect_duckdb_serving_candidates(*, preview, candidates, dialect, engine,
         # A native parser/binder exception can include a SQL fragment. Do not
         # put that fragment (or a resolved runtime pepper) in the JSON file.
         row["inspection_status"] = "incomplete"
-        detail = (str(exc) if isinstance(exc, ConsumerKeyServingPreviewError)
+        detail = (str(exc) if isinstance(exc, (ConsumerKeyServingPreviewError, NativeConsumerKeyServingError))
           else f"Candidate SELECT inspection failed ({type(exc).__name__}). Review the canonical Serving definition and applied upstream objects.")
         issues.append({"code": "candidate_probe_failed", "reason": f"{dataset_name}: {detail}"})
       inspected_views.append(row)
+      timed(f"Candidate coverage: {dataset_name}", started)
+    started = perf_counter()
     relationships, reference_issues, reference_status = _inspect_candidate_relationships(
       conn=conn, dialect=dialect, preview=preview, candidates=candidates, inspected_views=inspected_views)
+    timed("Relationship coverage", started)
   body["views"] = inspected_views
   body["relationships"] = relationships
   body["relationship_coverage_status"] = reference_status
@@ -607,6 +700,7 @@ def inspect_duckdb_serving_candidates(*, preview, candidates, dialect, engine,
   body["target_binding"] = allocation["target_binding"]
   architecture = body.get("architecture_preview")
   if architecture and architecture["status"] == "planned":
+    started = perf_counter()
     try:
       context = resolve_architecture_artifact_context(
         profile_name=profile_name, target_system_short=target_system_short)
@@ -620,6 +714,7 @@ def inspect_duckdb_serving_candidates(*, preview, candidates, dialect, engine,
       body["architecture_preview"] = {**architecture, "recorded_baseline_status": "unavailable"}
       body["issues"].append({"code": "serving_baseline_unavailable",
         "reason": f"Recorded Architecture State could not be verified ({type(exc).__name__})."})
+    timed("Architecture State baseline", started)
   baseline_status = (body.get("architecture_preview") or {}).get("recorded_baseline_status")
   body["deployment_preflight"] = (("already_projected" if baseline_status == "projected" else "verified_for_review") if (
     body["coverage_status"] == "checked" and reference_status == "checked"
@@ -679,8 +774,8 @@ def resolve_applied_serving_locations(*, dialect, bindings):
   from metadata.services.consumer_key_physical import build_consumer_key_applied_physical_preview
   if not bindings:
     return [], {}
-  if dialect.DIALECT_NAME != "duckdb":
-    raise ConsumerKeyServingContractError("Published Consumer Key projections currently require managed DuckDB views.")
+  if dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+    raise ConsumerKeyServingContractError("Published Consumer Key projections currently require managed DuckDB or SQL Server views.")
   physical = build_consumer_key_applied_physical_preview(
     dialect=dialect, mapping_keys={item["mapping_key"] for item in bindings})
   if physical["status"] != "preview":

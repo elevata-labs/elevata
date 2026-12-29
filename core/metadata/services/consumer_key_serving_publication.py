@@ -37,10 +37,12 @@ from metadata.services.consumer_key_allocation_state import STATE_FILENAME, Cons
 from metadata.services.consumer_key_physical import (
   build_consumer_key_physical_preview, build_consumer_key_applied_physical_preview,
 )
+from metadata.rendering.dialects.consumer_keys.base import NativeConsumerKeyServingError
+from metadata.services.consumer_key_planning import build_consumer_key_plan, review_applied_identity_contracts
 from metadata.services.consumer_key_serving_preview import (
-  _fingerprinted, _candidate_shape, _inspect_rendered_candidate,
+  _fingerprinted, _candidate_shape, _candidate_inspection_transaction, _inspect_rendered_candidate,
   _inspect_candidate_relationships, build_consumer_key_serving_render_preview,
-  inspect_duckdb_serving_candidates,
+  inspect_duckdb_serving_candidates, inspect_mssql_serving_candidates,
 )
 
 
@@ -53,6 +55,12 @@ def _relation(dialect, schema, name):
 
 
 def _verify_view(conn, dialect, schema, name, expected):
+  if dialect.DIALECT_NAME == "mssql":
+    try:
+      return dialect.get_consumer_key_serving_inspector(conn).verify_existing_view(
+        schema=schema, name=name, expected=expected)
+    except NativeConsumerKeyServingError as exc:
+      raise ConsumerKeyServingPublicationError(str(exc)) from None
   if conn.execute(
     "SELECT count(*) FROM information_schema.views WHERE table_schema=? AND table_name=?",
     [schema, name],
@@ -70,15 +78,32 @@ def _verify_view(conn, dialect, schema, name, expected):
 
 def _review(*, dialect, engine, state_store, target_system_short, profile_name=None, state_path=None):
   body = {"status": "blocked", "views": [], "bindings": [], "issues": [], "preflight_fingerprint": None}
+  mssql = dialect.DIALECT_NAME == "mssql"
+  if mssql:
+    body["execution_supported"] = True
   if publication_pending_path(state_store).exists():
     body["issues"].append({"reason": "A previous Serving publication requires recovery. Do not retry or load until its pending evidence is reconciled."})
     return _fingerprinted(body), {}, None
   try:
+    if dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+      raise ConsumerKeyServingPublicationError("Serving publication review requires a DuckDB or SQL Server target.")
     recorded = read_applied_consumer_key_baseline(state_store)
     if recorded is None:
       raise ConsumerKeyServingPublicationError("An applied Architecture State is required.")
+    service = ArchitectureStateService()
+    if mssql:
+      plan = build_consumer_key_plan()
+      contracts, issues = review_applied_identity_contracts(
+        plan, current=service.build_desired_state(), recorded=recorded)
+      body["applied_contracts"] = contracts
+      if issues:
+        body["issues"] = issues
+        return _fingerprinted(body), {}, None
     render, candidates = build_consumer_key_serving_render_preview(dialect=dialect, recorded=recorded)
-    inspected = inspect_duckdb_serving_candidates(preview=render, candidates=candidates,
+    if mssql and render.get("semantic_plan_fingerprint") != plan.to_payload()["fingerprint"]:
+      raise ConsumerKeyServingPublicationError("Semantic demand changed during review.")
+    inspect_candidates = inspect_mssql_serving_candidates if mssql else inspect_duckdb_serving_candidates
+    inspected = inspect_candidates(preview=render, candidates=candidates,
       dialect=dialect, engine=engine, target_system_short=target_system_short,
       profile_name=profile_name, state_path=state_path, architecture_state_store=state_store)
     body["preflight_fingerprint"] = inspected["fingerprint"]
@@ -90,11 +115,18 @@ def _review(*, dialect, engine, state_store, target_system_short, profile_name=N
       "generated_fields", "generated_field_count", "candidate_row_count", "inspection_status",
       "new_field_count", "retained_field_count", "publication_action")}
       for view in inspected["views"]]
+    if mssql:
+      for view in body["views"]:
+        view["existing_view_status"] = "not_checked"
     if inspected["deployment_preflight"] not in {"verified_for_review", "already_projected"} or not candidates:
       if not body["issues"]:
         body["issues"].append({"reason": "Serving publication requires verified candidate and mapping coverage."})
       return _fingerprinted(body), candidates, inspected
-    service = ArchitectureStateService()
+    if mssql:
+      body["target_context"] = inspected["target_context"]
+      body["target_binding"] = inspected["target_binding"]
+      if set(candidates) != {view["dataset_name"] for view in body["views"]}:
+        raise ConsumerKeyServingPublicationError("The reviewed physical view scope is incomplete.")
     projected = project_consumer_key_serving_state(
       state=service.build_declared_state(), bindings=render["bindings"])
     if (render["demanded_state_fingerprint"] != service.build_desired_state().fingerprint
@@ -106,9 +138,32 @@ def _review(*, dialect, engine, state_store, target_system_short, profile_name=N
     if (already != (not changed) or architecture["affected_dataset_count"] != len(changed)
         or len(architecture["column_changes"]) != sum(view["new_field_count"] for view in changed)):
       raise ConsumerKeyServingPublicationError("The reviewed additive delta does not match applied Architecture State.")
-    with engine.consumer_key_allocation_transaction() as conn:
-      for name, candidate in candidates.items():
-        _verify_view(conn, dialect, render["serving_schema"], name, candidate["previous_select"])
+    # On SQL Server, bind this separate, read-only view verification to the
+    # precise native target and replay the mapping evidence under the lock.
+    # DuckDB retains the existing review transaction behavior.
+    retained_keys = inspected.get("retained_mapping_keys", [])
+    with _candidate_inspection_transaction(dialect=dialect, engine=engine,
+        target_system_short=target_system_short, profile_name=profile_name, state_path=state_path,
+        allocation={"target_binding": inspected["target_binding"], "fingerprint": inspected["allocation_preflight_fingerprint"]},
+        retained={"fingerprint": inspected.get("retained_allocation_preflight_fingerprint")},
+        retained_keys=retained_keys) as conn:
+      for view in body["views"]:
+        name = view["dataset_name"]
+        try:
+          _verify_view(conn, dialect, render["serving_schema"], name, candidates[name]["previous_select"])
+        except Exception:
+          if mssql:
+            view["existing_view_status"] = "failed"
+          raise
+        if mssql:
+          view["existing_view_status"] = "checked"
+    if mssql:
+      refreshed = read_applied_consumer_key_baseline(state_store)
+      if refreshed is None or refreshed.fingerprint != recorded.fingerprint:
+        raise ConsumerKeyServingPublicationError("Applied Architecture State changed during review.")
+      fresh, fresh_candidates = build_consumer_key_serving_render_preview(dialect=dialect, recorded=refreshed)
+      if fresh != render or fresh_candidates != candidates:
+        raise ConsumerKeyServingPublicationError("Serving metadata changed during review.")
     # Do not confuse a reviewed, unchanged view with a DDL action.
     body["changed_view_count"] = len(changed)
     body["new_field_count"] = sum(view["new_field_count"] for view in changed)
@@ -131,6 +186,9 @@ def publish_consumer_key_serving(*, expected_fingerprint, dialect, engine, state
   advance only the published datasets. An interrupted cross-store transition
   leaves a durable recovery marker rather than claiming success.
   """
+  if not expected_fingerprint or dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+    raise ConsumerKeyServingPublicationError("Controlled Serving publication requires a reviewed DuckDB or SQL Server target and fingerprint.")
+  mssql = dialect.DIALECT_NAME == "mssql"
   kwargs = dict(dialect=dialect, engine=engine, state_store=state_store,
     target_system_short=target_system_short, profile_name=profile_name, state_path=state_path)
   marker = publication_pending_path(state_store)
@@ -159,18 +217,22 @@ def publish_consumer_key_serving(*, expected_fingerprint, dialect, engine, state
     # One native transaction for all affected views. Recheck candidate coverage
     # and physical base immediately before replacing anything.
     context = resolve_architecture_artifact_context(profile_name=profile_name, target_system_short=target_system_short)
+    target_binding = inspected["target_binding"]
+    if not mssql and engine.consumer_key_target_binding() != target_binding:
+      raise ConsumerKeyServingPublicationError("Physical warehouse binding changed after review.")
     allocation_store = ConsumerKeyAllocationStateStore(
       state_path if state_path is not None else resolve_architecture_state_dir(context=context) / STATE_FILENAME,
-      context_label=context.label, target_binding=engine.consumer_key_target_binding())
+      context_label=context.label, target_binding=target_binding)
     try:
-      with allocation_store.locked(), engine.consumer_key_allocation_transaction() as conn:
+      transaction_options = {"expected_target_binding": target_binding} if mssql else {}
+      with allocation_store.locked(), engine.consumer_key_allocation_transaction(**transaction_options) as conn:
         # The allocation evidence must also match inside the very transaction
         # that publishes views, not merely in a preceding read transaction.
         physical = build_consumer_key_physical_preview(dialect=dialect)
         if physical["status"] != "preview":
           raise ConsumerKeyServingPublicationError("Mapping plan changed. Review again.")
         mapping_review = _allocation_plan(physical=physical, context_label=context.label,
-          target_binding=engine.consumer_key_target_binding(), initialize=False,
+          target_binding=target_binding, initialize=False,
           state=allocation_store.load(), allocator=dialect.get_consumer_key_allocator(conn))
         if (mapping_review["status"] != "no_changes"
             or mapping_review["fingerprint"] != inspected["allocation_preflight_fingerprint"]):
@@ -181,17 +243,18 @@ def publish_consumer_key_serving(*, expected_fingerprint, dialect, engine, state
           if retained_physical["status"] != "preview":
             raise ConsumerKeyServingPublicationError("Retained mapping contract changed. Review again.")
           retained_review = _allocation_plan(physical=retained_physical, context_label=context.label,
-            target_binding=engine.consumer_key_target_binding(), initialize=False,
+            target_binding=target_binding, initialize=False,
             state=allocation_store.load(), allocator=dialect.get_consumer_key_allocator(conn))
           if (retained_review["status"] != "no_changes"
               or retained_review["fingerprint"] != inspected["retained_allocation_preflight_fingerprint"]):
             raise ConsumerKeyServingPublicationError("Retained mapping evidence changed. Review again.")
         inspected_views = []
         binding_coverage = {}
+        view_identities = {}
         for view in inspected["views"]:
           name = view["dataset_name"]
           candidate = candidates[name]
-          _verify_view(conn, dialect, schema, name, candidate["previous_select"])
+          view_identities[name] = _verify_view(conn, dialect, schema, name, candidate["previous_select"])
           evidence, coverage, issues = _inspect_rendered_candidate(conn=conn, dialect=dialect, candidate=candidate)
           if issues or any(view.get(key) != value for key, value in evidence.items()):
             raise ConsumerKeyServingPublicationError(f"{name}: candidate evidence changed. Review again.")
@@ -222,9 +285,15 @@ def publish_consumer_key_serving(*, expected_fingerprint, dialect, engine, state
           os.fsync(f.fileno())
         for name, candidate in candidates.items():
           if name in changed:
-            conn.execute(dialect.render_create_or_replace_view(schema=schema, view=name, select_sql=candidate["select"]))
+            if mssql:
+              dialect.get_consumer_key_serving_inspector(conn).alter_existing_view(
+                schema=schema, name=name, select=candidate["select"], expected_object_id=view_identities[name])
+            else:
+              conn.execute(dialect.render_create_or_replace_view(schema=schema, view=name, select_sql=candidate["select"]))
         for name, candidate in candidates.items():
-          _verify_view(conn, dialect, schema, name, candidate["select"])
+          actual_identity = _verify_view(conn, dialect, schema, name, candidate["select"])
+          if mssql and actual_identity != view_identities[name]:
+            raise ConsumerKeyServingPublicationError(f"{name}: native view identity changed during publication.")
         fresh, fresh_candidates = build_consumer_key_serving_render_preview(dialect=dialect, recorded=recorded)
         if (fresh["render_status"] != "rendered" or fresh_candidates != candidates
             or fresh["semantic_plan_fingerprint"] != inspected["semantic_plan_fingerprint"]
@@ -232,6 +301,8 @@ def publish_consumer_key_serving(*, expected_fingerprint, dialect, engine, state
           raise ConsumerKeyServingPublicationError("Serving metadata changed during publication.")
     except ConsumerKeyServingPublicationError:
       raise
+    except NativeConsumerKeyServingError as exc:
+      raise ConsumerKeyServingPublicationError(str(exc)) from None
     except Exception as exc:
       raise ConsumerKeyServingPublicationError(
         f"Native Serving publication stopped ({type(exc).__name__}). Review pending evidence before retrying.") from None
@@ -344,6 +415,13 @@ def _retirement_candidates(*, dialect, recorded):
 def _verify_retirement_candidate(conn, dialect, name, candidate):
   """Prove that the candidate loses only the requested columns, not rows/values."""
   schema = candidate["schema"]
+  if dialect.DIALECT_NAME == "mssql":
+    try:
+      return dialect.get_consumer_key_serving_inspector(conn).verify_retirement_candidate(
+        schema=schema, name=name, previous=candidate["previous"],
+        select=candidate["select"], removed=candidate["removed"])
+    except NativeConsumerKeyServingError as exc:
+      raise ConsumerKeyServingPublicationError(str(exc)) from None
   _verify_view(conn, dialect, schema, name, candidate["previous"])
   old_shape = _candidate_shape(conn, candidate["previous"])
   removed = set(candidate["removed"])
@@ -357,31 +435,36 @@ def _verify_retirement_candidate(conn, dialect, name, candidate):
   for left, right in ((old_projection, new_projection), (new_projection, old_projection)):
     if conn.execute(f"SELECT 1 FROM (({left}) EXCEPT ALL ({right})) AS difference LIMIT 1").fetchone():
       raise ConsumerKeyServingPublicationError(f"{name}: retirement would change remaining rows or field values.")
-  return int(conn.execute(f"SELECT count(*) FROM ({new_projection}) AS preserved_rows").fetchone()[0])
+  return int(conn.execute(f"SELECT count(*) FROM ({new_projection}) AS preserved_rows").fetchone()[0]), None
 
 
-def _review_retirement_native(*, body, candidates, dialect, conn, allocation_store, context, engine):
+def _review_retirement_native(*, body, candidates, dialect, conn, allocation_store, context, target_binding):
   physical = build_consumer_key_applied_physical_preview(dialect=dialect, mapping_keys=body["mapping_keys"])
   if physical["status"] != "preview":
     raise ConsumerKeyServingPublicationError("Published mapping contracts could not be resolved before retirement.")
   mapping_review = _allocation_plan(physical=physical, context_label=context.label,
-    target_binding=engine.consumer_key_target_binding(), initialize=False,
+    target_binding=target_binding, initialize=False,
     state=allocation_store.load(), allocator=dialect.get_consumer_key_allocator(conn))
   if mapping_review["status"] != "no_changes":
     raise ConsumerKeyServingPublicationError("Published mapping evidence is not verified. Complete ordinary refresh or recovery before retirement.")
+  views, identities = [], {}
+  for view in body["views"]:
+    name = view["dataset_name"]
+    count, identity = _verify_retirement_candidate(conn, dialect, name, candidates[name])
+    identities[name] = identity
+    views.append({**view, "candidate_row_count": count})
   result = {**body, "target_context": context.label,
-    "target_binding": engine.consumer_key_target_binding(),
-    "allocation_preflight_fingerprint": mapping_review["fingerprint"],
-    "views": [{**view, "candidate_row_count": _verify_retirement_candidate(
-      conn, dialect, view["dataset_name"], candidates[view["dataset_name"]])} for view in body["views"]]}
-  return _fingerprinted(result)
+    "target_binding": target_binding, "allocation_preflight_fingerprint": mapping_review["fingerprint"],
+    "views": views}
+  return _fingerprinted(result), identities
 
 
 def _retirement_allocation_store(*, engine, target_system_short, profile_name, state_path):
   context = resolve_architecture_artifact_context(profile_name=profile_name, target_system_short=target_system_short)
+  target_binding = engine.consumer_key_target_binding()
   return context, ConsumerKeyAllocationStateStore(
     state_path if state_path is not None else resolve_architecture_state_dir(context=context) / STATE_FILENAME,
-    context_label=context.label, target_binding=engine.consumer_key_target_binding())
+    context_label=context.label, target_binding=target_binding), target_binding
 
 
 def review_consumer_key_serving_retirement(*, dialect, engine, state_store,
@@ -389,17 +472,18 @@ def review_consumer_key_serving_retirement(*, dialect, engine, state_store,
   """Read-only global review, including views entirely outside current demand."""
   body = {"status": "blocked", "views": [], "bindings": [], "issues": [], "retired_field_count": 0}
   try:
-    if dialect.DIALECT_NAME != "duckdb":
-      raise ConsumerKeyServingPublicationError("Controlled retirement currently requires a DuckDB target.")
+    if dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+      raise ConsumerKeyServingPublicationError("Controlled retirement requires a DuckDB or SQL Server target.")
     recorded = read_applied_consumer_key_baseline(state_store)
     body, candidates, _ = _retirement_candidates(dialect=dialect, recorded=recorded)
     if body["status"] != "ready":
       return _fingerprinted(body)
-    context, allocation_store = _retirement_allocation_store(engine=engine, target_system_short=target_system_short,
+    context, allocation_store, target_binding = _retirement_allocation_store(engine=engine, target_system_short=target_system_short,
       profile_name=profile_name, state_path=state_path)
-    with allocation_store.locked(), engine.consumer_key_allocation_transaction() as conn:
-      reviewed = _review_retirement_native(body=body, candidates=candidates, dialect=dialect, conn=conn,
-        allocation_store=allocation_store, context=context, engine=engine)
+    transaction_options = {"expected_target_binding": target_binding} if dialect.DIALECT_NAME == "mssql" else {}
+    with allocation_store.locked(), engine.consumer_key_allocation_transaction(**transaction_options) as conn:
+      reviewed, _ = _review_retirement_native(body=body, candidates=candidates, dialect=dialect, conn=conn,
+        allocation_store=allocation_store, context=context, target_binding=target_binding)
       fresh, fresh_candidates, _ = _retirement_candidates(dialect=dialect, recorded=read_applied_consumer_key_baseline(state_store))
       if fresh != body or fresh_candidates != candidates:
         raise ConsumerKeyServingPublicationError("Consumer Key retirement scope changed during review.")
@@ -416,8 +500,9 @@ def retire_consumer_key_serving(*, expected_fingerprint, dialect, engine, state_
   """Explicit removal-only native transaction; never delete mapping tables or rows."""
   marker = publication_pending_path(state_store)
   result = {}
-  if not expected_fingerprint or dialect.DIALECT_NAME != "duckdb":
-    raise ConsumerKeyServingPublicationError("Retirement requires a reviewed DuckDB target and fingerprint.")
+  if not expected_fingerprint or dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+    raise ConsumerKeyServingPublicationError("Retirement requires a reviewed DuckDB or SQL Server target and fingerprint.")
+  mssql = dialect.DIALECT_NAME == "mssql"
   def transform(recorded):
     if recorded is None or marker.exists():
       raise ConsumerKeyServingPublicationError("An existing, certain applied Architecture State is required.")
@@ -429,12 +514,13 @@ def retire_consumer_key_serving(*, expected_fingerprint, dialect, engine, state_
       raise ConsumerKeyServingPublicationError(f"Retirement scope could not be resolved ({type(exc).__name__}).") from None
     if body["status"] != "ready":
       raise ConsumerKeyServingPublicationError("Serving retirement review changed or is not ready. Review again.")
-    context, allocation_store = _retirement_allocation_store(engine=engine, target_system_short=target_system_short,
+    context, allocation_store, target_binding = _retirement_allocation_store(engine=engine, target_system_short=target_system_short,
       profile_name=profile_name, state_path=state_path)
     try:
-      with allocation_store.locked(), engine.consumer_key_allocation_transaction() as conn:
-        review = _review_retirement_native(body=body, candidates=candidates, dialect=dialect, conn=conn,
-          allocation_store=allocation_store, context=context, engine=engine)
+      transaction_options = {"expected_target_binding": target_binding} if mssql else {}
+      with allocation_store.locked(), engine.consumer_key_allocation_transaction(**transaction_options) as conn:
+        review, view_identities = _review_retirement_native(body=body, candidates=candidates, dialect=dialect, conn=conn,
+          allocation_store=allocation_store, context=context, target_binding=target_binding)
         if review["fingerprint"] != expected_fingerprint:
           raise ConsumerKeyServingPublicationError("Serving retirement review changed. Review again.")
         fresh, fresh_candidates, _ = _retirement_candidates(dialect=dialect, recorded=recorded)
@@ -449,15 +535,23 @@ def retire_consumer_key_serving(*, expected_fingerprint, dialect, engine, state_
           f.flush()
           os.fsync(f.fileno())
         for name, candidate in candidates.items():
-          conn.execute(dialect.render_create_or_replace_view(schema=candidate["schema"], view=name,
-            select_sql=candidate["select"]))
+          if mssql:
+            dialect.get_consumer_key_serving_inspector(conn).alter_existing_view(
+              schema=candidate["schema"], name=name, select=candidate["select"], expected_object_id=view_identities[name])
+          else:
+            conn.execute(dialect.render_create_or_replace_view(schema=candidate["schema"], view=name,
+              select_sql=candidate["select"]))
         for name, candidate in candidates.items():
-          _verify_view(conn, dialect, candidate["schema"], name, candidate["select"])
+          identity = _verify_view(conn, dialect, candidate["schema"], name, candidate["select"])
+          if mssql and identity != view_identities[name]:
+            raise ConsumerKeyServingPublicationError(f"{name}: native view identity changed during retirement.")
         fresh, fresh_candidates, _ = _retirement_candidates(dialect=dialect, recorded=recorded)
         if fresh != body or fresh_candidates != candidates:
           raise ConsumerKeyServingPublicationError("Consumer Key retirement scope changed during execution.")
     except ConsumerKeyServingPublicationError:
       raise
+    except NativeConsumerKeyServingError as exc:
+      raise ConsumerKeyServingPublicationError(str(exc)) from None
     except Exception as exc:
       raise ConsumerKeyServingPublicationError(
         f"Native Serving retirement stopped ({type(exc).__name__}). Review pending evidence before retrying.") from None

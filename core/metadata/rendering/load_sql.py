@@ -1825,8 +1825,8 @@ def render_load_sql_for_target(
         _, consumer_key_bindings = resolve_applied_serving_dataset(
           dataset=td, dialect=dialect, state_store=ArchitectureStateStore())
       if consumer_key_bindings:
-        if dialect.DIALECT_NAME != "duckdb":
-          raise ValueError("Published Consumer Key projection requires managed DuckDB views.")
+        if dialect.DIALECT_NAME not in {"duckdb", "mssql"}:
+          raise ValueError("Published Consumer Key projection requires managed DuckDB or SQL Server views.")
         select_sql = dialect.render_consumer_key_serving_projection(
           select_sql=select_sql, bindings=consumer_key_bindings)
     return dialect.render_create_or_replace_view(

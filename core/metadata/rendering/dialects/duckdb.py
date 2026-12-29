@@ -446,7 +446,7 @@ class DuckDBDialect(SqlDialect):
     return self._bind_execution_engine(DuckDbExecutionEngine(system))
 
   def get_consumer_key_allocator(self, connection):
-    from .duckdb_consumer_keys import DuckDBConsumerKeyAllocator
+    from .consumer_keys.duckdb import DuckDBConsumerKeyAllocator
     return DuckDBConsumerKeyAllocator(self, connection)
 
   # ---------------------------------------------------------------------------

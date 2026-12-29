@@ -62,7 +62,11 @@ The same ownership principle applies to native RAW acquisition. elevata coordina
 
 Analytical execution likewise belongs to the consuming platform. The Semantic Catalog validates the declared model; a read-only, session-authenticated API exposes its canonical metadata, and qualified TMDL export translates supported models into native artifacts. The API does not expose warehouse data or execute analytical queries.
 
-Power BI Import is the first reference consumer, not an architectural boundary. SQL Server and Databricks SQL native import and refresh have been verified; Fabric Warehouse is Preview, with automated binding tests but without native import and refresh verification. Further bindings are strategic opportunities, not implied current capabilities. See [Semantic Layer & Catalog](../semantic_layer.md) for precise support and validation limits.
+The analytical representation does not have to mirror the physical warehouse representation. Qualified native exports import the fields required by the declared model rather than the entire Serving inventory. On supported targets, persistent Consumer Keys provide an optional integer representation for eligible Relationships without replacing the canonical SHA-256 identity. Their mapping lifecycle is governed and verified by the runtime, not by the consuming application.
+
+Power BI Import is the first reference consumer, not an architectural boundary. SQL Server and Databricks SQL native import and refresh have been verified. DuckDB's ODBC/DSN Preview binding has also been verified with Power BI Desktop import and refresh. Fabric Warehouse remains Preview, with automated binding tests but without native import and refresh verification. Native Consumer Key support is available on DuckDB and SQL Server.
+
+Further bindings and platform capabilities are strategic opportunities, not implied current capabilities. See [Semantic Layer & Catalog](../semantic_layer.md) for precise support and validation limits.
 
 Canonical validation, consumer compatibility, physical data readiness and actual analytical results are separate guarantees to establish. Native security, data access, numerical constraints and consumer operation are not automatically certified by model export.
 

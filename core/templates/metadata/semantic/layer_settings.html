@@ -38,7 +38,7 @@ Contact: <https://github.com/elevata-labs/elevata>.
       </div>
       {{ form.use_consumer_keys.errors }}
       <p class="form-text mb-3">Request integer relationship keys for eligible hash-based identities. Warehouse Surrogate Keys are preserved.</p>
-      <div class="alert alert-info small">Saving this setting does not change physical objects or existing reports. Review newly required mappings and Serving fields in Consumer Key Provisioning (DuckDB development path). New supported exports use verified published Consumer Keys when enabled. Previously published fields are preserved until controlled retirement.</div>
+      <div class="alert alert-info small">Saving this setting does not change physical objects or existing reports. Review newly required mappings and Serving fields in Consumer Key Provisioning on DuckDB or SQL Server. New supported exports use verified published Consumer Keys when enabled. Previously published fields are preserved until controlled retirement.</div>
       {% if can_edit %}
         <button class="btn btn-primary" type="submit">Save</button>
         <a class="btn btn-outline-secondary" href="{% url 'semantic_catalog' %}">Cancel</a>

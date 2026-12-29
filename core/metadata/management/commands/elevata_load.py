@@ -2131,7 +2131,7 @@ def run_single_target_dataset(
     # current Semantic Layer demand. Re-read after earlier owner loads.
     from metadata.architecture.physical_state import verify_applied_consumer_key_view
     from metadata.services.consumer_key_serving_preview import resolve_applied_serving_dataset
-    from metadata.services.consumer_key_allocation import verify_duckdb_applied_consumer_keys
+    from metadata.services.consumer_key_allocation import verify_applied_consumer_keys
     context = resolve_architecture_artifact_context(profile_name=profile.name,
       target_system_short=target_system.short_name)
     store = ArchitectureStateStore(context=context)
@@ -2147,7 +2147,7 @@ def run_single_target_dataset(
           exec_engine=target_system_engine, operational=operational)
       if execute and serving_bindings:
         try:
-          evidence = verify_duckdb_applied_consumer_keys(dialect=dialect, engine=target_system_engine,
+          evidence = verify_applied_consumer_keys(dialect=dialect, engine=target_system_engine,
             target_system_short=target_system.short_name, profile_name=profile.name,
             mapping_keys={item["mapping_key"] for item in serving_bindings})
         except Exception as exc:
@@ -3007,12 +3007,12 @@ def run_single_target_dataset(
     # successful Bizcore owner load, not to Serving view creation.
     # This is intentionally after native owner SQL and before success logging.
     if (schema_short == "bizcore" and calendar_definition is None
-        and getattr(dialect, "DIALECT_NAME", None) == "duckdb"
-        and str(getattr(target_system, "type", "")).lower() == "duckdb"):
-      from metadata.services.consumer_key_allocation import refresh_duckdb_consumer_keys_for_owner
+        and getattr(dialect, "DIALECT_NAME", None) in {"duckdb", "mssql"}
+        and str(getattr(target_system, "type", "")).lower() == dialect.DIALECT_NAME):
+      from metadata.services.consumer_key_allocation import refresh_consumer_keys_for_owner
       refresh_start = time.perf_counter()
       try:
-        allocation = refresh_duckdb_consumer_keys_for_owner(
+        allocation = refresh_consumer_keys_for_owner(
           dialect=dialect, engine=target_system_engine,
           target_system_short=target_system.short_name,
           owner_dataset_id=td.pk, profile_name=profile.name,

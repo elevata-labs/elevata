@@ -73,7 +73,10 @@ Contact: <https://github.com/elevata-labs/elevata>.
         {% endif %}
         {% if consumer_key_evidence %}
           <p class="small text-success"><strong>Consumer Keys verified:</strong> {{ consumer_key_evidence.relationship_count }} relationship(s) automatically use published integer keys. Calendar and other unchanged relationships keep their declared keys.</p>
-          <p class="small">Only Consumer Key publication and coverage were verified on the configured target; other physical data readiness and numeric range safety have not been verified.</p>
+          {% if consumer_key_evidence.client_endpoint_override %}
+            <div class="alert alert-warning small">The Power BI connection differs from the resolved runtime connection or could not be matched to it. Consumer Keys were verified on the selected runtime target only. Confirm that the Power BI endpoint reaches the same warehouse before importing or refreshing the model.</div>
+          {% endif %}
+          <p class="small">Only Consumer Key publication and coverage were verified on the configured target. The client connection, other physical data readiness and numeric range safety have not been verified.</p>
         {% else %}
           <p class="small">Physical data readiness, key uniqueness and numeric range safety have not been verified.</p>
         {% endif %}

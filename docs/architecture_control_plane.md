@@ -673,6 +673,14 @@ Initial Load is a one-time operational request, not a metadata setting or an arc
 
 When modeled rawcore references explicitly enable controlled member behavior, controlled load execution can also apply Controlled Reference Member handling. This remains part of the load runner path: Reference Integrity Review is diagnostic only, while default member creation, inferred member creation and Default Member Fallback happen during execution.
 
+### 🧩 7.4 Consumer Key Provisioning
+
+**Consumer Keys…** opens the global Semantic Layer demand review on the active runtime target, independently of the selected load scope. On DuckDB and SQL Server, the workflow separates portable mapping registration, verified physical allocation, controlled additive Serving publication and explicit retirement.
+
+The review is read-only until a supported action is explicitly confirmed. Each confirmed action revalidates the reviewed target and fingerprint and records an Architecture Execution Record. Regular Bizcore loads refresh initialized mappings; regular Serving loads preserve the applied generated fields.
+
+Mapping identities and assigned values are retained when demand is disabled or published fields are retired. Preserve the target-specific allocation and publication evidence together with the mapping tables. For prerequisites, recovery boundaries and consumer export behavior, see [Semantic Layer & Catalog](semantic_layer.md).
+
 ---
 
 ## 🔧 8. Artifact Storage for Shared Deployments

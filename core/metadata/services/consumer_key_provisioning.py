@@ -42,9 +42,14 @@ from metadata.config.profiles import load_profile
 from metadata.config.targets import get_target_system
 from metadata.promotion.canonical import canonical_sha256, canonicalize_metadata_value
 from metadata.rendering.dialects.dialect_factory import get_active_dialect
-from metadata.services.consumer_key_allocation import allocate_duckdb_consumer_keys, ConsumerKeyAllocationError
+from metadata.services.consumer_key_allocation import (
+  allocate_duckdb_consumer_keys, allocate_mssql_consumer_keys, ConsumerKeyAllocationError,
+)
 from metadata.services.consumer_key_allocation_state import ConsumerKeyAllocationStateError
-from metadata.services.consumer_key_planning import build_consumer_key_plan, register_consumer_key_mappings
+from metadata.services.consumer_key_planning import (
+  build_consumer_key_plan, register_consumer_key_mappings,
+  review_applied_identity_contracts as _applied_contracts,
+)
 
 
 class ConsumerKeyProvisioningError(ValueError):
@@ -53,26 +58,6 @@ class ConsumerKeyProvisioningError(ValueError):
 
 def _fingerprinted(payload):
   return canonicalize_metadata_value({**payload, "fingerprint": canonical_sha256(payload)})
-
-
-def _applied_contracts(plan, *, current, recorded):
-  """Require that the loaded owner and proven hash-origin contracts are applied.
-
-  Provisioning must not bind existing warehouse values to a newer unapplied
-  identity contract simply because the physical column still has type VARCHAR.
-  """
-  keys = sorted({f"{ref.layer}.{ref.dataset_name}" for mapping in plan.mappings
-    for ref in (mapping.owner, mapping.hash_origin)})
-  evidence, issues = [], []
-  for key in keys:
-    wanted = current.datasets_by_key.get(key)
-    applied = recorded.datasets_by_key.get(key) if recorded is not None else None
-    if wanted is None or applied is None or wanted.fingerprint != applied.fingerprint:
-      issues.append({"code": "owner_contract_not_applied",
-        "reason": f"{key}: the current identity contract is not recorded as applied. Complete its ordinary controlled load first."})
-    else:
-      evidence.append({"dataset": key, "fingerprint": wanted.fingerprint})
-  return evidence, issues
 
 
 @dataclass
@@ -112,6 +97,14 @@ class ConsumerKeyProvisioning:
       self.engine = self.dialect.get_execution_engine(self.target)
     return self.engine
 
+  def _allocate(self, **kwargs):
+    allocate = {"duckdb": allocate_duckdb_consumer_keys,
+      "mssql": allocate_mssql_consumer_keys}.get(self.dialect.DIALECT_NAME)
+    if allocate is None:
+      raise ConsumerKeyProvisioningError("Choose a supported Consumer Key target.")
+    return allocate(dialect=self.dialect, engine=self._engine(),
+      target_system_short=self.target.short_name, profile_name=self.profile.name, **kwargs)
+
   def review(self):
     plan = build_consumer_key_plan()
     semantic = plan.to_payload()
@@ -136,7 +129,7 @@ class ConsumerKeyProvisioning:
       return _fingerprinted(body)
     if plan.status in {"disabled", "no_demand"}:
       # No active demand is not proof of no previously published fields.
-      if self.authoring and self.dialect.DIALECT_NAME == "duckdb" and self.target.active:
+      if self.authoring and self.dialect.DIALECT_NAME in {"duckdb", "mssql"} and self.target.active:
         body["serving_retirement"] = self._retirement_review()
       if build_consumer_key_plan().to_payload()["fingerprint"] != semantic["fingerprint"]:
         raise ConsumerKeyProvisioningError("Consumer Key demand changed during review. Reload the current review.")
@@ -146,10 +139,10 @@ class ConsumerKeyProvisioning:
       body["issues"].append({"code": "authoring_required",
         "reason": "Controlled Consumer Key provisioning is currently available in the authoring runtime only."})
       return _fingerprinted(body)
-    if self.dialect.DIALECT_NAME != "duckdb" or not self.target.active:
+    if self.dialect.DIALECT_NAME not in {"duckdb", "mssql"} or not self.target.active:
       body["status"] = "unsupported"
       body["issues"].append({"code": "target_not_supported",
-        "reason": "Controlled provisioning currently requires an active DuckDB target."})
+        "reason": "Controlled provisioning requires an active DuckDB or SQL Server target."})
       return _fingerprinted(body)
     if plan.status == "blocked":
       body["issues"].extend({"code": item.code, "reason": f"{item.model_name} / {item.relationship_name}: {item.reason}"}
@@ -169,8 +162,7 @@ class ConsumerKeyProvisioning:
       body["issues"] = issues
       return _fingerprinted(body)
     try:
-      result = allocate_duckdb_consumer_keys(dialect=self.dialect, engine=self._engine(),
-        target_system_short=self.target.short_name, profile_name=self.profile.name, initialize=True)
+      result = self._allocate(initialize=True)
     except (ConsumerKeyAllocationError, ConsumerKeyAllocationStateError, ValueError) as exc:
       body["status"] = "blocked"
       body["issues"] = [{"code": "warehouse_preflight_failed", "reason": str(exc)}]
@@ -248,8 +240,7 @@ class ConsumerKeyProvisioning:
           current=ArchitectureStateService().build_desired_state(), recorded=self.state_store.load())
         if issues or contracts != reviewed["applied_contracts"]:
           raise ConsumerKeyProvisioningError("Applied identity contracts changed after review.")
-        result = allocate_duckdb_consumer_keys(dialect=self.dialect, engine=self._engine(),
-          target_system_short=self.target.short_name, profile_name=self.profile.name, initialize=True, execute=True,
+        result = self._allocate(initialize=True, execute=True,
           expected_fingerprint=reviewed["allocation"]["fingerprint"])
         success = result["status"] in {"applied", "no_changes"}
         if not success:

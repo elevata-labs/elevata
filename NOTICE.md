@@ -66,6 +66,7 @@ The application stylesheet prefers the Inter font when available on the client (
 
 - PostgreSQL is an optional database backend, separately distributed under the [PostgreSQL License](https://www.postgresql.org/about/licence/).  
 - The Microsoft ODBC Driver for SQL Server is a separately installed vendor component, subject to Microsoft's license terms. The optional Airflow image can install this driver from Microsoft's package repository. See the [installation documentation](https://learn.microsoft.com/en-us/sql/connect/odbc/linux/installing-the-microsoft-odbc-driver-for-sql-server-on-linux).  
+- The DuckDB ODBC driver is an optional, separately installed consumer-side component for the Preview Power BI Import binding. It is not bundled with elevata. See [Semantic Layer & Catalog](docs/semantic_layer.md) for DSN configuration and runtime boundaries.  
 - Apache Airflow is used by the optional orchestration example and distributed under Apache-2.0. See [Third-Party Notices for the Airflow example](examples/airflow/THIRD_PARTY_NOTICES.md).
 
 ## Distribution and license scope

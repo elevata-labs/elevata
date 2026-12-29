@@ -33,9 +33,9 @@ from metadata.architecture.consumer_key_serving import (
   project_consumer_key_serving_state, published_mapping_keys,
 )
 from metadata.rendering.dialects.dialect_factory import get_active_dialect
-from metadata.rendering.dialects.duckdb_consumer_keys import DuckDBConsumerKeyAllocator
+from metadata.rendering.dialects.consumer_keys.duckdb import DuckDBConsumerKeyAllocator
 from metadata.services.consumer_key_allocation import (
-  ConsumerKeyAllocationError, allocate_duckdb_consumer_keys, refresh_duckdb_consumer_keys_for_owner,
+  ConsumerKeyAllocationError, allocate_duckdb_consumer_keys, refresh_consumer_keys_for_owner,
 )
 from metadata.services.consumer_key_allocation_state import ConsumerKeyAllocationStateStore
 from metadata.services.consumer_key_physical import build_consumer_key_physical_preview
@@ -223,7 +223,7 @@ def test_recorded_state_is_bound_to_physical_target_and_tamper_evident(tmp_path)
 
 
 def refresh_owner(w, owner_dataset_id=None):
-  return refresh_duckdb_consumer_keys_for_owner(
+  return refresh_consumer_keys_for_owner(
     dialect=w.dialect, engine=w.engine, target_system_short="cktest",
     owner_dataset_id=w.owner_dataset_id if owner_dataset_id is None else owner_dataset_id,
     state_path=w.state_path, architecture_state_store=w.architecture_store,

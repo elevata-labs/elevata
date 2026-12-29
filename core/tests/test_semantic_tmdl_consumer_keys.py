@@ -254,3 +254,112 @@ class TMDLConsumerKeyTests(TestCase):
     for dsn in (None, "", "dsn;PWD=secret", "C:/db.duckdb", "dsn=Warehouse", "  ", "x\n"):
       with self.subTest(dsn=dsn), self.assertRaises(TMDLCompatibilityError):
         render(contract, dsn=dsn)
+
+
+def test_sql_server_native_renderer_substitutes_published_physical_fields():
+  from metadata.services.semantic_tmdl_binding import SqlServerTMDLBinding
+  contract, plan, a, b = fixture()
+  before = deepcopy(contract)
+  projected, count = project_tmdl_consumer_keys(contract, plan)
+  script = render_semantic_tmdl(projected, binding=SqlServerTMDLBinding(),
+    binding_values={"server": "localhost", "database": "msdwh"})
+  assert contract == before and count == 1
+  assert script.count('Sql.Database("localhost", "msdwh")') == 2
+  assert script.count("column 'Customer ID'\n\t\t\tdataType: int64\n\t\t\tisHidden") == 2
+  assert "fromColumn: 'Sales'.'Customer ID'" in script
+  assert "toColumn: 'Customer'.'Customer ID'" in script
+  for alias in (a, b):
+    assert f"sourceColumn: {alias}" in script
+    assert f'{{"{alias}", Int64.Type}}' in script
+  assert f'Table.SelectColumns(Fact, {{"Quantity", "{a}"}})' in script
+  assert f'Table.SelectColumns(Fact, {{"{b}", "Customer Name"}})' in script
+  assert "Odbc.Query" not in script
+
+
+def test_sql_server_verified_export_separates_runtime_evidence_from_client_endpoint(monkeypatch, tmp_path):
+  from types import SimpleNamespace
+  from unittest.mock import Mock
+  import pytest
+  from metadata.models import SemanticLayer
+  from metadata.rendering.dialects.mssql import MssqlDialect
+  from metadata.services.semantic_tmdl_consumer_keys import prepare_tmdl_consumer_keys
+
+  contract, inspected, _, _ = fixture()
+  original = deepcopy(contract)
+  values = {"server": "192.0.2.1,1433", "database": "msdwh"}
+  system = SimpleNamespace(type="mssql", short_name="msdwh", active=True,
+    security={"connection_string": "Server=192.0.2.1,1433;Database=msdwh;UID=user;PWD=TOP-SECRET;"})
+  plan = Mock(status="planned")
+  payload = {"relationships": inspected["relationships"], "fingerprint": "semantic"}
+  plan.to_payload.return_value = payload
+  inspected["semantic_plan_fingerprint"] = "semantic"
+  engine = Mock()
+  dialect = MssqlDialect()
+  monkeypatch.setattr(dialect, "get_execution_engine", Mock(return_value=engine))
+  monkeypatch.setattr(SemanticLayer, "current", lambda: SimpleNamespace(use_consumer_keys=True))
+  monkeypatch.setattr("metadata.services.consumer_key_planning.build_consumer_key_plan", Mock(return_value=plan))
+  monkeypatch.setattr("metadata.config.profiles.load_profile", lambda _: SimpleNamespace(name="dev"))
+  monkeypatch.setattr("metadata.config.targets.get_target_system", lambda name: system)
+  monkeypatch.setattr("metadata.rendering.dialects.dialect_factory.get_active_dialect", lambda name: dialect)
+  monkeypatch.setattr("metadata.architecture.store.ArchitectureStateStore", Mock())
+  monkeypatch.setattr("metadata.architecture.service.ArchitectureStateService", Mock())
+  monkeypatch.setattr("metadata.services.consumer_key_provisioning._applied_contracts", Mock(return_value=([], [])))
+  review = Mock(return_value=({"status": "published", "fingerprint": "review"}, {}, inspected))
+  monkeypatch.setattr("metadata.services.consumer_key_serving_publication._review", review)
+
+  def export(endpoint):
+    return prepare_tmdl_consumer_keys(contract, target=system, binding_values=endpoint,
+      profile_name="dev", state_path=tmp_path / "allocation.json")
+
+  # Validate client connection parameters without establishing an arbitrary
+  # connection or forwarding runtime credentials to the supplied endpoint.
+  for endpoint in (None, {**values, "server": "localhost;PWD=secret"}):
+    with pytest.raises(TMDLCompatibilityError):
+      export(endpoint)
+  dialect.get_execution_engine.assert_not_called()
+  review.assert_not_called()
+
+  original_connection = system.security["connection_string"]
+  override = {"server": "localhost", "database": "msdwh"}
+
+  for status in ("ready", "blocked"):
+    review.return_value = ({"status": status, "fingerprint": "review"}, {}, inspected)
+    with pytest.raises(TMDLCompatibilityError, match="publication is not currently verified"):
+      export(override)
+
+  review.return_value = ({"status": "published", "fingerprint": "review"}, {}, {
+    **inspected, "semantic_plan_fingerprint": "different"})
+  with pytest.raises(TMDLCompatibilityError, match="publication is not currently verified"):
+    export(values)
+
+  review.return_value = ({"status": "published", "fingerprint": "review"}, {}, inspected)
+  transformed, evidence = export(values)
+  assert contract == original
+  assert evidence == {"relationship_count": 1, "fingerprint": "review", "client_endpoint_override": False}
+  assert transformed["datasets"][0]["fields"][1]["datatype"] == "BIGINT"
+  assert review.call_args.kwargs["target_system_short"] == "msdwh"
+  assert review.call_args.kwargs["profile_name"] == "dev"
+  assert review.call_args.kwargs["dialect"] is dialect
+  assert review.call_args.kwargs["engine"] is engine
+  assert engine.close.call_count == 4
+
+  # The same verified runtime publication permits a different client alias,
+  # including the common container/IP to localhost workflow.
+  transformed, evidence = export(override)
+  assert evidence == {"relationship_count": 1, "fingerprint": "review", "client_endpoint_override": True}
+  assert transformed["datasets"][0]["fields"][1]["datatype"] == "BIGINT"
+  dialect.get_execution_engine.assert_called_with(system)
+  script = render_semantic_tmdl(transformed, binding=dialect.tmdl_binding(), binding_values=override)
+  assert 'Sql.Database("localhost", "msdwh")' in script
+  assert "192.0.2.1" not in script and "TOP-SECRET" not in script
+
+  # Existing explicit database overrides and DSN-based runtime connections
+  # remain available, with an explicit unverified-client-endpoint notice.
+  _, evidence = export({**override, "database": "warehouse"})
+  assert evidence["client_endpoint_override"] is True
+  system.security["connection_string"] = "DSN=warehouse;PWD=TOP-SECRET;"
+  _, evidence = export(override)
+  assert evidence["client_endpoint_override"] is True
+  system.security["connection_string"] = original_connection
+  assert engine.close.call_count == 7
+  assert all(call.args == (system,) for call in dialect.get_execution_engine.call_args_list)

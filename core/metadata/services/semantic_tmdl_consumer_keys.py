@@ -202,12 +202,13 @@ def project_tmdl_consumer_keys(contract, published_plan):
   return result, translated
 
 
-def prepare_tmdl_consumer_keys(contract, *, target=None, profile_name=None, state_path=None):
+def prepare_tmdl_consumer_keys(contract, *, target=None, binding_values=None, profile_name=None, state_path=None):
   """Resolve and verify current target publication for a trusted export boundary.
 
   Read-only verification occurs only for models with eligible active demand.
   Never silently fall back to hash relationships if requested keys are missing.
-  A client-side DSN is an explicitly supplied endpoint, not warehouse evidence.
+  Client connection parameters (including a DSN or SQL Server alias) are
+  explicitly supplied endpoints, not warehouse evidence.
   """
   from metadata.models import SemanticLayer
   if not SemanticLayer.current().use_consumer_keys:
@@ -222,8 +223,8 @@ def prepare_tmdl_consumer_keys(contract, *, target=None, profile_name=None, stat
     return contract, None
   if plan.status != "planned" or any(row["state"] == "blocked" for row in decisions):
     raise TMDLCompatibilityError("Consumer Key demand is blocked. Review Consumer Key Provisioning.")
-  if target is None or target.type != "duckdb":
-    raise TMDLCompatibilityError("This model requests Consumer Keys. Verified export currently requires a modeled DuckDB target with published Consumer Keys.")
+  if target is None or target.type not in {"duckdb", "mssql"}:
+    raise TMDLCompatibilityError("This model requests Consumer Keys. Verified export requires a modeled DuckDB or SQL Server target with published Consumer Keys.")
   from metadata.architecture.paths import resolve_architecture_artifact_context
   from metadata.architecture.service import ArchitectureStateService
   from metadata.architecture.store import ArchitectureStateStore
@@ -241,6 +242,16 @@ def prepare_tmdl_consumer_keys(contract, *, target=None, profile_name=None, stat
     if not system.active or system.type != target.type:
       raise TMDLCompatibilityError("Selected runtime target changed. Review the export again.")
     dialect = get_active_dialect(system.type)
+    client_endpoint_override = None
+    if system.type == "mssql":
+      # Runtime evidence is independent of the consumer's addressing.
+      # An IP in the runtime and localhost on the consumer can resolve to
+      # the same warehouse. Never connect to the override with runtime
+      # credentials or claim verification of the client-side connection.
+      binding = dialect.tmdl_binding()
+      binding.validate(binding_values or {})
+      endpoint = binding.defaults(system.security.get("connection_string"))
+      client_endpoint_override = binding_values != endpoint
     context = resolve_architecture_artifact_context(profile_name=profile, target_system_short=system.short_name)
     store = ArchitectureStateStore(context=context)
     _, issues = _applied_contracts(plan, current=ArchitectureStateService().build_desired_state(), recorded=store.load())
@@ -255,7 +266,10 @@ def prepare_tmdl_consumer_keys(contract, *, target=None, profile_name=None, stat
     transformed, count = project_tmdl_consumer_keys(contract, inspected)
     if not count:
       _fail()
-    return transformed, {"relationship_count": count, "fingerprint": review["fingerprint"]}
+    evidence = {"relationship_count": count, "fingerprint": review["fingerprint"]}
+    if client_endpoint_override is not None:
+      evidence["client_endpoint_override"] = client_endpoint_override
+    return transformed, evidence
   except TMDLCompatibilityError:
     raise
   except Exception as exc:
