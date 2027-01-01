@@ -177,4 +177,4 @@ Architecture Control remains responsible for approval state, execution preview, 
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

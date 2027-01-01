@@ -290,4 +290,4 @@ All tests pass when AST rendering is correct.
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

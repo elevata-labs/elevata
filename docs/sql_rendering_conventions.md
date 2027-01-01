@@ -300,4 +300,4 @@ The shared conventions allow dialect-specific rendering without changing metadat
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

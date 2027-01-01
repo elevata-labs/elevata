@@ -202,19 +202,26 @@ If you want to understand how elevata models advanced business logic while remai
 
 ### 🧡 About
 
-elevata is an open-source Architecture Runtime for modern data platforms - turning metadata into explicit, discoverable, controllable, executable, and auditable data architecture.
+elevata is an open-source Architecture Runtime for modern data platforms – turning metadata into explicit, discoverable, controllable, executable, auditable, and deterministic data architecture.
 
-> Built for data architects, engineers, and platform teams.  
+From source integration through transformation and business logic to analytical semantics and native consumption.
+
+**From Source to Insight. Driven by Metadata.**
+
+> Built for data architects, engineers, analytics engineers, and platform teams.
 > **elevata: architecture made explicit through metadata.**
 
 ---
 
-👩‍💻 **Created and maintained by [Ilona Tag](https://www.linkedin.com/in/ilona-tag-a96ab1124)**  
-A personal open-source initiative exploring how data architecture can be defined declaratively, governed transparently, and executed deterministically.
+👩‍💻 **Created and maintained by [Ilona Tag](https://www.linkedin.com/in/ilona-tag-a96ab1124) – Founder of elevata® and Independent Data Platform Architect**
+
+elevata is an independent open-source project and a concrete implementation of metadata-defined, platform-independent, governed, deterministic, and executable data architecture.
+
+Professional services for Data Platform Architecture, Architecture Control, elevata adoption, and Enablement are available separately. See [ilonatag.de](https://ilonatag.de).
 
 ---
 
-_Last updated: 2026-12-05_
+_Last updated: 2027-01-01_
 
-© 2025-2026 elevata - Technical Documentation  
+© 2025-2027 elevata - Technical Documentation  
 Built with purpose. Rendered with precision. 🪶

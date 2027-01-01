@@ -103,4 +103,4 @@ A consumer must preserve these semantics even if its native execution strategy c
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

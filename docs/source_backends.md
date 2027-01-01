@@ -458,4 +458,4 @@ For details, see [Architecture Catalog Source Systems](architecture_catalog_sour
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

@@ -292,4 +292,4 @@ When outgoing references exist, the panel explains that the review is on demand 
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

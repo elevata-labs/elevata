@@ -475,4 +475,4 @@ It is not bundled with elevata; this example uses official Airflow Docker images
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

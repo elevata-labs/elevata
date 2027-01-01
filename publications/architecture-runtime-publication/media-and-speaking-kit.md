@@ -141,6 +141,7 @@ The following titles describe variations of the same core talk and can be adapte
 - From Implicit Pipelines to Metadata-Defined Architecture  
 - Discovery Is Not Control: Why Data Catalogs Are Not Enough  
 - Architecture Runtime: Making Data Architecture Executable  
+- Architecture Runtime: From Source to Insight
 
 ## Suggested talk abstract
 
@@ -155,6 +156,8 @@ In practice, these architectural decisions are often spread across SQL, Python j
 This talk introduces Architecture Runtime as a missing system layer for modern data platforms: a metadata-defined runtime that makes architecture explicit, deterministic, controllable, executable, and auditable.
 
 Using elevata as an open-source reference implementation, the talk shows how metadata can define architectural structure, generate deterministic runtime artifacts, support review and approval, execute warehouse-native workloads, and preserve architecture evidence.
+
+The talk also explores how architectural metadata can define the analytical meaning of data – including dimensions, relationships, and metrics – and make those definitions available through native consumer models.
 
 ## Possible session formats
 
@@ -177,13 +180,15 @@ Using elevata as an open-source reference implementation, the talk shows how met
 
 ## About Ilona Tag
 
-Ilona Tag works in Data & Analytics with a focus on data architecture, data engineering, metadata-driven platform design, and governance-oriented data platform concepts.
+Ilona Tag is an Independent Data Platform Architect and Founder of elevata®, an open-source Architecture Runtime for modern data platforms.
 
-She is the creator of elevata®, an open-source Architecture Runtime for modern data platforms.
+She helps organizations build, modernize, and gain control of complex data platforms by combining Data Platform Architecture, hands-on Data Engineering, metadata-driven automation, Architecture Control, and Enablement.
 
-With elevata, she explores how metadata can define executable architecture across data platforms: from dataset structure, lineage, keys, semantics, and contracts to review, controlled execution, catalog visibility, and audit evidence.
+With elevata, she turns this architectural approach into a concrete runtime implementation – from source integration and business logic to analytical semantics and native analytical consumption.
 
-Her current work focuses on making data architecture explicit, deterministic, discoverable, controllable, executable, and auditable.
+Her work focuses on making data architecture explicit, platform-independent, deterministic, discoverable, controllable, executable, and auditable.
+
+Professional profile & services: [ilonatag.de](https://ilonatag.de)
 
 ## Reference implementation
 
@@ -199,5 +204,5 @@ Documentation: https://elevata-labs.github.io/elevata/
 
 ## Rights
 
-© 2026 Ilona Tag. All rights reserved.  
+© 2025-2027 Ilona Tag. All rights reserved.  
 This publication material is governed by [PUBLICATION_RIGHTS.md](PUBLICATION_RIGHTS.md) and is not part of the repository's AGPL-3.0 software license.

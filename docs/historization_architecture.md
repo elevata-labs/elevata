@@ -384,4 +384,4 @@ Historization is a complete, metadata-driven SCD Type 2 engine:
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

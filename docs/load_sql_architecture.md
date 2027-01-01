@@ -391,4 +391,4 @@ The `--execute` flag enables direct execution of load SQL in the target warehous
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

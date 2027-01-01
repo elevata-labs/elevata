@@ -360,24 +360,23 @@ The system supports pseudo-key hashing and consistent pseudonymisation-oriented 
 
 ---
 
-## 📌 Disclaimer
+## 📌 Open Source & Professional Services
 
-This project is an independent open-source initiative.
+elevata® is an independent open-source software project created and maintained by Ilona Tag.
 
-- It is not a consulting service.  
-- It is not a customer project.  
-- The project distributes software and does not provide a hosted data-processing service.  
-- It is not operated as a competing commercial service.
+The software is released under the **GNU Affero General Public License v3 (AGPL-3.0)** and remains available for use by any organization under the terms of that license.
 
-The purpose of elevata is to contribute to the community by providing an Architecture Runtime for metadata-defined data platforms.
+Professional services related to **Data Platform Architecture, Architecture Control, implementation, elevata adoption, and enablement** are offered separately by Ilona Tag.
 
-The project is published under the AGPL v3 license and open for use by any organization.
+The availability of professional services does not change the open-source nature or licensing of elevata.
+
+For professional services, see [ilonatag.de](https://ilonatag.de).
 
 ---
 
 ## 🧾 License & Trademark Notice
 
-© 2025-2026 Ilona Tag - All rights reserved.  
+© 2025-2027 Ilona Tag - All rights reserved.  
 **elevata®** is an open-source software project for metadata-defined data architecture.
 
 elevata® is a registered trademark in Germany.  

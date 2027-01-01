@@ -576,4 +576,4 @@ This provides a robust foundation for orchestration integrations, governance rul
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

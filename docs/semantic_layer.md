@@ -589,4 +589,4 @@ Run either export while metadata is not being edited. Verify data refresh and ac
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

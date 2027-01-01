@@ -124,4 +124,4 @@ This means elevata checked the source metadata and found no structural differenc
 
 ---
 
-© 2025-2026 elevata Labs — Internal Technical Documentation
+© 2025-2027 elevata Labs — Internal Technical Documentation

@@ -234,4 +234,4 @@ The preview pipeline is a key part of elevata’s transparency and usability.
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

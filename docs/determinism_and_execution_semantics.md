@@ -312,4 +312,4 @@ The [Semantic Layer](semantic_layer.md) adds analytical metadata over Serving: G
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation

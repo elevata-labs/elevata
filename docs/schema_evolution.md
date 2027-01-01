@@ -405,4 +405,4 @@ Schema evolution in elevata is designed to be **boring, predictable, and safe** 
 
 ---
 
-© 2025-2026 elevata - Technical Documentation
+© 2025-2027 elevata - Technical Documentation
